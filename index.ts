@@ -16,7 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 // one distribution of the engine.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_BUILD_TIMEOUT_SECONDS, parameters, parseCommandArgs, validateParameters, type ToolParams } from "./parameters.ts";
-import { Capture } from "./capture.ts";
+import { Capture, type LogLine } from "./capture.ts";
 import { clipBytes, formatEvidenceLines, formatLogLines, MAX_REPLY_BYTES } from "./log-output.ts";
 import { checkRunEvidence, waitForEvidence } from "./log-wait.ts";
 import { runtimeVersion } from "./version.ts";
@@ -95,7 +95,7 @@ interface SessionState {
   /** Captures already reminded about silence, so the notice fires once. */
   silenceNotified: Set<string>;
   /** Capture id -> last few log lines, for the status widget. */
-  recentLines: Map<string, string[]>;
+  recentLines: Map<string, LogLine[]>;
   /** The ctx of the latest tool/command call, used to refresh UI status. */
   uiCtx?: ExtensionContext;
   /** Drives the status repaint so counters move even when pushing is off. */
@@ -104,10 +104,7 @@ interface SessionState {
   watchdogs: Map<string, ReturnType<typeof setInterval>>;
   launches: Map<string, LaunchRecipe>;
   /**
-   * What the run is doing before any capture exists (pod install, building,
-   * installing). Rendered in the same footer/widget the captures later use, so
-   * the status line is continuous from build through verification instead of a
-   * stream of one-off messages.
+   * Current operation and its elapsed time for the footer.
    */
   runPhase?: { label: string; startedAt: number };
 }
@@ -393,7 +390,7 @@ function actionFailure(error: unknown): ActionResult {
   };
 }
 
-export default function xcodebug(pi: ExtensionAPI): void {
+export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false } = {}): void {
   const hostNotice = platformNotice();
   let platformNotified = false;
   const history = new RunHistory(LOG_RETENTION_MS);
@@ -419,6 +416,8 @@ export default function xcodebug(pi: ExtensionAPI): void {
 
   // History can evict an ended capture before its launch-result cleanup finishes.
   const ownedCaptures = new Set<Capture>();
+  // A spawned console bridge can emit output before devicectl confirms launch.
+  const startingConsoles = new WeakSet<Capture>();
   const captureStarts = new Map<Promise<void>, Capture>();
   const stoppingCleanups = new Set<Promise<void>>();
   const retiredCleanupWarnings: string[] = [];
@@ -484,48 +483,60 @@ export default function xcodebug(pi: ExtensionAPI): void {
     if (!ctx?.hasUI) return;
     if (stoppingCleanups.size > 0 && (!activeOperation || activeOperation.controller.signal.aborted)) {
       ctx.ui.setStatus("xcodebug", "xcodebug · stopping · resource cleanup pending");
-      ctx.ui.setWidget("xcodebug", ["Xcodebug · stopping", "  Resource cleanup remains pending"], { placement: "aboveEditor" });
+      ctx.ui.setWidget("xcodebug", showOperationWidget
+        ? ["Xcodebug · stopping", "  Resource cleanup remains pending"] : undefined, { placement: "aboveEditor" });
       return;
     }
     const phase = state.runPhase;
     if (phase) {
       const secs = Math.round((Date.now() - phase.startedAt) / 1000);
       ctx.ui.setStatus("xcodebug", `🔨 xcodebug · ${phase.label} · ${secs}s`);
-      ctx.ui.setWidget("xcodebug", ["Xcodebug · running", `  ${phase.label}`, `  ${secs}s`], {
-        placement: "aboveEditor",
-      });
-      return;
+      if (showOperationWidget) {
+        ctx.ui.setWidget("xcodebug", ["Xcodebug · running", `  ${phase.label}`, `  ${secs}s`], { placement: "aboveEditor" });
+        return;
+      }
     }
-    const running = [...state.captures.values()].filter((c) => c.running);
+    const running = [...state.captures.values()].filter(c => c.running &&
+      (showOperationWidget || (!c.stoppedByUser && !startingConsoles.has(c))));
     if (running.length === 0) {
-      ctx.ui.setStatus("xcodebug", undefined);
+      if (!phase) ctx.ui.setStatus("xcodebug", undefined);
       ctx.ui.setWidget("xcodebug", undefined);
       return;
     }
 
-    // Prefer a channel that is actually pushing: a push=off capture shows no
-    // lines in the widget, so featuring it would misreport the run as silent.
-    const primary =
-      running.find((c) => state.companions.has(c.id)) ??
-      running.find((c) => c.pushMode !== undefined) ??
-      running[0];
+    const priority = (capture: Capture): number => state.companions.has(capture.id) ? 2 : Number(capture.pushMode !== undefined);
+    running.sort((a, b) => priority(b) - priority(a));
+    const previewLines = (capture: Capture): LogLine[] => {
+      const lines = state.recentLines.get(capture.id) ?? capture.read({ limit: 5 }).lines;
+      if (showOperationWidget || capture.mode !== "console") return lines;
+      const acknowledgement = `Launched application with ${capture.bundleId} bundle identifier.`;
+      return lines.filter(line => line.stream !== "out" ||
+        (line.text !== acknowledgement && !/^Waiting for the application to terminate(?:…|\.{3})$/.test(line.text)));
+    };
+    let primary = running[0];
+    let recent = previewLines(primary);
+    if (!showOperationWidget && recent.length === 0) {
+      for (let i = 1; i < running.length; i++) {
+        recent = previewLines(running[i]);
+        if (recent.length === 0) continue;
+        primary = running[i];
+        break;
+      }
+    }
     const status = primary.status();
     const lastAt = primary.lastLineAt;
     const silentSec = Math.round((Date.now() - lastAt) / 1000);
     const elapsed = Math.round((Date.now() - status.startedAt) / 1000);
     const silence = silentSec >= 60 ? ` · quiet ${silentSec}s` : "";
-    ctx.ui.setStatus(
-      "xcodebug",
-      `📖 xcodebug · capturing · ${status.lineCount} lines · ${elapsed}s${silence} · /xcodebug stop to end`,
-    );
+    if (!phase) {
+      ctx.ui.setStatus("xcodebug", `📖 xcodebug · capturing · ${status.lineCount} lines · ${elapsed}s${silence} · /xcodebug stop to end`);
+    }
 
-    // Read the tail from the capture itself, not from `recentLines`: that map is
-    // only fed by the push loop, so a push=off run left the widget claiming
-    // "(waiting for the first line…)" while tens of thousands of lines had
-    // already been captured.
-    const recent =
-      state.recentLines.get(primary.id) ??
-      primary.read({ limit: 5 }).lines.map((line) => line.text);
+    // Keep the logs on disk and in action=logs even when there is no preview to show.
+    if (!showOperationWidget && recent.length === 0) {
+      ctx.ui.setWidget("xcodebug", undefined);
+      return;
+    }
     // Report the pushed channels only: a syslog companion is a safety net, not a
     // second stream into the session, and counting it would overstate coverage.
     // A push=off run has no pushed channel at all - saying "0 streaming" next to
@@ -537,7 +548,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
     const summary = `${status.lineCount} lines · ${elapsed}s${silence}`;
     const rows =
       recent.length > 0
-        ? recent.slice(-4).map((line) => `  ${line.slice(0, 110)}`)
+        ? recent.slice(-4).map((line) => `  ${line.text.slice(0, 110)}`)
         : ["  (waiting for the first line…)"];
     ctx.ui.setWidget("xcodebug", [header, `  ${summary}`, ...rows], { placement: "aboveEditor" });
   };
@@ -739,7 +750,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
       state.lastLineAt.set(capture.id, Date.now());
       state.silenceNotified.delete(capture.id);
       const recent = state.recentLines.get(capture.id) ?? [];
-      recent.push(...read.lines.map((line) => line.text));
+      recent.push(...read.lines);
       state.recentLines.set(capture.id, recent.slice(-5));
       refreshStatus();
       state.pushCursors.set(capture.id, read.cursor);
@@ -1897,6 +1908,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
         }),
       });
       resolved.captureId = capture.id;
+      startingConsoles.add(capture);
       await startCapture(capture, signal, runIdentity);
       if (capture.stoppedByUser) throw new Error(`Capture ${capture.id} stopped during startup.`);
       state.captures.set(capture.id, capture);
@@ -1968,6 +1980,8 @@ export default function xcodebug(pi: ExtensionAPI): void {
             details: { capture: status, exitCode: status.exitCode, timedOut, logFile: capture.logFile }, isError: true };
         }
       }
+      startingConsoles.delete(capture);
+      refreshStatus();
       // Remember the target only after the launch passed its startup checks.
       const deviceKey = device.udid ?? device.id;
       state.launches.delete(deviceKey);

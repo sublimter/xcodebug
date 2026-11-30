@@ -132,6 +132,7 @@ async function session(t) {
     n=$(/usr/bin/wc -l < "$root/launches" | /usr/bin/tr -d ' ')
     # The instance being replaced stays in the process table for a moment.
     if [ -f "$root/linger" ]; then /bin/sleep 0.4; fi
+    while [ -f "$root/hold-launch" ]; do /bin/sleep 0.05; done
     launch_pid=$((4000 + n))
     echo "$launch_pid" > "$root/pid"
     write_launch_result() {
@@ -143,7 +144,11 @@ async function session(t) {
       fi
     }
     printf 'Launched application with test.probe bundle identifier.\\n'
-    printf 'instance %s logging\\n' "$n" >&2
+    if [ -f "$root/hold-app-log" ]; then
+      printf 'Waiting for the application to terminate…\\n'
+    else
+      printf 'instance %s logging\\n' "$n" >&2
+    fi
     trap '/bin/rm -f "$root/pid"; write_launch_result; exit 0' TERM
     if [ -f "$root/hold-termination" ]; then
       trap ': > "$root/termination-started"; while [ ! -f "$root/termination-release" ]; do /bin/sleep 0.01; done; /bin/rm -f "$root/pid"; write_launch_result; exit 0' TERM
@@ -166,15 +171,23 @@ async function session(t) {
 esac`);
   await script("xcodebuild", `case " $* " in
   *" -version "*) echo "Xcode fake" ;;
-  *" -showBuildSettings "*) printf '%s\\n' '${JSON.stringify([{ buildSettings: {
-    PRODUCT_TYPE: "com.apple.product-type.application", PLATFORM_NAME: "iphoneos",
-    TARGET_BUILD_DIR: join(root, "out"), WRAPPER_NAME: "Probe.app", PRODUCT_BUNDLE_IDENTIFIER: "test.probe" } }])}' ;;
+  *" -showBuildSettings "*)
+    while [ -f "$root/hold-build-settings" ]; do /bin/sleep 0.05; done
+    printf '%s\\n' '${JSON.stringify([{ buildSettings: {
+      PRODUCT_TYPE: "com.apple.product-type.application", PLATFORM_NAME: "iphoneos",
+      TARGET_BUILD_DIR: join(root, "out"), WRAPPER_NAME: "Probe.app", PRODUCT_BUNDLE_IDENTIFIER: "test.probe" } }])}' ;;
   *)
     /bin/pwd -P >> "$root/builds"
     if [ -f "$root/hold-build" ]; then
       echo $$ > "$root/build.pid"
       printf "CompileC probe.o (in target 'Probe' from project 'Probe')\\n"
       exec /bin/sleep 120
+    fi
+    if [ -f "$root/hold-build-display" ]; then
+      printf "CodeSign Pod.framework (in target 'Pod' from project 'Pods')\\n"
+      while [ -f "$root/hold-signing-display" ]; do /bin/sleep 0.05; done
+      printf "SwiftCompile normal arm64 (in target 'Probe' from project 'Probe')\\n"
+      while [ -f "$root/hold-build-display" ]; do /bin/sleep 0.05; done
     fi
     if [ -f "$root/edit-during-build" ]; then
       /bin/rm "$root/edit-during-build"
@@ -525,6 +538,50 @@ test("native stop cancels a no-capture build and already-admitted tool and nativ
   assert.equal(s.messages.at(-1).details.isError, false, "calls after the stop boundary remain usable");
 });
 
+test("native launch uses only the footer until confirmed app logs are available", { timeout: 20_000 }, async t => {
+  const s = await session(t);
+  await Promise.all(["hold-build-display", "hold-signing-display", "hold-build-settings", "hold-launch", "hold-app-log"].map(name => s.flag(name)));
+  const launching = s.native(`launch device=${s.built.device} project="${s.built.project}" scheme=${s.built.scheme} dualChannel=false push=off`);
+  try {
+    await until(() => /last task: signing · 1 task lines/.test(s.uiState.status ?? ""), "the signing task to reach the footer");
+    assert.doesNotMatch(s.uiState.status, /%|[█░]/);
+    assert.equal(s.uiState.widget, undefined);
+    await rm(join(s.root, "hold-signing-display"));
+    await until(() => /last task: compiling · 2 task lines/.test(s.uiState.status ?? ""), "a later compile task to reach the footer");
+    assert.equal(s.uiState.widget, undefined);
+    await rm(join(s.root, "hold-build-display"));
+    await until(() => /locating App product/.test(s.uiState.status ?? ""), "the App product lookup to reach the footer");
+    assert.equal(s.uiState.widget, undefined);
+    await rm(join(s.root, "hold-build-settings"));
+    await until(() => s.count("launches"), "devicectl to start");
+    assert.match(s.uiState.status, /launching test\.probe/);
+    assert.equal(s.uiState.widget, undefined);
+    await rm(join(s.root, "hold-launch"));
+    await launching;
+    assert.equal(s.messages.at(-1).details.isError, false);
+    await s.ok({ action: "wait", match: "Waiting for the application to terminate", since: 0, timeoutSeconds: 2 });
+    assert.match(s.uiState.status, /capturing/);
+    assert.equal(s.uiState.widget, undefined);
+    await s.flag("emit", "instance 1 logging\n");
+    await until(() => s.uiState.widget?.some(row => row.includes("instance 1 logging")), "the running app's log widget");
+    assert.doesNotMatch(s.uiState.widget.join("\n"), /Launched application with|Waiting for the application/);
+    assert.match(s.uiState.status, /capturing/);
+    await s.ok({ action: "stop" });
+    assert.equal(s.uiState.widget, undefined);
+  } finally {
+    await s.call({ action: "stop" });
+    await launching;
+  }
+});
+
+test("native log widget prefers a capture with logs over a quiet push capture", { timeout: 10_000 }, async t => {
+  const s = await session(t);
+  await s.ok({ action: "syslog", device: "test-device", processName: "Other", push: "context" });
+  await s.ok({ action: "syslog", device: "test-device", processName: "Burst" });
+  await until(() => s.uiState.widget?.some(row => row.includes("filler line")), "the Burst capture's logs in the widget");
+  assert.match(s.uiState.widget[0], /Burst/);
+});
+
 test("registered stop cancels native discovery before any install or capture startup", { timeout: 20_000 }, async t => {
   const s = await session(t);
   await s.flag("hold-devices");
@@ -568,7 +625,8 @@ test("native stop cancels a pod install without starting the build or appended c
 
 test("scoped stop and invalid controls preserve an unrelated build and its UI owner", { timeout: 20_000 }, async t => {
   const s = await session(t);
-  const id = (await s.ok({ action: "syslog", device: "test-device", processName: "Other" })).details.capture.id;
+  const id = (await s.ok({ action: "syslog", device: "test-device", processName: "Burst" })).details.capture.id;
+  await until(() => s.uiState.widget?.[0]?.includes("capturing"), "live logs to reach the widget");
   await s.flag("hold-build");
   let settled = false;
   const building = s.native(`build device="${s.built.device}" project="${s.built.project}" scheme="${s.built.scheme}"`).then(() => { settled = true; });
@@ -584,19 +642,19 @@ test("scoped stop and invalid controls preserve an unrelated build and its UI ow
   await s.native("stop keepApp=invalid");
   assert.equal(s.messages.at(-1).details.isError, true);
   assert.match(s.uiState.status, /^🔨 xcodebug/);
-  assert.ok(s.uiState.widget);
+  assert.match(s.uiState.widget?.[0] ?? "", /capturing.*Burst/);
   const stopped = await control({ action: "stop", captureId: id });
   assert.ok(!stopped.isError, stopped.content[0].text);
   assert.doesNotThrow(() => process.kill(pid, 0), "capture selection must not cancel an unrelated execution");
   assert.equal(settled, false);
   assert.match(s.uiState.status, /^🔨 xcodebug/);
-  assert.ok(s.uiState.widget);
+  assert.equal(s.uiState.widget, undefined);
   const appendedMarker = join(s.root, "scoped-stop-command");
   const appended = s.call({ action: "stop", captureId: id, command: `: > '${appendedMarker}'` });
   await delay(20);
   assert.equal(fs.existsSync(appendedMarker), false, "a scoped stop's command must remain behind the unrelated build");
   assert.match(s.uiState.status, /^🔨 xcodebug/);
-  assert.ok(s.uiState.widget);
+  assert.equal(s.uiState.widget, undefined);
   await control({ action: "stop" });
   await building;
   assert.equal((await appended).isError, true, "bare stop must cancel the scoped stop's preparing command");

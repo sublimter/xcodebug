@@ -92,9 +92,9 @@ const stubPi: StubPi = {
 // up. The cast is the adapter boundary: the extension declares the full
 // ExtensionAPI, this server supplies only the members it reads.
 const extensionModule = (await import("../index.ts")) as unknown as {
-  default(pi: StubPi): void;
+  default(pi: StubPi, options: { showOperationWidget: boolean }): void;
 };
-extensionModule.default(stubPi);
+extensionModule.default(stubPi, { showOperationWidget: true });
 if (!registered) {
   console.error("xcodebug-mcp: the extension did not register a tool");
   process.exit(1);

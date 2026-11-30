@@ -144,17 +144,8 @@ export async function buildForDevice(
   const tracker = new BuildProgressTracker();
   // One per stream: each is split into lines on its own.
   const diagnostics = { stdout: new BuildDiagnostics(), stderr: new BuildDiagnostics() };
-  let lastEmit = 0;
-  let lastStage = "";
-  // xcodebuild can go quiet for minutes (signing, copying a large bundle). A
-  // heartbeat keeps the bar and its clock moving so a slow stage never looks
-  // like a wedged one; the stage logic itself still comes from the output.
-  const heartbeat = setInterval(() => {
-    if (!options.onProgress) return;
-    lastEmit = Date.now();
-    options.onProgress(formatProgress(tracker.snapshot()));
-  }, 5_000);
-  heartbeat.unref?.();
+  const onProgress = options.onProgress;
+  let progressTimer: ReturnType<typeof setTimeout> | undefined;
   const result = await runCommand("xcodebuild", args, {
     cwd: options.cwd,
     timeoutMs: options.timeoutMs,
@@ -162,20 +153,14 @@ export async function buildForDevice(
     signal: options.signal,
     onChunk: (stream, chunk) => {
       diagnostics[stream].update(chunk);
-      const progress = tracker.update(chunk);
-      // Throttle: a build emits tens of thousands of lines.
-      const now = Date.now();
-      // A stage change is always worth a frame; otherwise throttle, because a
-      // build emits tens of thousands of lines and every frame is a tool update.
-      const stageChanged = progress.stage !== lastStage;
-      if (options.onProgress && (stageChanged || now - lastEmit >= 2_000)) {
-        lastEmit = now;
-        lastStage = progress.stage;
-        options.onProgress(formatProgress(progress));
-      }
+      if (!onProgress) return;
+      tracker.update(stream, chunk);
+      progressTimer ??= setTimeout(() => {
+        progressTimer = undefined;
+        onProgress(formatProgress(tracker.snapshot()));
+      }, 500);
     },
-  });
-  clearInterval(heartbeat);
+  }).finally(() => clearTimeout(progressTimer));
   // Say so when the cap cut the head: a log that silently starts mid-build reads
   // like a truncated file the user has to explain away.
   const dropped = result.truncated
@@ -211,6 +196,7 @@ export async function buildForDevice(
       summary: `${reason}\n${detail}`,
     };
   }
+  onProgress?.("build · locating App product");
   // Resolve the product path from the SAME destination the build used. Without
   // -destination, xcodebuild reports the default platform (maccatalyst for a
   // framework scheme), and appPath would point at the wrong product.

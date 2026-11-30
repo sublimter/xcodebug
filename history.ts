@@ -18,10 +18,13 @@ const number = Type.Integer();
 const optionalText = Type.Optional(text);
 const optionalNumber = Type.Optional(number);
 const strict = { additionalProperties: false };
+const verdict = Type.Optional(Type.Enum([
+  "passed", "cancelled", "command_timed_out", "command_failed", "app_crashed", "log_assertion_failed", "evidence_incomplete",
+]));
 const Command = Type.Object({
   label: text, sha256: text, startedAt: number, endedAt: optionalNumber, exitCode: optionalNumber,
   durationMs: optionalNumber, timedOut: Type.Optional(Type.Boolean()), cancelled: Type.Optional(Type.Boolean()),
-  verdict: Type.Optional(Type.Enum(["passed", "cancelled", "command_timed_out", "command_failed", "app_crashed", "log_assertion_failed", "evidence_incomplete"])),
+  verdict,
 }, strict);
 const Build = Type.Object({
   source: Type.Enum(["built", "reused", "prebuilt"]), appPath: text, scheme: optionalText,
@@ -43,7 +46,7 @@ const RecordSchema = Type.Object({
 type RunRecord = Static<typeof RecordSchema>;
 type RunCommand = Static<typeof Command>;
 const VerdictRecord = Type.Object({
-  sha256: text, startedAt: number, endedAt: number, verdict: Command.properties.verdict,
+  sha256: text, startedAt: number, endedAt: number, verdict,
 }, strict);
 export type RunIdentity = Pick<RunRecord, "projectRoot" | "gitHead" | "fingerprint" | "build" | "udid"> & { primaryCaptureId?: string };
 type Update = Partial<Pick<RunRecord, "state" | "endReason" | "companionCaptureId" | "command" | "crashStatus">>;

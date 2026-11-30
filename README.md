@@ -40,9 +40,7 @@ captures in the session that started them. Live captures and custom commands,
 environment variables, and timeouts do not transfer to the plugin.
 
 Follow [Claude Code migration](#claude-code-migration) or [Codex migration](#codex-migration).
-The published npm 1.2.5 package includes manual MCP setup, not a Codex
-Marketplace plugin. If you never configured manual MCP, there is nothing to
-remove. Keep the npm package if pi/omp or another client still uses it.
+Keep the npm package if pi/omp or another client still uses it.
 
 ### Requirements
 

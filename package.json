@@ -26,7 +26,7 @@
     "url": "https://github.com/sublimter/xcodebug/issues"
   },
   "bin": {
-    "xcodebug-setup-codex": "./bin/xcodebug-setup-codex.mjs"
+    "xcodebug-setup-codex": "bin/xcodebug-setup-codex.mjs"
   },
   "files": [
     "*.ts",

@@ -722,10 +722,11 @@ session.
   are indistinguishable without a console channel.
 - In native pi/omp push modes, after 60s with no new lines the run says so once
   and keeps capturing. MCP users use `logs`/`wait` to inspect quiet captures.
-- In pi/omp, a footer line and a widget above the editor show the live state,
-  e.g. `📖 xcodebug · capturing · 7895 lines · 42s · /xcodebug stop to end`, plus
-  recent log lines and the number of streaming channels. Claude Code can instead
-  load the [live display Mod](README.md#claude-code-live-display).
+- In pi/omp, the footer shows build and launch progress. During a build it shows
+  the latest recognized Xcode activity, reported task lines and operation time,
+  then shows when xcodebug is locating the App product. The widget above the
+  editor opens when a live capture has App logs. Claude Code can load the
+  [live display Mod](README.md#claude-code-live-display).
   Codex can enable the [experimental status line](README.md#codex-live-display-experimental).
 - Native pushed log batches are **hidden from the transcript** (`display: false`)
   but delivered to the model, subject to the per-batch limit. MCP does not push
