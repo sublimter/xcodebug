@@ -53,6 +53,7 @@ export interface CaptureInit {
   udid?: string;
   bundleId: string;
   processName?: string;
+  appBundleName?: string;
   /** App process id when known (launch); never the bridge pid. */
   appPid?: number;
   logDir: string;
@@ -157,6 +158,7 @@ export class Capture {
   readonly udid?: string;
   readonly bundleId: string;
   readonly processName?: string;
+  readonly appBundleName?: string;
   /** Operational live PID; exit diagnosis replaces it with the owned launch result's PID. */
   appPid?: number;
   readonly startedAt = Date.now();
@@ -253,6 +255,7 @@ export class Capture {
     this.udid = init.udid;
     this.bundleId = init.bundleId;
     this.processName = init.processName;
+    this.appBundleName = init.appBundleName;
     this.appPid = init.appPid;
     this.pushMode = init.pushMode;
     this.command = init.command;

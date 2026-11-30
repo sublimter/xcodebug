@@ -5,7 +5,8 @@
  * every identifier we keep is accepted verbatim by later commands.
  */
 import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { asRecord, asString, runCommand } from "./exec.ts";
 
 export interface DeviceInfo {
@@ -242,7 +243,7 @@ async function probeDevice(device: DeviceInfo): Promise<boolean> {
  */
 export interface ProcessLookup {
   pid?: number;
-  /** True when the process table could not be read (command/JSON failure). */
+  /** True when the process table cannot establish a unique match. */
   queryFailed: boolean;
 }
 
@@ -258,7 +259,7 @@ export async function findProcessPid(
 export async function lookupProcess(
   device: DeviceInfo,
   executableName: string,
-  options: { attempts?: number; delayMs?: number; signal?: AbortSignal } = {},
+  options: { attempts?: number; delayMs?: number; signal?: AbortSignal; appBundleName?: string } = {},
 ): Promise<ProcessLookup> {
   const attempts = Math.max(1, options.attempts ?? 3);
   const delayMs = options.delayMs ?? 800;
@@ -267,7 +268,7 @@ export async function lookupProcess(
     // The probe can take up to 45s; aborting it is what makes a user stop take
     // effect immediately instead of after the device finally answers.
     if (options.signal?.aborted) return { queryFailed: true };
-    const result = await findProcessPidOnce(device, executableName, options.signal);
+    const result = await findProcessPidOnce(device, executableName, options.appBundleName, options.signal);
     if (result.pid !== undefined) return { pid: result.pid, queryFailed: false };
     if (result.queryFailed) queryFailed = true;
     if (attempt < attempts - 1) await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -278,6 +279,7 @@ export async function lookupProcess(
 async function findProcessPidOnce(
   device: DeviceInfo,
   executableName: string,
+  appBundleName?: string,
   signal?: AbortSignal,
 ): Promise<ProcessLookup> {
   const result = await runCommand(
@@ -295,19 +297,36 @@ async function findProcessPidOnce(
   }
   const processes = asRecord(asRecord(parsed).result).runningProcesses;
   if (!Array.isArray(processes)) return { queryFailed: true };
-  // The app's own executable sits directly in its bundle. An extension runs from
-  // `<App>.app/PlugIns/…` as a process of its own, and taking it for the app
-  // would report a pid that is not the app's and an app that is not there.
-  const needle = `/${executableName}.app/`;
+  // A main executable is directly inside its .app, not inside a PlugIns extension.
+  let pid: number | undefined;
   for (const raw of processes) {
     const entry = asRecord(raw);
-    const executable = asString(entry.executable) ?? "";
-    const at = executable.lastIndexOf(needle);
-    if (at < 0 || executable.indexOf("/", at + needle.length) >= 0) continue;
-    if (typeof entry.processIdentifier === "number") return { pid: entry.processIdentifier, queryFailed: false };
+    const executable = devicePath(entry.executable);
+    if (!executable || basename(executable) !== executableName || typeof entry.processIdentifier !== "number") continue;
+    const bundle = basename(dirname(executable));
+    if (!bundle.endsWith(".app") || (appBundleName !== undefined && bundle !== appBundleName)) continue;
+    if (pid !== undefined && pid !== entry.processIdentifier) return { queryFailed: true };
+    pid = entry.processIdentifier;
   }
-  // The table was read successfully and the app is not in it: a real exit.
-  return { queryFailed: false };
+  return { pid, queryFailed: false };
+}
+
+function devicePath(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  if (isAbsolute(value)) return value;
+  try { return fileURLToPath(value); } catch { return undefined; }
+}
+
+export async function installedAppBundleName(device: DeviceInfo, bundleId: string, signal?: AbortSignal): Promise<string | undefined> {
+  const result = await runCommand("xcrun", ["devicectl", "device", "info", "apps", "--device", device.id,
+    "--bundle-id", bundleId, "--json-output", "-"], { timeoutMs: 45_000, signal });
+  if (result.code !== 0 || result.truncated) return;
+  let apps: unknown;
+  try { apps = asRecord(asRecord(JSON.parse(result.stdout)).result).apps; } catch { return; }
+  if (!Array.isArray(apps)) return;
+  const path = devicePath(apps.map(asRecord).find(app => app.bundleIdentifier === bundleId)?.url);
+  const name = path && basename(path);
+  return name?.endsWith(".app") ? name : undefined;
 }
 
 /**

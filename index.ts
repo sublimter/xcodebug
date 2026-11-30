@@ -21,7 +21,7 @@ import { clipBytes, formatEvidenceLines, formatLogLines, MAX_REPLY_BYTES } from 
 import { checkRunEvidence, waitForEvidence } from "./log-wait.ts";
 import { runtimeVersion } from "./version.ts";
 import { commandIdentity, pruneRunHistory, RunHistory, runHistoryResult, type RunIdentity } from "./history.ts";
-import { describeDevices, diagnoseDevices, findProcessPid, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
+import { describeDevices, diagnoseDevices, installedAppBundleName, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
 import { asRecord, asString, lastLines, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
 import { buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
 import { checkPodLockSync, describeChanges, detectChanges, directorySignature, runPodInstall, type ChangeReport } from "./changes.ts";
@@ -812,7 +812,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     try {
       while (!capture.signal.aborted && Date.now() < deadline && capture.running &&
         !capture.processExited && isCurrentBridge(capture, launch, result)) {
-        const { pid } = await lookupProcess(device, capture.processName, { attempts: 1, signal: capture.signal });
+        const { pid } = await lookupProcess(device, capture.processName, { attempts: 1, signal, appBundleName: capture.appBundleName });
         if (capture.processExited || capture.naturalExitAt !== undefined || !isCurrentBridge(capture, launch, result)) return;
         if (pid !== undefined && pid !== replaced) {
           capture.appPid = pid;
@@ -1013,6 +1013,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
             const lookup = await lookupProcess(device, capture.processName, {
               attempts: 1,
               signal: capture.signal,
+              appBundleName: capture.appBundleName,
             });
             // A stop that lands during the probe aborts it, which reads as a
             // failed query; carrying on would relaunch an app the user has let go.
@@ -1846,6 +1847,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         },
       };
       executable ??= params.processName ?? (await readBundleExecutable(appPath));
+      const appBundleName = basename(appPath);
 
       // The instance this launch is about to replace, read before the install
       // because installing over a running app can end it already. The pid
@@ -1853,7 +1855,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       // read none is recorded.
       const before =
         executable && params.terminateExisting !== false
-          ? await lookupProcess(device, executable, { attempts: 1, signal })
+          ? await lookupProcess(device, executable, { attempts: 1, signal, appBundleName })
           : { queryFailed: false, pid: undefined };
       // Another session's capture, or the user's own running app: its state is
       // gone once this launch goes through, which is worth a line.
@@ -1896,6 +1898,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         deviceLabel: device.name,
         bundleId: resolvedBundleId,
         processName: executable,
+        appBundleName,
         logDir: logDir(ctx),
         collectLaunchResult: true,
         command: "xcrun",
@@ -2264,8 +2267,14 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         (params.processName === undefined || params.processName === capture.processName);
       const executable = params.processName ?? (sameTarget ? capture.processName : undefined) ??
         (bundleId === config.bundleId ? config.scheme : undefined);
-      const pid = (sameTarget ? capture.appPid : undefined) ??
-        (executable ? (await lookupProcess(device, executable, { signal })).pid : undefined);
+      let pid = sameTarget ? capture.appPid : undefined;
+      if (pid === undefined && executable) {
+        const appBundleName = (sameTarget ? capture.appBundleName : undefined) ?? await installedAppBundleName(device, bundleId, signal);
+        if (!appBundleName) throw new Error(`Cannot identify the installed app bundle for ${bundleId} on ${device.name}.`);
+        const lookup = await lookupProcess(device, executable, { signal, appBundleName });
+        if (lookup.queryFailed) throw new Error(`Cannot identify a unique running process for ${bundleId} on ${device.name}.`);
+        pid = lookup.pid;
+      }
       signal?.throwIfAborted();
       if (!pid) {
         return { content: [{ type: "text", text: `no running process for ${bundleId} on ${device.name}` }], details: {} };

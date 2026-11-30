@@ -90,7 +90,11 @@ async function session(t) {
     fi
     if [ -f "$root/slow-table" ]; then /bin/sleep 2; fi
     if [ -s "$root/pid" ]; then
-      printf '{"result":{"runningProcesses":[{"executable":"file:///private/var/containers/Bundle/Application/X/Probe.app/PlugIns/Widget.appex/Widget","processIdentifier":55},{"executable":"file:///private/var/containers/Bundle/Application/X/Probe.app/Probe","processIdentifier":%s}]}}\\n' "$(/bin/cat "$root/pid")"
+      if [ -f "$root/mismatched-app-name" ]; then
+        printf '{"result":{"runningProcesses":[{"executable":"file:///private/X/Other.app/Probe","processIdentifier":55},{"executable":"file:///private/X/Brand%%20Name.app/PlugIns/Widget.appex/Probe","processIdentifier":56},{"executable":"file:///private/X/Brand%%20Name.app/Probe","processIdentifier":%s}]}}\\n' "$(/bin/cat "$root/pid")"
+      else
+        printf '{"result":{"runningProcesses":[{"executable":"file:///private/var/containers/Bundle/Application/X/Probe.app/PlugIns/Widget.appex/Widget","processIdentifier":55},{"executable":"file:///private/var/containers/Bundle/Application/X/Probe.app/Probe","processIdentifier":%s}]}}\\n' "$(/bin/cat "$root/pid")"
+      fi
     else
       printf '{"result":{"runningProcesses":[{"executable":"file:///private/var/containers/Bundle/Application/X/Probe.app/PlugIns/Widget.appex/Widget","processIdentifier":55}]}}\\n'
     fi ;;
@@ -1611,6 +1615,16 @@ test("an unavailable process table does not hide the owned launch identity or it
   assert.equal(result.details.terminationReason, "FRONTBOARD 0x8BADF00D: scene-create watchdog transgression");
   assert.match(await readFile(result.details.crashReport, "utf8"), /"pid" : 4001,/);
   assert.equal((await s.capture()).appPid, 4001);
+});
+
+test("finds an app process when its .app wrapper differs from its executable", { timeout: 30_000 }, async t => {
+  const s = await session(t);
+  await s.flag("mismatched-app-name");
+  const appPath = join(s.root, "Brand Name.app");
+  await mkdir(appPath);
+  await writeFile(join(appPath, "Info.plist"), INFO_PLIST);
+  const launched = await s.ok({ action: "launch", ...s.prebuilt, appPath });
+  assert.equal(launched.details.capture.appPid, 4001);
 });
 
 test("missing or malformed native launch results never fall back to table PID or app name", { timeout: 60_000 }, async t => {

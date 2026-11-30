@@ -79,6 +79,24 @@ test("a change of any type counts, tracked or not, except the types no build rea
   assert.deepEqual(report.newComponentFiles.map(file => file.path), ["Classes/New.swift"]);
 });
 
+test("parses quoted, Unicode, arrow-containing and renamed Git paths", async t => {
+  const { git, write, changed, fingerprint } = await repository(t);
+  git("config", "core.quotePath", "true");
+  git("config", "status.renames", "true");
+  const path = "中文 -> file.swift";
+  await write(path, "// base\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "base");
+  await write(path, "// first edit\n");
+  assert.deepEqual(await changed(), [path]);
+  const first = await fingerprint();
+  await write(path, "// second edit changes the size\n");
+  assert.notEqual(await fingerprint(), first);
+  git("mv", path, "重命名.swift");
+  await write("other.swift", "// untracked\n");
+  assert.deepEqual((await changed()).sort(), ["other.swift", "重命名.swift"]);
+});
+
 test("a pod installed from outside the repository is part of the target's fingerprint", async t => {
   const { root, git, write, fingerprint } = await repository(t);
   const outside = await mkdtemp(join(tmpdir(), "xcodebug-outside-pod-"));

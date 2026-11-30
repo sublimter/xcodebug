@@ -366,7 +366,7 @@ GitHub created the issue: inspect the issue URL or repository before submitting 
 ## Change detection and pod install
 
 Every `build` and `launch` first inspects the working tree with
-`git status --porcelain -uall`:
+`git status --porcelain=v1 -z -uall`, preserving Unicode and literal path separators in Git's output:
 
 1. **Any change git reports** forces a rebuild + relaunch, tracked or not and
    whatever its type (`Podfile.rb`, an `.xcconfig`, a new image): a build that
@@ -545,6 +545,7 @@ own still launches first.
 When a PID cannot confirm startup, xcodebug waits up to 20 seconds for the console
 launch acknowledgement or for the bridge to exit. An unconfirmed launch fails
 without starting the shell command.
+Process lookup matches the executable directly inside its `.app` bundle; the bundle and executable names need not match.
 
 The two-step form remains available when the app is already up:
 

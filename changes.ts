@@ -260,11 +260,11 @@ export function hashString(value: string): string {
   return hash.toString(16).padStart(8, "0");
 }
 
-async function readGitStatus(repoRoot: string): Promise<{ ok: boolean; lines: string[]; reason?: string }> {
+async function readGitStatus(repoRoot: string): Promise<{ ok: boolean; records: string[]; reason?: string }> {
   const result = await runCommand(
     "git",
     [
-      "status", "--porcelain", "-uall", "--", ".",
+      "status", "--porcelain=v1", "-z", "-uall", "--", ".",
       // Same brand set as isRelevant: keeping one list means the pathspec and the
       // filter cannot disagree about which directories are agent state.
       ...AGENT_STATE_DIRS.flatMap((dir) => [`:!${dir}`, `:!*/${dir}`]),
@@ -272,9 +272,10 @@ async function readGitStatus(repoRoot: string): Promise<{ ok: boolean; lines: st
     { cwd: repoRoot, timeoutMs: 60_000, maxBytes: 8_000_000 },
   );
   if (result.code !== 0) {
-    return { ok: false, lines: [], reason: (result.stderr || result.stdout).trim().slice(0, 300) };
+    return { ok: false, records: [], reason: (result.stderr || result.stdout).trim().slice(0, 300) };
   }
-  return { ok: true, lines: result.stdout.split("\n").filter((line) => line.trim().length > 0) };
+  if (result.truncated) return { ok: false, records: [], reason: "git status output was truncated" };
+  return { ok: true, records: result.stdout.split("\0") };
 }
 
 /**
@@ -359,13 +360,13 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
   }
 
   const changed: ChangedFile[] = [];
-  for (const line of status.lines) {
-    const statusCode = line.slice(0, 2);
-    let path = line.slice(3).trim();
-    // Renames are reported as "old -> new"; the new path is what matters.
-    const arrow = path.indexOf(" -> ");
-    if (arrow >= 0) path = path.slice(arrow + 4);
-    path = path.replace(/^"|"$/g, "");
+  for (let i = 0; i < status.records.length; i++) {
+    const record = status.records[i];
+    if (!record) continue;
+    const statusCode = record.slice(0, 2);
+    const path = record.slice(3);
+    // Porcelain v1 -z reports the destination first, then the source.
+    if (/[RC]/.test(statusCode)) i++;
     if (!isRelevant(path)) continue;
     changed.push({
       status: statusCode,
