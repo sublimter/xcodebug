@@ -27,7 +27,12 @@ if (name === 'gh') {
   else console.log('https://github.com/sublimter/xcodebug/issues/73');
 } else {
   fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({name, args}) + '\\n');
-  console.log(args.includes('devices') ? '{"result":{"devices":[]}}' : 'fixture version');
+  if (name === 'xcrun' && args.includes('devices') && fs.existsSync(${JSON.stringify(join(root, "fail-devices"))})) {
+    console.error('fixture discovery failed');
+    process.exit(23);
+  }
+  setTimeout(() => console.log(args.includes('devices') ? '{"result":{"devices":[]}}' : 'fixture version'),
+    name === 'xcodebuild' && fs.existsSync(${JSON.stringify(join(root, "slow-probe"))}) ? 150 : 0);
 }
 `, { mode: 0o755 });
   }
@@ -90,7 +95,8 @@ if (name === 'gh') {
     }
     assert.fail(`feedback did not start: ${title}`);
   };
-  return { root, calls, request, action, native, slash, ctx, hooks, messages, notifications, records, feedbackStarted };
+  return { root, calls, request, action, native, slash, ctx, hooks, messages, notifications, records, feedbackStarted,
+    endInput: () => child.stdin.end() };
 }
 
 for (const platform of ["linux", "win32"]) {
@@ -101,13 +107,18 @@ for (const platform of ["linux", "win32"]) {
     await h.hooks.get("session_start")({}, ui);
     const warnings = h.notifications.filter(entry => entry.level === "warning");
     assert.equal(warnings.length, 1, "repeated session starts must not spam the user");
+    const { contents: [resource] } = await h.request("resources/read", { uri: "xcodebug://capabilities" });
+    const hostInfo = JSON.parse(resource.text);
+    assert.equal(hostInfo.platform, platform);
+    assert.equal(hostInfo.xcodeAvailable, false);
+    assert.deepEqual(hostInfo.targets, []);
     assert.match(warnings[0].message, new RegExp(platform));
     const tools = (await h.request("tools/list")).tools;
     assert.match(tools.find(tool => tool.name === "xcodebug").description, new RegExp(platform));
-    for (const action of ["devices", "changes", "build", "install", "launch", "syslog", "terminate", "restart"]) {
+    for (const action of ["devices", "changes", "build", "buildStatus", "install", "launch", "syslog", "terminate", "restart"]) {
       const native = await h.native({ action, workspace: "/missing-project" });
       assert.equal(native.isError, true);
-      assert.deepEqual(native.details, { code: "unsupported_platform", platform, action, requiredPlatform: "darwin" });
+      assert.deepEqual(native.details, { ...native.details, code: "unsupported_platform", platform, action, requiredPlatform: "darwin", retryable: false });
       const mcp = await h.action({ action, cwd: "/missing-project" });
       assert.equal(mcp.isError, true);
       assert.deepEqual(mcp.structuredContent, native.details);
@@ -135,7 +146,10 @@ for (const platform of ["linux", "win32"]) {
       assert.notEqual(diagnostic.isError, true);
       assert.equal(diagnostic.details.platform, platform);
       assert.match(diagnostic.content[0].text, /log dir: unavailable.*cannot locate the agent directory/);
-      await assert.rejects(h.native({ action: "history" }, context), /cannot locate the agent directory/);
+      const history = await h.native({ action: "history" }, context);
+      assert.equal(history.isError, true);
+      assert.equal(history.details.phase, "history");
+      assert.match(history.content[0].text, /cannot locate the agent directory/);
     } finally { Object.assign(process.env, overrides); }
     const created = await h.action({ action: "feedback", title: "Platform report", body: "Explicit body" });
     assert.equal(created.isError, false, created.content[0].text);
@@ -172,7 +186,7 @@ for (const platform of ["linux", "win32"]) {
     assert.equal((await running).isError, true);
     assert.throws(() => process.kill(mcpProcess.pid, 0), { code: "ESRCH" });
     if (platform === "win32") {
-      assert.deepEqual(stopped.structuredContent, { code: "unsupported_shell", platform, action: "stop", requiredShell: "/bin/sh" });
+      assert.deepEqual(stopped.structuredContent, { ...stopped.structuredContent, code: "unsupported_shell", platform, action: "stop", requiredShell: "/bin/sh", phase: "stop", retryable: false });
       assert.equal(stopped.details.primary.cleanupPending === true, false);
       const unavailable = await h.action({ action: "await", command: `touch '${marker}'`, cwd: "/missing-project" });
       assert.equal(unavailable.structuredContent.code, "unsupported_shell");
@@ -194,6 +208,49 @@ test("a Windows client can use Xcode actions on a Mac MCP execution host", { tim
   const result = await h.action({ action: "devices" });
   assert.notEqual(result.isError, true, result.content[0].text);
   assert.deepEqual(result.details.devices, []);
+  assert.equal(result.structuredContent.phase, "device");
+  assert.equal(result.structuredContent.diagnostics.physical, 0);
+  await rm(join(h.root, ".xcodebug.json"));
+  const missing = await h.action({ action: "install", cwd: h.root, device: "missing", appPath: "Probe.app" });
+  assert.equal(missing.isError, true);
+  assert.deepEqual(missing.structuredContent, { action: "install", phase: "device", retryable: false,
+    requestedTarget: { device: "missing", appPath: "Probe.app" } });
   const calls = (await readFile(h.calls, "utf8")).trim().split("\n").map(JSON.parse);
+  const { resources } = await h.request("resources/list", {});
+  assert.ok(resources.some(resource => resource.uri === "xcodebug://capabilities"));
+  const { contents: [resource] } = await h.request("resources/read", { uri: "xcodebug://capabilities" });
+  const hostInfo = JSON.parse(resource.text);
+  assert.equal(hostInfo.platform, "darwin");
+  assert.equal(hostInfo.xcodeAvailable, true);
+  assert.equal(hostInfo.xcodeVersion, "fixture version");
+  assert.deepEqual(hostInfo.targets, ["physical-ios-usb"]);
+  assert.equal(hostInfo.diagnostics.physical, 0);
   assert.equal(calls[0].name, "xcrun");
+});
+
+test("capture selection and device discovery failures are structured on both surfaces", { timeout: 8_000 }, async t => {
+  const h = await host(t, "darwin");
+  const missing = { action: "logs", captureId: "missing" };
+  const expected = { action: "logs", phase: "logs", retryable: false, requestedTarget: { captureId: "missing" } };
+  const rpc = await h.action(missing);
+  assert.equal(rpc.isError, true);
+  assert.deepEqual(rpc.structuredContent, expected);
+  await h.slash("logs captureId=missing", h.ctx);
+  const message = h.messages.at(-1);
+  assert.equal(message.details.isError, true);
+  for (const [key, value] of Object.entries(expected)) assert.deepEqual(message.details[key], value);
+  await writeFile(join(h.root, "fail-devices"), "");
+  const discovery = await h.action({ action: "devices" });
+  assert.equal(discovery.isError, true);
+  assert.deepEqual(discovery.structuredContent, { action: "devices", phase: "device", retryable: false, exitCode: 23, timedOut: false });
+  assert.match(discovery.content[0].text, /fixture discovery failed/);
+});
+
+test("MCP capabilities reply survives a client closing stdin", { timeout: 8_000 }, async t => {
+  const h = await host(t, "darwin");
+  await writeFile(join(h.root, "slow-probe"), "");
+  const reply = h.request("resources/read", { uri: "xcodebug://capabilities" });
+  h.endInput();
+  const { contents: [resource] } = await reply;
+  assert.equal(JSON.parse(resource.text).xcodeVersion, "fixture version");
 });

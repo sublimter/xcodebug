@@ -12,6 +12,7 @@ import type { Capture } from "./capture.ts";
 const MAX_ENDED_RUNS = 100;
 const RECORD_NAME = /^((?:console|syslog)-[a-z\d]+-[a-f\d]{8})\.json$/;
 const TEMP_NAME = /^\.(?:console|syslog)-[a-z\d]+-[a-f\d]{8}\.[a-f\d-]{36}\.tmp$/;
+const VERDICT_NAME = /^((?:console|syslog)-[a-z\d]+-[a-f\d]{8})\.verdict\.json$/;
 const text = Type.String();
 const number = Type.Integer();
 const optionalText = Type.Optional(text);
@@ -20,6 +21,7 @@ const strict = { additionalProperties: false };
 const Command = Type.Object({
   label: text, sha256: text, startedAt: number, endedAt: optionalNumber, exitCode: optionalNumber,
   durationMs: optionalNumber, timedOut: Type.Optional(Type.Boolean()), cancelled: Type.Optional(Type.Boolean()),
+  verdict: Type.Optional(Type.Enum(["passed", "cancelled", "command_timed_out", "command_failed", "app_crashed", "log_assertion_failed", "evidence_incomplete"])),
 }, strict);
 const Build = Type.Object({
   source: Type.Enum(["built", "reused", "prebuilt"]), appPath: text, scheme: optionalText,
@@ -40,6 +42,9 @@ const RecordSchema = Type.Object({
 
 type RunRecord = Static<typeof RecordSchema>;
 type RunCommand = Static<typeof Command>;
+const VerdictRecord = Type.Object({
+  sha256: text, startedAt: number, endedAt: number, verdict: Command.properties.verdict,
+}, strict);
 export type RunIdentity = Pick<RunRecord, "projectRoot" | "gitHead" | "fingerprint" | "build" | "udid"> & { primaryCaptureId?: string };
 type Update = Partial<Pick<RunRecord, "state" | "endReason" | "companionCaptureId" | "command" | "crashStatus">>;
 interface HistoryQuery { captureId?: string; device?: string; bundleId?: string; limit?: number }
@@ -75,19 +80,17 @@ function syncDirectory(path: string): void {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-/** Synchronous lifecycle checkpoints keep revisions in event order, including callbacks during session shutdown. */
-function writeRecord(logDir: string, record: RunRecord): void {
-  const dir = runDirectory(logDir, true)!;
-  const temp = join(dir, `.${record.captureId}.${randomUUID()}.tmp`);
+function writePrivateJSON(dir: string, captureId: string, filename: string, value: unknown): void {
+  const temp = join(dir, `.${captureId}.${randomUUID()}.tmp`);
   const fd = openSync(temp, "wx", 0o600);
   try {
     try {
-      writeFileSync(fd, JSON.stringify(record));
+      writeFileSync(fd, JSON.stringify(value));
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
-    renameSync(temp, join(dir, `${record.captureId}.json`));
+    renameSync(temp, join(dir, filename));
     syncDirectory(dir);
   } catch (error) {
     removeIfPresent(temp);
@@ -95,20 +98,49 @@ function writeRecord(logDir: string, record: RunRecord): void {
   }
 }
 
-function readRecord(path: string, id: string): { run: RunRecord; info: Stats } | undefined {
+/** Keep the v1 record readable by old clients with strict field validation. */
+function writeRecord(logDir: string, record: RunRecord, previous?: RunRecord): void {
+  const dir = runDirectory(logDir, true)!;
+  const { command, ...fields } = record;
+  const { verdict, ...legacyCommand } = command ?? {};
+  if (verdict && command?.endedAt !== undefined && command !== previous?.command) {
+    const { sha256, startedAt, endedAt } = command;
+    writePrivateJSON(dir, record.captureId, `${record.captureId}.verdict.json`, { sha256, startedAt, endedAt, verdict });
+  }
+  writePrivateJSON(dir, record.captureId, `${record.captureId}.json`, { ...fields, command: command && legacyCommand });
+}
+
+function readPrivateJSON(path: string): { value: unknown; info: Stats } | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const info = fstatSync(fd);
     if (!info.isFile() || !privateToUser(info) || info.size > 128 * 1024) return;
-    const run: unknown = JSON.parse(readFileSync(fd, "utf8"));
-    if (Check(RecordSchema, run) && run.captureId === id && run.ownerPid > 0 && run.ownerPid <= 0x7fffffff &&
-        Math.abs(run.startedAt) <= 8.64e15) return { run, info };
+    return { value: JSON.parse(readFileSync(fd, "utf8")), info };
   } catch (error) {
     if (!(error instanceof SyntaxError) && !["ENOENT", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+function readRecord(dir: string, id: string): { run: RunRecord; info: Stats } | undefined {
+  const entry = readPrivateJSON(join(dir, `${id}.json`));
+  const run = entry?.value;
+  if (!entry || !Check(RecordSchema, run) || run.captureId !== id || run.ownerPid <= 0 || run.ownerPid > 0x7fffffff ||
+      Math.abs(run.startedAt) > 8.64e15) return undefined;
+  if (run.command && run.command.endedAt !== undefined && run.command.verdict === undefined) {
+    try {
+      const extension = readPrivateJSON(join(dir, `${id}.verdict.json`))?.value;
+      if (Check(VerdictRecord, extension) && extension.sha256 === run.command.sha256 &&
+          extension.startedAt === run.command.startedAt && extension.endedAt === run.command.endedAt) {
+        run.command.verdict = extension.verdict;
+      }
+    } catch {
+      // An unreadable verdict must not hide a valid v1 record.
+    }
+  }
+  return { run, info: entry.info };
 }
 
 function observedState(run: RunRecord): RunRecord {
@@ -138,7 +170,7 @@ function availableRuns(dir: string, captureId?: string): Array<{ run: RunRecord;
     const id = RECORD_NAME.exec(file.name)?.[1];
     if (!file.isFile() || !id || (captureId !== undefined && id !== captureId)) continue;
     const path = join(dir, file.name);
-    const entry = readRecord(path, id);
+    const entry = readRecord(dir, id);
     if (entry) records.push({ ...entry, path, run: observedState(entry.run) });
   }
   return records.sort((a, b) => newestFirst(a.run, b.run));
@@ -156,8 +188,11 @@ export function pruneRunHistory(logDir: string, maxAgeMs: number): void {
     if (current?.ino === info.ino && current.dev === info.dev) removeIfPresent(path);
   }
   for (const file of readdirSync(dir, { withFileTypes: true })) {
-    if (!file.isFile() || !TEMP_NAME.test(file.name)) continue;
+    if (!file.isFile()) continue;
+    const verdict = VERDICT_NAME.exec(file.name);
+    if (!verdict && !TEMP_NAME.test(file.name)) continue;
     const path = join(dir, file.name);
+    if (verdict && lstatSync(join(dir, `${verdict[1]}.json`), { throwIfNoEntry: false })) continue;
     const info = lstatSync(path, { throwIfNoEntry: false });
     if (info?.isFile() && privateToUser(info) && info.mtimeMs < cutoff) removeIfPresent(path);
   }
@@ -229,7 +264,7 @@ export class RunHistory {
     if (JSON.stringify(run) === JSON.stringify(next)) return;
     const updated = { ...next, updatedAt: Date.now() };
     try {
-      writeRecord(logDir, updated);
+      writeRecord(logDir, updated, run);
       this.records.set(capture, { logDir, run: updated });
       if (state === "ended" && run.state !== state) pruneRunHistory(logDir, this.maxAgeMs);
     } catch (error) {

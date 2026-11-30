@@ -12,7 +12,7 @@ extension. MCP exposes the notice in the tool description, never as a stdout ban
 
 | Action | Non-macOS behavior |
 |---|---|
-| `devices`, `changes`, `build`, `install`, `launch`, `syslog`, `terminate`, `restart` | `unsupported_platform` before the execution queue, project/cwd checks or Xcode/device commands. `changes` currently resolves a device/target too. |
+| `devices`, `changes`, `build`, `buildStatus`, `install`, `launch`, `syslog`, `terminate`, `restart` | `unsupported_platform` before the execution queue, project/cwd checks or Xcode/device commands. `changes` currently resolves a device/target too. |
 | `doctor` | Reports platform and shell capabilities without Xcode probes; project cwd is not required when omitted. Missing optional metadata, such as the log directory, is reported without losing the rest of the diagnosis. |
 | `feedback`, `history`, `status`, `stop` | Remain available with their usual dependencies and session constraints. Feedback still needs authenticated `gh`; stop still cancels work and cleans up. |
 | `logs`, `wait` | Still require a valid capture; no platform restriction is added to local capture queries. |
@@ -148,6 +148,42 @@ in the same client session for `launch` → `logs`/`wait` → `restart`/`stop`.
 `history` can look up earlier runs stored under the same log directory, but it
 does not restore a live capture or cursor in another client.
 
+## Structured action results
+
+Results include `action`, `phase`, and `retryable` alongside the existing text
+and details. `requestedTarget` contains the explicit selectors. `target` records
+the device, Xcode target, product, or capture resolved by the action. A failure
+during `launch` can report `device`, `project`, `changes`, `podInstall`, `build`,
+`install`, `launch`, or `capture`. Subprocess exits and available log paths are
+reported as `exitCode` and `logFile`. A recorded timeout is marked retryable.
+These fields are available to native commands and in MCP `structuredContent`.
+Appended commands also expose their run `verdict` and command summary in these results.
+
+`devices` adds `diagnostics` with counts for physical devices, simulators,
+USB/network transports, connected devices, and selectable physical targets.
+Simulators remain visible for diagnosis and are never selected for execution.
+`status` keeps the full `captures` list and adds `summary` counts for running,
+ended, console, and syslog captures plus the active capture ID.
+`status.summary.activeCaptures` maps each active device's CoreDevice identifier
+to its capture. `logs`, `wait` and `await` require `captureId` or a unique `device`
+when multiple devices are active. `stop device=<id>` stops that device's
+registered and starting captures. Bare `stop` stops every capture and cancels
+outstanding operations.
+
+Use `logs format=jsonl` to receive one JSON object per captured line with
+`index`, host `at` (epoch milliseconds), `text`, and `stream` when known. An
+empty result has no rows. `cursor`, `shown`, `missing`, and `truncated` are
+returned in the result metadata. `grep`, `context`, `limit`, and `since` work
+with either output format.
+
+Use `export captureId=<id>` to create a private local `.tar.gz` from the
+recorded run and its companion channel. The default contains a manifest with
+run states, timings, and verdicts. `includeLogs=true` adds available raw capture,
+build, and crash files referenced by the run, subject to the 160 MiB cap. The
+manifest records files omitted from the export. Raw files can contain sensitive
+data. The bundle stays on the execution host and is never attached to feedback.
+Completed bundles follow the 30-day log retention policy.
+
 ## MCP logs and display
 
 MCP accepts `push=off` only. Read logs with `logs` or `wait`; neither the
@@ -158,6 +194,11 @@ read may omit.
 MCP logs default to `~/.xcodebug/logs/xcodebug/`. To change the base directory,
 set `XCODEBUG_AGENT_DIR`. The tool reports the exact log path.
 
+
+MCP clients can list and read `xcodebug://capabilities` using `resources/list`
+and `resources/read`. It reports the execution host's platform, architecture,
+xcodebug and Xcode versions, shell support, and device counts. The probe works
+without project `cwd` and while a tool request is running.
 ## Xcode's own MCP
 
 Xcode 27.1 ships an MCP server of its own (`xcrun mcpbridge`) with 54 tools:
@@ -247,6 +288,19 @@ Configured workspace, project and derived-data paths are relative to this file;
 explicit paths and relative `xcodebuildArgs` are resolved by the invocation
 directory and Xcode respectively. Arguments are ordered argv elements, not a
 shell string. Explicit options take precedence over configuration.
+
+Define named overrides under `profiles`, for example
+`"profiles": {"qa": {"scheme": "MyAppQA", "configuration": "Release"}}`.
+Select one with `/xcodebug launch profile=qa`. Explicit arguments override the
+profile, which overrides the top-level defaults. A profile can replace a
+configured project with a workspace or vice versa. Arrays and `environment`
+replace the corresponding top-level values. Profile paths are relative to
+the file that defines them. Use `launch` to select a different profile.
+
+`buildStatus` resolves the same target as `build`. It reports `missing`,
+`reusable`, or `stale` for this process's cache, alongside the fingerprint,
+product, and build log when available. It previews the CocoaPods and product
+checks without running a build or installing anything.
 
 Invalid JSON or invalid field types are errors, not absent config. `doctor`
 reports the selected path or error. `devices`, `logs`, `wait`, `history`,
@@ -415,8 +469,11 @@ goal, bundleId, processName, device, scheme/workspace/project, configuration,
 derivedDataPath, xcodebuildArgs, args, environment, push, match, dualChannel - are each
 overridden by an explicit one (`/xcodebug restart device=My-iPhone`), so an
 override is never silently ignored. `installPods` and `timeoutSeconds` are
-per-invocation and always pass through. It remembers one launch - the most
-recent - so after launching a second app, `restart` targets that second app.
+per-invocation and always pass through. The session remembers its most recent
+launch for each device. A bare `restart` replays the most recent launch even
+after its capture stops. Pass `restart device=<id>` when several devices are
+active. With one remembered launch, a different explicit `device` replays the
+same recipe on the resolved device.
 The shell line a launch carried with `command=` is remembered too, and `restart`
 runs it again after the relaunch - that is what closes the edit → restart → test
 loop. Pass a new `command="..."` to override it, or `command=""` to clear it so
@@ -484,6 +541,9 @@ That single line does the whole linkage run:
 its own. That ordering is the point: a command is only meaningful when the app is
 already built, launched and being captured, so `/xcodebug command="..."` on its
 own still launches first.
+When a PID cannot confirm startup, xcodebug waits up to 20 seconds for the console
+launch acknowledgement or for the bridge to exit. An unconfirmed launch fails
+without starting the shell command.
 
 The two-step form remains available when the app is already up:
 
@@ -527,6 +587,17 @@ successful "run finished". Two things about the capture are reported when they
 happened, because either one changes what the log means: that it was no longer
 capturing when the command finished (with the reason, or the last line logged),
 and that a console reattach relaunched the app during the run.
+
+`await command="npm test" captureId=<id> successMatch="sync completed"
+failureMatch="sync failed"` requires a running capture. Both patterns are
+optional and accept `regex=true`. The command runs once. The assertions inspect
+the capture's exclusive cursor interval from command start through completion.
+A forbidden match fails the run regardless of the required match. Missing
+evidence or an interrupted capture yields `evidence_incomplete` when the
+assertions cannot be established. The reply includes the command exit code,
+the run `verdict`, and the matching line indices. A confirmed crash during the
+command gives `app_crashed`, even if the shell exits zero. Without log assertions,
+the shell's exit code, timeout and cancellation still control tool success.
 
 ### What the model does with it
 
@@ -658,10 +729,10 @@ session.
 - Native pushed log batches are **hidden from the transcript** (`display: false`)
   but delivered to the model, subject to the per-batch limit. MCP does not push
   batches; neither MCP live display adds logs to model context.
-- `/xcodebug stop` (or `action=stop`) without `captureId` cancels executing/queued
-  work and closes **every running capture**, including during a build or command
-  with no capture yet. An ID scopes the stop to that capture and its companion,
-  leaving unrelated work alone. `keepApp=false` also terminates the app.
+- Bare `/xcodebug stop` (or `action=stop`) cancels executing and queued work and
+  closes every running capture, including during a build or command with no
+  capture yet. `captureId` scopes the stop to that capture and its companion.
+  `device` scopes it to that device's captures. `keepApp=false` also terminates the app.
 
 ## Usage
 
@@ -767,9 +838,10 @@ cancellation, a disconnected bridge or an ended capture cannot prove absence.
 Filter by exact `captureId`, `device` (name or ID), or `bundleId`; default limit
 is 20, maximum 100. Records link primary and companion captures to the log
 paths, device, Git HEAD, build fingerprint and build provenance when known.
-A bound command contributes a short label, SHA-256 and exit outcome, not the
-raw shell line, arguments or output. Finished records are retained for up to
-30 days and at most 100 ended runs. `history` does not reattach to a capture.
+A bound command contributes a short label, SHA-256 and exit outcome. New clients
+also read its verdict from a companion file. When that file is unreadable, the
+v1 run record remains available to `history` and `export`. Finished records are
+retained for up to 30 days and at most 100 ended runs.
 
 
 ### `syslog`: attach without relaunching

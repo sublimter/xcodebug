@@ -18,14 +18,15 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { parameters, parseCommandArgs, validateParameters, type ToolParams } from "./parameters.ts";
 import { Capture } from "./capture.ts";
 import { clipBytes, formatEvidenceLines, formatLogLines, MAX_REPLY_BYTES } from "./log-output.ts";
-import { waitForEvidence } from "./log-wait.ts";
+import { checkRunEvidence, waitForEvidence } from "./log-wait.ts";
 import { runtimeVersion } from "./version.ts";
 import { commandIdentity, pruneRunHistory, RunHistory, runHistoryResult, type RunIdentity } from "./history.ts";
-import { describeDevices, findProcessPid, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
-import { asRecord, lastLines, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
+import { describeDevices, diagnoseDevices, findProcessPid, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
+import { asRecord, asString, lastLines, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
 import { buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
 import { checkPodLockSync, describeChanges, detectChanges, directorySignature, runPodInstall, type ChangeReport } from "./changes.ts";
 import { clearArchives, pruneLogs } from "./archive.ts";
+import { exportDiagnostics } from "./diagnostic-export.ts";
 import { detectContainer, readConfigDetails, withContainer, type ProjectConfig } from "./project.ts";
 import { submitFeedback } from "./feedback.ts";
 import { availabilityError, platformNotice, shellUnavailable } from "./platform.ts";
@@ -67,13 +68,13 @@ const LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
  * defaults the file was written to override. Listed as exemptions so that an
  * action added later refuses too.
  */
-const CONFIG_FREE_ACTIONS = new Set(["doctor", "devices", "logs", "wait", "history", "status", "stop", "await", "feedback"]);
+const CONFIG_FREE_ACTIONS = new Set(["doctor", "devices", "logs", "wait", "history", "export", "status", "stop", "await", "feedback"]);
 
 interface SessionState {
   captures: Map<string, Capture>;
+  focusedCapture?: Capture;
   /** Permanently ended captures, ordered by completion time for bounded history. */
   endedCaptures: Set<string>;
-  activeCaptureId?: string;
   pushTimers: Map<string, ReturnType<typeof setInterval>>;
   pushCursors: Map<string, number>;
   /**
@@ -101,41 +102,7 @@ interface SessionState {
   statusTimer?: ReturnType<typeof setInterval>;
   /** capture id -> syslog silence watchdog. */
   watchdogs: Map<string, ReturnType<typeof setInterval>>;
-  /**
-   * What a `restart` needs in order to relaunch the same app.
-   *
-   * `/xcodebug restart` is the mid-run answer to "I just changed the code": it
-   * rebuilds, relaunches and reattaches without the user retyping the phrase or
-   * the device. Holds one launch - the most recent in this session - which is
-   * what the edit/restart loop needs; launching a second app replaces it, so
-   * `restart` always targets the app launched last.
-   */
-  lastLaunch?: {
-    cwd: string;
-    bundleId: string;
-    processName?: string;
-    goal?: string;
-    args?: string[];
-    environment?: Record<string, string>;
-    device?: string;
-    scheme?: string;
-    workspace?: string;
-    project?: string;
-    configuration?: string;
-    xcodebuildArgs?: string[];
-    derivedDataPath?: string;
-    push?: "off" | "context" | "wake";
-    match?: string;
-    dualChannel?: boolean;
-    /**
-     * The shell line this run was started with, if any.
-     *
-     * A `restart` after a code edit is usually the first half of an
-     * edit→restart→test loop; dropping the command would force the user to
-     * retype it every cycle.
-     */
-    command?: string;
-  };
+  launches: Map<string, LaunchRecipe>;
   /**
    * What the run is doing before any capture exists (pod install, building,
    * installing). Rendered in the same footer/widget the captures later use, so
@@ -143,6 +110,11 @@ interface SessionState {
    * stream of one-off messages.
    */
   runPhase?: { label: string; startedAt: number };
+}
+
+interface LaunchRecipe {
+  cwd: string;
+  params: ToolParams;
 }
 
 /**
@@ -347,6 +319,79 @@ function replyText(text: string, action?: string): string {
   const note = `\n${warning}`;
   return action === "logs" || action === "wait" ? appendEvidenceNote(text, note) : text + note;
 }
+type ActionResult = {
+  content: Array<{ type: "text"; text: string }>;
+  details: unknown;
+  isError?: boolean;
+};
+type ResultPhase = "diagnose" | "device" | "project" | "changes" | "podInstall" | "build" | "install" | "launch" | "capture" | "logs" | "wait" | "history" | "export" | "status" | "stop" | "terminate" | "command" | "feedback";
+type ActionTarget = Pick<Partial<BuildTarget>, "workspace" | "project" | "scheme" | "configuration"> & {
+  device?: string; deviceId?: string; udid?: string; bundleId?: string; appPath?: string; captureId?: string; processName?: string;
+};
+type ActionContext = { phase?: ResultPhase; target: ActionTarget; restart?: LaunchRecipe; device?: DeviceInfo };
+
+function phaseForAction(action: ToolParams["action"]): ResultPhase {
+  if (action === "devices") return "device";
+  if (action === "doctor") return "diagnose";
+  if (action === "launch" || action === "restart") return "launch";
+  if (action === "syslog") return "capture";
+  if (action === "buildStatus") return "build";
+  if (action === "await") return "command";
+  if (action === "logs") return "logs";
+  if (action === "wait") return "wait";
+  if (action === "history") return "history";
+  if (action === "status") return "status";
+  if (action === "stop") return "stop";
+  if (action === "terminate") return "terminate";
+  if (action === "feedback") return "feedback";
+  return action;
+}
+
+function requestedTarget(params: ToolParams): Record<string, string> | undefined {
+  const { device, scheme, workspace, project, configuration, bundleId, appPath, captureId, processName, profile } = params;
+  const target = Object.fromEntries(Object.entries({ device, scheme, workspace, project, configuration, bundleId, appPath, captureId, processName, profile })
+    .filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+  return Object.keys(target).length > 0 ? target : undefined;
+}
+
+function recordDevice(target: ActionTarget, device: DeviceInfo): void {
+  Object.assign(target, { device: device.name, deviceId: device.id, udid: device.udid });
+}
+
+function matchesDevice(selector: string, ...identifiers: Array<string | undefined>): boolean {
+  const match = selector.trim().toLowerCase();
+  return match !== "" && identifiers.some(value => value?.toLowerCase() === match);
+}
+
+function recordBuildTarget(target: ActionTarget, build: BuildTarget): void {
+  const { workspace, project, scheme, configuration } = build;
+  Object.assign(target, { workspace, project, scheme, configuration });
+}
+
+function enrichActionResult<T extends ActionResult>(params: ToolParams, result: T): T {
+  const details = asRecord(result.details);
+  if (details.code === "unsupported_platform" || details.code === "unsupported_shell") return result;
+  const requested = requestedTarget(params);
+  return {
+    ...result,
+    details: {
+      ...details,
+      action: details.action ?? params.action,
+      phase: details.phase ?? phaseForAction(params.action),
+      retryable: details.retryable ?? (result.isError === true && details.timedOut === true && details.cancelled !== true),
+      ...(requested ? { requestedTarget: requested } : {}),
+    },
+  } as T;
+}
+
+function actionFailure(error: unknown): ActionResult {
+  const { exitCode, timedOut } = asRecord(error);
+  return {
+    content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+    details: { ...(typeof exitCode === "number" ? { exitCode } : {}), ...(typeof timedOut === "boolean" ? { timedOut } : {}) },
+    isError: true,
+  };
+}
 
 export default function xcodebug(pi: ExtensionAPI): void {
   const hostNotice = platformNotice();
@@ -360,6 +405,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
   const state: SessionState = {
     captures: new Map(),
     endedCaptures: new Set(),
+    launches: new Map(),
     pushTimers: new Map(),
     pushCursors: new Map(),
     builds: new Map(),
@@ -382,11 +428,6 @@ export default function xcodebug(pi: ExtensionAPI): void {
     captures: Set<Capture>;
     terminateCaptures: boolean;
     settled: Promise<void>;
-  };
-  type ActionResult = {
-    content: Array<{ type: "text"; text: string }>;
-    details: unknown;
-    isError?: boolean;
   };
   type ActionUpdate = (update: ActionResult) => void;
   type OperationResult = ActionResult & { ranCommand: boolean };
@@ -418,7 +459,8 @@ export default function xcodebug(pi: ExtensionAPI): void {
       await startup;
       if (shuttingDown) throw new Error("xcodebug session is shutting down");
       signal?.throwIfAborted();
-      if (!capture.stoppedByUser && !capture.processExited) history.update(capture, { state: "running" });
+      if (capture.stoppedByUser) throw new Error(`Capture ${capture.id} stopped during startup.`);
+      if (!capture.processExited) history.update(capture, { state: "running" });
     } catch (error) {
       history.update(capture, { state: capture.stoppedByUser || identity ? "ended" : "reconnecting",
         endReason: identity && !capture.stoppedByUser ? "capture failed to start" : undefined });
@@ -549,6 +591,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
 
   /** Release live bookkeeping and retain only the most recent ended captures. */
   const releaseCapture = (capture: Capture): void => {
+    if (state.focusedCapture === capture) state.focusedCapture = undefined;
     stopPush(capture.id);
     stopWatchdog(capture.id);
     unlinkCompanion(capture);
@@ -562,7 +605,6 @@ export default function xcodebug(pi: ExtensionAPI): void {
       state.endedCaptures.delete(oldest);
       state.captures.delete(oldest);
     }
-    if (state.activeCaptureId === capture.id) state.activeCaptureId = undefined;
     if (!state.runPhase && ![...state.captures.values()].some((c) => c.running)) stopStatusTicker();
     refreshStatus();
   };
@@ -609,6 +651,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
   };
 
   const stopCapture = (capture: Capture, terminateApp: boolean): void => {
+    if (state.focusedCapture === capture) state.focusedCapture = undefined;
     stopPush(capture.id);
     stopWatchdog(capture.id);
     // The syslog channel is a companion of the console capture; stop it too so
@@ -623,8 +666,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
     refreshStatus();
     history.stop(capture, terminateApp ? "terminated" : "capture stopped");
     capture.stop(terminateApp);
-    if (!capture.running) releaseCapture(capture);
-    if (state.activeCaptureId === capture.id) state.activeCaptureId = undefined;
+    if (!capture.running && state.captures.has(capture.id)) releaseCapture(capture);
   };
   const joinCaptureExits = (captures: Capture[]): Promise<void>[] => captures.map(capture => {
     if (!capture.running) return Promise.resolve();
@@ -1085,23 +1127,11 @@ export default function xcodebug(pi: ExtensionAPI): void {
   };
 
 
-  /**
-   * Retire the previous cycle's capture for one app.
-   *
-   * A verification loop is conclude -> edit -> relaunch, so a new capture must
-   * end the old one for that app: otherwise the stale bridge keeps pushing
-   * lines into the session (interleaved with the new run) and shows up as a
-   * second live capture in `status`.
-   *
-   * Scoped by app rather than global: several apps are debugged in one session,
-   * and relaunching one must not silence the others. `processName` is the app's
-   * executable, which is what both channels record; a capture with no
-   * processName cannot be matched and is left alone rather than guessed at.
-   */
-  const stopRunningCaptures = async (processName: string | undefined, exceptId?: string): Promise<void> => {
-    if (!processName) return;
-    const running = [...state.captures.values()].filter(
-      (c) => c.running && c.processName === processName && c.id !== exceptId,
+  /** Retire a superseded bridge on this phone, including one awaiting a reconnect. */
+  const stopRunningCaptures = async (deviceId: string, bundleId: string, processName?: string): Promise<void> => {
+    const running = [...state.captures.values()].filter(capture =>
+      capture.deviceId === deviceId && !capture.stoppedByUser &&
+      (capture.bundleId === bundleId || (processName !== undefined && capture.processName === processName)),
     );
     for (const capture of running) {
       stopCapture(capture, false);
@@ -1111,37 +1141,44 @@ export default function xcodebug(pi: ExtensionAPI): void {
     }
   };
 
-  const requireCapture = (captureId?: string): Capture => {
-    // A capture that exited (app quit or crashed) clears activeCaptureId but stays
-    // in the map so its log file is still reachable. With one candidate left, an
-    // explicit id is unnecessary — without this, `logs`/`wait` report a puzzling
-    // `Unknown capture ""` even though the capture is right there.
-    //
-    // A launch records a console primary and a syslog companion. If activeCaptureId
-    // has been cleared, implicit reads/waits still prefer the running primary
-    // rather than selecting the companion's duplicate stream.
-    const running = [...state.captures.values()].filter((c) => c.running);
-    const runningPrimaries = running.filter((c) => !isCompanion(c));
-    const fallback =
-      captureId === undefined && !state.activeCaptureId
-        ? (state.captures.size === 1
-            ? state.captures.values().next().value
-            : runningPrimaries.length === 1
-              ? runningPrimaries[0]
-              : undefined)
-        : undefined;
-    const id = captureId ?? state.activeCaptureId ?? fallback?.id;
-    const capture = id !== undefined ? state.captures.get(id) : undefined;
+  const captureMatchesDevice = (capture: Capture, selector: string): boolean =>
+    matchesDevice(selector, capture.deviceLabel, capture.deviceId, capture.udid);
+
+  const activeCaptures = (selector?: string): Map<string, Capture> => {
+    const active = new Map<string, Capture>();
+    for (const capture of state.captures.values()) {
+      if (capture.stoppedByUser || isCompanion(capture) || (selector !== undefined && !captureMatchesDevice(capture, selector))) continue;
+      active.set(capture.deviceId, capture);
+    }
+    return active;
+  };
+
+  const activeCapture = (selector?: string): Capture | undefined => {
+    const active = activeCaptures(selector);
+    if (active.size > 1) throw new Error("Several devices have active captures. Pass captureId or a unique device identifier.");
+    return selector === undefined ? state.focusedCapture : active.values().next().value;
+  };
+
+  const requireCapture = (captureId?: string, device?: string): Capture => {
+    if (captureId !== undefined) {
+      const capture = state.captures.get(captureId);
+      if (capture && (device === undefined || captureMatchesDevice(capture, device))) return capture;
+      throw new Error(`Unknown capture "${captureId}"${device === undefined ? "" : ` on ${device}`}.`);
+    }
+    const selected = activeCapture(device);
+    if (selected) return selected;
+    const knownCaptures = [...state.captures.values()].filter(capture => device === undefined || captureMatchesDevice(capture, device));
+    const running = knownCaptures.filter(capture => capture.running && !capture.stoppedByUser && !isCompanion(capture));
+    const capture = knownCaptures.length === 1 ? knownCaptures[0] : running.length === 1 ? running[0] : undefined;
     if (!capture) {
-      const known = [...state.captures.values()].map(
-        (item) => `${item.id} (${item.mode}${item.running ? ", running" : ", ended"})`,
+      const known = knownCaptures.map(
+        (item) => `${item.id} (${item.deviceLabel}, ${item.mode}${item.running ? ", running" : ", ended"})`,
       );
       // Naming the ids matters here: several captures means the caller must pick
       // one, and an empty selector in the message reads like a bug in the tool.
       throw new Error(
         known.length > 0
-          ? `${captureId !== undefined ? `Unknown capture "${captureId}"` : "Several captures exist and none is active"} ` +
-            `- pass captureId. Known: ${known.join(", ")}`
+          ? `Several captures exist and none is active - pass captureId. Known: ${known.join(", ")}`
           : "No active capture. Run xcodebug with action=launch (or action=syslog) first.",
       );
     }
@@ -1174,11 +1211,10 @@ export default function xcodebug(pi: ExtensionAPI): void {
     /** Which of this session's builds would be reused; without one, a build is always needed. */
     buildKey?: string;
     preview?: boolean;
-  }): Promise<{ report: ChangeReport; needsBuild: boolean; podInstall?: string; podInstallNeeded?: boolean; podInstallFailed: boolean; notes: string[] }> => {
+  }): Promise<{ report: ChangeReport; needsBuild: boolean; podInstall?: string; podInstallNeeded?: boolean; podInstallFailure?: { exitCode: number; timedOut: boolean; logFile: string }; notes: string[] }> => {
     let report = await detectChanges(options.root, options.containerPath);
     const notes: string[] = [];
     let podInstallNote: string | undefined;
-    let podInstallFailed = false;
 
     // Key on the set of new component files, not the whole-tree fingerprint:
     // an untracked pod file keeps showing up in git status, so a whole-tree key
@@ -1208,7 +1244,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
       // pod install only runs in the directory that owns this container's
       // Podfile. Searching elsewhere risks reinstalling another project's pods.
       if (options.preview && podfileDir) {
-        return { report, needsBuild: true, podInstallNeeded: true, podInstallFailed: false, notes };
+        return { report, needsBuild: true, podInstallNeeded: true, notes };
       }
       if (!podfileDir) {
         notes.push(
@@ -1227,7 +1263,8 @@ export default function xcodebug(pi: ExtensionAPI): void {
         });
         podInstallNote = `${outcome.message}\nlog: ${outcome.logFile}`;
         if (!outcome.ok) {
-          return { report, needsBuild: false, podInstall: podInstallNote, podInstallFailed: true, notes };
+          const { exitCode, timedOut, logFile } = outcome;
+          return { report, needsBuild: false, podInstall: podInstallNote, podInstallFailure: { exitCode, timedOut, logFile }, notes };
         }
         // pod install rewrites Podfile.lock and the Pods project, so re-read the
         // tree: storing the pre-install fingerprint would make the next launch
@@ -1259,7 +1296,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
       built?.fingerprint !== report.fingerprint ||
       (await directorySignature(built.appPath)) !== built.product;
 
-    return { report, needsBuild, podInstall: podInstallNote, podInstallFailed, notes };
+    return { report, needsBuild, podInstall: podInstallNote, notes };
   };
 
   /**
@@ -1315,47 +1352,42 @@ export default function xcodebug(pi: ExtensionAPI): void {
     const startedAt = Date.now();
     // The capture is optional on purpose: a case run with nothing being
     // captured still reports its exit code instead of failing.
-    const target = params.captureId !== undefined
-      ? state.captures.get(params.captureId)
-      : state.activeCaptureId
-        ? state.captures.get(state.activeCaptureId)
-        : undefined;
+    const target = params.captureId !== undefined ? requireCapture(params.captureId, params.device)
+      : params.action === "stop" ? undefined : activeCapture(params.device);
+    if (!target && params.device !== undefined && params.action === "await") throw new Error(`No active capture on ${params.device}.`);
 
-    let bin: string;
-    let argv: string[];
-    let cwd: string | undefined;
-    let label: string;
-    if (!params.command) {
-      throw new Error('await needs command="<shell line>".');
-    }
+    const label = params.command;
+    if (!label) throw new Error('await needs command="<shell line>".');
     const unavailable = shellUnavailable(params.action);
     if (unavailable) return { text: unavailable.content[0]!.text, details: unavailable.details, isError: true };
-    // A shell line, not an argv: the user pastes what they would type, which
-    // includes the `cd` into whatever repo owns the test runner.
-    bin = "/bin/sh";
-    argv = ["-lc", params.command];
-    cwd = root;
-    label = params.command;
-
-    const since = target?.status().cursor ?? 0;
-    const linesAtStart = target?.status().lineCount ?? 0;
-    const relaunchesAtStart = target?.relaunches ?? 0;
-    const command = commandIdentity(params.command, startedAt);
+    const success = toFilter(params.successMatch, params.regex);
+    const failure = toFilter(params.failureMatch, params.regex);
+    const checking = success !== undefined || failure !== undefined;
+    const before = target?.status();
+    if (checking && (!target || !before?.running || target.processExited || target.stoppedByUser || before.error)) {
+      return { text: "Log assertions require a running capture. The command was not started.",
+        details: { verdict: "capture_unavailable", captureId: target?.id }, isError: true };
+    }
+    const since = before?.cursor ?? 0;
+    const coverage = target?.coverageSince;
+    const relaunchesAtStart = before?.relaunches ?? 0;
+    const command = commandIdentity(label, startedAt);
     if (target) history.update(target, { command });
-    const result = await runCommand(bin, argv, {
-      cwd,
+    const result = await runCommand("/bin/sh", ["-lc", label], {
+      cwd: root,
       timeoutMs,
       signal,
       // Keep the tail only: a full test log can run to megabytes, and the
       // console capture already holds the app side of the story.
       maxBytes: 400_000,
     });
-    if (target) {
-      const endedAt = Date.now();
-      history.update(target, { command: { ...command, endedAt, durationMs: endedAt - startedAt,
-        exitCode: result.code, timedOut: result.timedOut, cancelled: signal?.aborted } });
-    }
-    const elapsedS = Math.round((Date.now() - startedAt) / 1000);
+    const after = target?.status();
+    const endedAt = Date.now();
+    const commandResult = { ...command, endedAt, durationMs: endedAt - startedAt,
+      exitCode: result.code, timedOut: result.timedOut, cancelled: signal?.aborted === true };
+    const elapsedS = Math.round(commandResult.durationMs / 1000);
+    const continuous = target !== undefined && after?.running === true && !after.error && !target.processExited &&
+      !target.stoppedByUser && target.coverageSince === coverage && after.relaunches === relaunchesAtStart && after.pid === before?.pid;
 
     // Stopping is scoped to the targeted capture: a second app under debug
     // keeps streaming. Completion leaves the app running unless a concurrent
@@ -1378,13 +1410,21 @@ export default function xcodebug(pi: ExtensionAPI): void {
           ? `${target.id} was already stopped`
           : `warning: ${target.id} was no longer capturing when the command finished${whyEnded(target)}`;
       const status = target.status();
-      const added = Math.max(0, status.lineCount - linesAtStart);
+      const added = Math.max(0, status.lineCount - (before?.lineCount ?? 0));
       captureNote = `${how} · ${added} new line(s) · ${status.logFile}`;
       const relaunched = target.relaunches - relaunchesAtStart;
       if (relaunched > 0) {
         captureNote += `\nwarning: a console reattach relaunched the app ${relaunched} time(s) during this run; lines after a relaunch come from a fresh instance`;
       }
     }
+
+    const checked = checking && target && after && !signal?.aborted
+      ? await checkRunEvidence(target, { since, until: after.cursor, continuous, success, failure, signal }) : undefined;
+    const runVerdict = signal?.aborted ? "cancelled" : result.timedOut ? "command_timed_out"
+      : target?.crashReport && target.naturalExitAt !== undefined && target.naturalExitAt >= startedAt ? "app_crashed"
+        : result.code !== 0 ? "command_failed"
+        : checked?.verdict ?? "passed";
+    if (target) history.update(target, { command: { ...commandResult, cancelled: signal?.aborted === true, verdict: runVerdict } });
 
     const verdict = signal?.aborted
       ? "cancelled"
@@ -1395,6 +1435,10 @@ export default function xcodebug(pi: ExtensionAPI): void {
     const text = [
       `awaited ${label} · ${verdict} · ${elapsedS}s`,
       captureNote,
+      params.action === "await" ? `run verdict: ${runVerdict}` : "",
+      checked ? `capture lines (${since}, ${checked.evidence.until}] · missing ${checked.evidence.missing}` : "",
+      checked?.evidence.successLine !== undefined ? `required log matched at ${checked.evidence.successLine}` : "",
+      checked?.evidence.failureLine !== undefined ? `forbidden log matched at ${checked.evidence.failureLine}` : "",
       target ? `next: xcodebug action=logs captureId=${target.id} since=${since} - analyse the app side of this run` : "",
       tail ? `--- last output ---\n${tail}` : "",
     ].filter(Boolean).join("\n");
@@ -1407,14 +1451,17 @@ export default function xcodebug(pi: ExtensionAPI): void {
         timedOut: result.timedOut,
         cancelled: signal?.aborted === true,
         elapsedSeconds: elapsedS,
+        verdict: runVerdict,
+        evidence: checked?.evidence,
+        commandSummary: { label: command.label, durationMs: commandResult.durationMs, outputTruncated: result.truncated },
         captureId: target?.id,
+        target: target && { captureId: target.id, device: target.deviceLabel, deviceId: target.deviceId, bundleId: target.bundleId },
+        logFile: target?.logFile,
         cursor: since,
         terminationReason: target?.terminationReason,
         crashReport: target?.crashReport,
       },
-      // A non-zero exit is a failed case, and the caller must see it as such
-      // rather than as a successful "run finished".
-      isError: signal?.aborted === true || result.timedOut || result.code !== 0,
+      isError: signal?.aborted === true || result.timedOut || result.code !== 0 || (checking && runVerdict !== "passed"),
     };
   };
 
@@ -1431,22 +1478,27 @@ export default function xcodebug(pi: ExtensionAPI): void {
     signal: AbortSignal | undefined,
     onUpdate: ActionUpdate | undefined,
     stopContext?: { targets: Capture[]; cancelledOperations: number; cleanupPending: boolean },
+    execution: ActionContext = { target: {} },
   ): Promise<ActionResult> => {
     const action = params.action;
+    const resolved = execution.target;
     const onMac = process.platform === "darwin";
     const control = action === "stop" || (action === "status" && params.command === undefined);
     if (!control || !activeOperation) state.uiCtx = ctx;
     const configRead = ((action === "doctor" && onMac) || (action !== "restart" && !CONFIG_FREE_ACTIONS.has(action)))
-      ? await readConfigDetails(projectRoot).then(
+      ? await readConfigDetails(projectRoot, params.profile).then(
         ({ config, path }) => ({ config, path, error: undefined }),
         (error: Error) => ({ config: {} as ProjectConfig, path: undefined, error }),
       ) : { config: {} as ProjectConfig, path: undefined, error: undefined };
     const { config } = configRead;
-    if (configRead.error && action !== "doctor") throw configRead.error;
+    if (configRead.error && action !== "doctor") {
+      execution.phase = "project";
+      throw configRead.error;
+    }
 
     // The first run of a session clears out the logs nothing has written to in
     // a while, before it adds its own.
-    if (!state.logsPruned && (action === "build" || action === "launch" || action === "syslog")) {
+    if (!state.logsPruned && (action === "build" || action === "launch" || action === "syslog" || action === "export")) {
       state.logsPruned = true;
       await pruneLogs(logDir(ctx), LOG_RETENTION_MS);
       try { pruneRunHistory(logDir(ctx), LOG_RETENTION_MS); }
@@ -1487,13 +1539,17 @@ export default function xcodebug(pi: ExtensionAPI): void {
     }
 
     if (action === "changes") {
+      execution.phase = "changes";
       let buildKey: string | undefined;
       let containerPath: string | undefined;
       let unresolved: string | undefined;
       try {
         const target = await withContainer(projectRoot, config, params);
         containerPath = target.workspace ?? target.project;
-        buildKey = buildKeyOf(target, await resolveDeviceParam(params.device ?? config.device), projectRoot);
+        recordBuildTarget(resolved, target);
+        const device = await resolveDeviceParam(params.device ?? config.device);
+        recordDevice(resolved, device);
+        buildKey = buildKeyOf(target, device, projectRoot);
       } catch (error) {
         unresolved = (error as Error).message;
         const detected = await detectContainer(projectRoot);
@@ -1516,21 +1572,26 @@ export default function xcodebug(pi: ExtensionAPI): void {
       if (unresolved) lines.push(`no reusable target resolved: ${unresolved}`);
       return {
         content: [{ type: "text", text: lines.join("\n") }],
-        details: { report, lastBuiltFingerprint: lastBuilt },
+        details: { report, containerPath, lastBuiltFingerprint: lastBuilt },
       };
     }
 
     if (action === "devices") {
       const devices = await listDevices();
-      return { content: [{ type: "text", text: describeDevices(devices) }], details: { devices } };
+      return { content: [{ type: "text", text: describeDevices(devices) }], details: { devices, diagnostics: diagnoseDevices(devices) } };
     }
 
-    if (action === "build") {
+    if (action === "build" || action === "buildStatus") {
       // Painting from the first line means the run is visible while the scheme
       // is still being resolved, which itself takes a few seconds.
       setRunPhase("resolving the project…");
+      execution.phase = "device";
       const device = await resolveDeviceParam(params.device ?? config.device);
+      recordDevice(resolved, device);
+      execution.phase = "project";
       const target = await withContainer(projectRoot, config, params);
+      recordBuildTarget(resolved, target);
+      execution.phase = "changes";
       const buildKey = buildKeyOf(target, device, projectRoot);
       const containerPath = target.workspace ?? target.project;
       const gate = await prepareRun(ctx, {
@@ -1541,23 +1602,39 @@ export default function xcodebug(pi: ExtensionAPI): void {
         signal,
         containerPath,
         buildKey,
+        preview: action === "buildStatus",
         onUpdate: (text) => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
       });
-      if (gate.podInstallFailed) {
+      if (action === "buildStatus") {
+        execution.phase = "build";
+        const built = state.builds.get(buildKey);
+        const buildState = built ? (gate.needsBuild ? "stale" : "reusable") : "missing";
+        Object.assign(resolved, { appPath: built?.appPath, bundleId: built?.bundleId });
+        return {
+          content: [{ type: "text", text: `Build for ${target.scheme} on ${device.name}: ${buildState}${built ? `\napp: ${built.appPath}\nlog: ${built.logFile}` : ""}` }],
+          details: { buildState, fingerprint: gate.report.fingerprint, builtFingerprint: built?.fingerprint,
+            gitHead: built?.gitHead, podInstallNeeded: gate.podInstallNeeded === true, logFile: built?.logFile },
+        };
+      }
+      if (gate.podInstallFailure) {
+        execution.phase = "podInstall";
         return {
           content: [{ type: "text", text: `${gate.podInstall}\n\n${describeChanges(gate.report)}` }],
-          details: { report: gate.report },
+          details: { report: gate.report, ...gate.podInstallFailure },
           isError: true,
         };
       }
+      execution.phase = "build";
       if (!gate.needsBuild) {
+        const built = state.builds.get(buildKey);
+        Object.assign(resolved, { appPath: built?.appPath, bundleId: built?.bundleId });
         const summary =
           gate.report.changed.length === 0
             ? "nothing changed"
             : `${gate.report.changed.length} changed file(s), but they are unchanged`;
         return {
           content: [{ type: "text", text: `build skipped: ${summary} since this session's last successful build (fingerprint ${gate.report.fingerprint}; pass force=true to rebuild)` }],
-          details: { report: gate.report, skipped: true },
+          details: { report: gate.report, skipped: true, logFile: built?.logFile },
         };
       }
       setRunPhase(`building ${target.scheme} for ${device.name}`);
@@ -1572,6 +1649,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
         timeoutMs: (params.timeoutSeconds ?? 900) * 1000,
         signal,
       });
+      Object.assign(resolved, { appPath: outcome.appPath, bundleId: outcome.bundleId });
       let notRemembered: string | undefined;
       if (outcome.ok) {
         notRemembered = await rememberBuild(buildKey, gate.report, projectRoot, containerPath, outcome);
@@ -1586,9 +1664,13 @@ export default function xcodebug(pi: ExtensionAPI): void {
     }
 
     if (action === "install") {
+      execution.phase = "device";
       const device = await resolveDeviceParam(params.device ?? config.device);
+      recordDevice(resolved, device);
+      execution.phase = "install";
       const appPath = params.appPath && resolve(projectRoot, params.appPath);
       if (!appPath) throw new Error("install requires appPath (or use action=build first).");
+      resolved.appPath = appPath;
       setRunPhase(`installing on ${device.name}`);
       const outcome = await installApp(device, appPath, { timeoutMs: (params.timeoutSeconds ?? 180) * 1000, signal });
       return {
@@ -1599,11 +1681,8 @@ export default function xcodebug(pi: ExtensionAPI): void {
     }
 
     if (action === "restart") {
-      // `/xcodebug restart` answers the mid-run question "I just changed the
-      // code, now what?": rebuild, relaunch and reattach without retyping the
-      // phrase, the device or the scheme. It replays the last launch's params,
-      // so a restart after an edit is one word instead of the original command.
-      const last = state.lastLaunch;
+      execution.phase = "launch";
+      const last = execution.restart?.params;
       if (!last) {
         throw new Error(
           "restart needs a previous launch in this session. Start one with `/xcodebug <goal>`, then `restart` after editing.",
@@ -1621,7 +1700,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
         processName: params.processName ?? last.processName,
         args: params.args ?? last.args,
         environment: params.environment ?? last.environment,
-        device: params.device ?? last.device,
+        device: execution.device?.id ?? last.device,
         scheme: params.scheme ?? last.scheme,
         workspace: params.workspace ?? (params.project === undefined ? last.workspace : undefined),
         project: params.project ?? (params.workspace === undefined ? last.project : undefined),
@@ -1642,7 +1721,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
         build: true,
         force: true,
       };
-      const result = await runAction(replay, ctx, projectRoot, signal, onUpdate);
+      const result = await runAction(replay, ctx, projectRoot, signal, onUpdate, undefined, execution);
       return {
         content: [{
           type: "text",
@@ -1650,14 +1729,17 @@ export default function xcodebug(pi: ExtensionAPI): void {
           // app being relaunched is not the one remembered.
           text: `restarting ${replay.bundleId}${replay.processName ? ` (${replay.processName})` : ""}\n${result.content[0]?.text ?? ""}`,
         }],
-        details: { restart: true, previous: last, launch: result.details },
+        details: { restart: true, previous: { ...last, cwd: execution.restart?.cwd }, launch: result.details },
         isError: result.isError,
       };
     }
 
     if (action === "launch") {
       setRunPhase("resolving the project…");
-      const device = await resolveDeviceParam(params.device ?? config.device);
+      execution.phase = "device";
+      const device = execution.device ?? await resolveDeviceParam(params.device ?? config.device);
+      recordDevice(resolved, device);
+      execution.phase = "project";
       let appPath = params.appPath && resolve(projectRoot, params.appPath);
       let bundleId = params.bundleId ?? config.bundleId;
       let executable: string | undefined;
@@ -1671,6 +1753,8 @@ export default function xcodebug(pi: ExtensionAPI): void {
       // Resolve the container up front: the Podfile that governs this run lives
       // beside it, so the pod gate must not search from an arbitrary cwd.
       const launchTarget = explicitApp && !wantsBuild ? undefined : await withContainer(projectRoot, config, params);
+      if (launchTarget) recordBuildTarget(resolved, launchTarget);
+      execution.phase = "changes";
       const buildKey = launchTarget ? buildKeyOf(launchTarget, device, projectRoot) : undefined;
       const containerPath = launchTarget ? (launchTarget.workspace ?? launchTarget.project) : undefined;
       const gate = await prepareRun(ctx, {
@@ -1686,10 +1770,11 @@ export default function xcodebug(pi: ExtensionAPI): void {
       const notes = [...gate.notes];
       if (gate.podInstall) notes.push(gate.podInstall);
 
-      if (gate.podInstallFailed) {
+      if (gate.podInstallFailure) {
+        execution.phase = "podInstall";
         return {
           content: [{ type: "text", text: `${gate.podInstall}\n\n${describeChanges(gate.report)}` }],
-          details: { report: gate.report },
+          details: { report: gate.report, ...gate.podInstallFailure },
           isError: true,
         };
       }
@@ -1701,6 +1786,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
       const mustBuild = launchTarget !== undefined && buildKey !== undefined && reused === undefined;
       let buildLog = reused?.logFile;
       if (mustBuild) {
+        execution.phase = "build";
         setRunPhase(`building ${launchTarget.scheme} for ${device.name}`);
         // Forgotten before the build, for the reason `build` gives.
         state.builds.delete(buildKey);
@@ -1736,6 +1822,8 @@ export default function xcodebug(pi: ExtensionAPI): void {
       }
 
       if (!appPath) throw new Error("launch requires appPath, or a scheme to build.");
+      resolved.appPath = appPath;
+      execution.phase = "install";
       const { repoRoot, gitHead, fingerprint } = gate.report;
       const runIdentity: RunIdentity = {
         projectRoot: repoRoot, gitHead, fingerprint, udid: device.udid,
@@ -1760,7 +1848,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
           : { queryFailed: false, pid: undefined };
       // Another session's capture, or the user's own running app: its state is
       // gone once this launch goes through, which is worth a line.
-      if (before.pid !== undefined && ![...state.captures.values()].some((c) => c.appPid === before.pid)) {
+      if (before.pid !== undefined && ![...state.captures.values()].some(c => c.deviceId === device.id && c.appPid === before.pid)) {
         notes.push(`note: ${executable} was already running (pid ${before.pid}), not started by this session; this launch terminated it`);
       }
 
@@ -1770,8 +1858,11 @@ export default function xcodebug(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text: install.message }], details: install, isError: true };
       }
 
+      execution.phase = "launch";
       const resolvedBundleId = bundleId ?? params.bundleId ?? (await readBundleIdentifier(appPath));
       if (!resolvedBundleId) throw new Error("launch requires bundleId (or an appPath whose Info.plist carries one).");
+      resolved.bundleId = resolvedBundleId;
+      resolved.processName = executable;
 
       // Retire the previous run for this app BEFORE the new bridge starts.
       //
@@ -1782,7 +1873,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
       // app's lines into the conversation - so a relaunch interleaves two runs
       // and the reader cannot tell which one a line belongs to. A failed start
       // reports its own error, which is a clearer outcome than mixed logs.
-      await stopRunningCaptures(executable, undefined);
+      await stopRunningCaptures(device.id, resolvedBundleId, executable);
 
       // One launch only: devicectl --console starts the app, attaches its
       // stdout/stderr (plus os_log via OS_ACTIVITY_DT_MODE) and keeps running
@@ -1792,6 +1883,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
       const capture = new Capture({
         mode: "console",
         deviceId: device.id,
+        udid: device.udid,
         deviceLabel: device.name,
         bundleId: resolvedBundleId,
         processName: executable,
@@ -1804,26 +1896,89 @@ export default function xcodebug(pi: ExtensionAPI): void {
           environment: { ...(config.environment ?? {}), ...(params.environment ?? {}) },
         }),
       });
+      resolved.captureId = capture.id;
       await startCapture(capture, signal, runIdentity);
+      if (capture.stoppedByUser) throw new Error(`Capture ${capture.id} stopped during startup.`);
       state.captures.set(capture.id, capture);
-      state.activeCaptureId = capture.id;
+      state.focusedCapture = capture;
       watchExit(capture, device);
       const pushMode = defaultPushMode(params);
       if (pushMode !== "off") startPush(capture, pushMode, params.match);
       // Start the ticker after pushing is configured: the header counts pushed
       // channels, so painting before pushMode is set would show "0 streaming".
       startStatusTicker();
-      // Remember enough to relaunch this same app when `/xcodebug restart` asks
-      // for it after a code change. The device and the phrase are the parts a
-      // user should not have to repeat.
-      state.lastLaunch = {
-        cwd: projectRoot,
+      // Discover an operational PID before reporting launch success. If the
+      // bridge already exited, triage its own result before running a command.
+      if (!before.queryFailed) await discoverAppPid(capture, device, before.pid, signal);
+      const acknowledgement = `Launched application with ${resolvedBundleId} bundle identifier.`;
+      const acknowledged = () => capture.read({ streams: ["out"], grep: acknowledgement }).lines.some(
+        line => line.text === acknowledgement,
+      );
+      let confirmed = capture.appPid !== undefined || acknowledged();
+      if (!confirmed && capture.running && !capture.processExited && !capture.status().error && !capture.signal.aborted) {
+        await new Promise<void>(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            offLine();
+            offExit();
+            capture.signal.removeEventListener("abort", finish);
+            signal?.removeEventListener("abort", finish);
+            resolve();
+          };
+          const offLine = capture.onLine(line => {
+            if (line.stream === "out" && line.text === acknowledgement) {
+              confirmed = true;
+              finish();
+            }
+          });
+          const offExit = capture.onExit(() => finish());
+          const timer = setTimeout(finish, 20_000);
+          capture.signal.addEventListener("abort", finish, { once: true });
+          signal?.addEventListener("abort", finish, { once: true });
+          if (signal?.aborted) finish();
+        });
+      }
+      if (signal?.aborted) {
+        stopCapture(capture, activeOperation?.controller.signal === signal && activeOperation?.terminateCaptures === true);
+        await capture.waitForExit(3_000);
+        signal.throwIfAborted();
+      }
+      if (capture.stoppedByUser && !capture.endReason) throw new Error(`Capture ${capture.id} stopped during startup.`);
+      if (!confirmed || capture.status().error || capture.processExited) {
+        if (capture.processExited) await capture.waitForExit(2_500);
+        const status = capture.status();
+        const native = capture.launchResult;
+        let nativeOutcome: string | undefined;
+        if (!status.running && native && await settlesWithin(native, 250)) {
+          try {
+            const info = asRecord(asRecord(JSON.parse(await native ?? "")).info);
+            if (info.commandType === "devicectl.device.process.launch") nativeOutcome = asString(info.outcome);
+          } catch { /* No native verdict was recorded. */ }
+        }
+        signal?.throwIfAborted();
+        if (capture.stoppedByUser && !capture.endReason) throw new Error(`Capture ${capture.id} stopped during startup.`);
+        confirmed ||= nativeOutcome === "success" || acknowledged();
+        if (nativeOutcome === "failed" || !confirmed || status.error) {
+          if (status.error && nativeOutcome !== "failed") execution.phase = "capture";
+          const timedOut = status.running && !capture.processExited && !status.error;
+          stopCapture(capture, false);
+          const reason = status.error ?? (timedOut ? "timed out waiting for devicectl to confirm startup" :
+            lastWords(capture) ?? "devicectl exited without confirming startup");
+          return { content: [{ type: "text", text: `launch failed: ${reason}\nlog: ${capture.logFile}` }],
+            details: { capture: status, exitCode: status.exitCode, timedOut, logFile: capture.logFile }, isError: true };
+        }
+      }
+      // Remember the target only after the launch passed its startup checks.
+      const deviceKey = device.udid ?? device.id;
+      state.launches.delete(deviceKey);
+      state.launches.set(deviceKey, { cwd: projectRoot, params: {
+        action: "launch",
         bundleId: resolvedBundleId,
         processName: executable,
         goal: params.goal,
         args: params.args ?? config.args,
         environment: { ...(config.environment ?? {}), ...(params.environment ?? {}) },
-        device: params.device ?? config.device,
+        device: deviceKey,
         scheme: launchTarget?.scheme ?? params.scheme ?? config.scheme,
         workspace: launchTarget?.workspace ?? params.workspace ?? (params.project === undefined ? config.workspace : undefined),
         project: launchTarget?.project ?? params.project ?? (params.workspace === undefined ? config.project : undefined),
@@ -1834,19 +1989,11 @@ export default function xcodebug(pi: ExtensionAPI): void {
         match: params.match,
         dualChannel: params.dualChannel,
         command: params.command,
-      };
+      } });
       // The previous run for this app was already retired before this capture
       // started (see above), so nothing is left to stop here. Other apps'
       // captures are untouched either way.
 
-      // Discover an operational PID while the console is live. Exit diagnosis
-      // instead uses the identity from this launch's own command result.
-      if (!before.queryFailed) await discoverAppPid(capture, device, before.pid, signal);
-      if (signal?.aborted) {
-        stopCapture(capture, activeOperation?.controller.signal === signal && activeOperation?.terminateCaptures === true);
-        await capture.waitForExit(3_000);
-        signal.throwIfAborted();
-      }
       // Finish console process discovery before opening another device log service.
       // Second channel: idevicesyslog reads the device's unified log directly
       // and survives a dropped --console bridge. It carries os_log only, so
@@ -1856,6 +2003,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
         const syslogCapture = new Capture({
           mode: "syslog",
           deviceId: device.id,
+          udid: device.udid,
           deviceLabel: device.name,
           bundleId: resolvedBundleId,
           processName: executable,
@@ -1880,6 +2028,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
           notes.push(`syslog channel unavailable: ${(error as Error).message}`);
         }
       }
+      if (capture.stoppedByUser && !capture.endReason) throw new Error(`Capture ${capture.id} stopped during startup.`);
 
       return {
         content: [{
@@ -1892,34 +2041,41 @@ export default function xcodebug(pi: ExtensionAPI): void {
             "next: xcodebug action=logs (cursor is tracked per capture), or action=wait match=\"...\"",
           ].join("\n"),
         }],
-        details: { capture: capture.status(), report: gate.report, built: mustBuild },
+        details: { capture: capture.status(), report: gate.report, built: mustBuild, logFile: capture.logFile },
       };
     }
 
     if (action === "syslog") {
+      execution.phase = "device";
       const device = await resolveDeviceParam(params.device ?? config.device);
+      recordDevice(resolved, device);
+      execution.phase = "capture";
       const processName = params.processName ?? config.scheme;
       if (!processName) throw new Error("syslog requires processName (the app's executable/process name).");
       // Same ordering as `launch`: retire the previous bridge for this app before
       // the new one attaches, so the two never push the same app's lines at once.
-      await stopRunningCaptures(processName, undefined);
+      const bundleId = params.bundleId ?? config.bundleId ?? processName;
+      await stopRunningCaptures(device.id, bundleId, processName);
       const args = ["-u", device.udid ?? device.id, "-p", processName, "--no-colors"];
       if (params.match) args.push("-m", params.match);
       const capture = new Capture({
         mode: "syslog",
         deviceId: device.id,
+        udid: device.udid,
         deviceLabel: device.name,
-        bundleId: params.bundleId ?? config.bundleId ?? processName,
+        bundleId,
         processName,
         logDir: logDir(ctx),
         command: "idevicesyslog",
         args,
       });
+      Object.assign(resolved, { bundleId: capture.bundleId, processName, captureId: capture.id });
       const checkout = await runCommand("git", ["rev-parse", "--show-toplevel", "HEAD"], { cwd: projectRoot, timeoutMs: 2_000, signal });
       const [repoRoot, gitHead] = checkout.code === 0 ? checkout.stdout.trim().split("\n") : [];
       await startCapture(capture, signal, { projectRoot: repoRoot ?? projectRoot, gitHead, udid: device.udid });
+      if (capture.stoppedByUser) throw new Error(`Capture ${capture.id} stopped during startup.`);
       state.captures.set(capture.id, capture);
-      state.activeCaptureId = capture.id;
+      state.focusedCapture = capture;
       watchExit(capture, device);
       const pushMode = defaultPushMode(params);
       if (pushMode !== "off") startPush(capture, pushMode, params.match);
@@ -1938,8 +2094,10 @@ export default function xcodebug(pi: ExtensionAPI): void {
     }
 
     if (action === "logs") {
-      const capture = requireCapture(params.captureId);
+      const capture = requireCapture(params.captureId, params.device);
+      Object.assign(resolved, { captureId: capture.id, device: capture.deviceLabel, deviceId: capture.deviceId, bundleId: capture.bundleId });
       const since = params.since ?? 0;
+      const jsonl = params.format === "jsonl";
       const formatted = await formatLogLines(capture, {
         since,
         limit: params.limit ?? 200,
@@ -1947,6 +2105,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
         context: params.context,
         times: params.times,
         signal,
+        jsonl,
       });
       rememberCursor(capture, formatted.cursor);
       const companionId = state.companions.get(capture.id);
@@ -1956,15 +2115,18 @@ export default function xcodebug(pi: ExtensionAPI): void {
         capture.terminationReason ? `[system termination: ${capture.terminationReason}]` : "",
         capture.crashReport ? `[crash report: ${capture.crashReport}]` : "",
       ].filter(Boolean).join("\n");
-      if (notes) formatted.text = appendEvidenceNote(formatted.text, `\n${notes}`);
+      if (notes && !jsonl) formatted.text = appendEvidenceNote(formatted.text, `\n${notes}`);
       return {
         content: [{ type: "text", text: formatted.text }],
-        details: { captureId: capture.id, cursor: formatted.cursor, total: formatted.total, running: capture.running },
+        details: { captureId: capture.id, cursor: formatted.cursor, total: formatted.total, running: capture.running,
+          ...(jsonl ? { format: "jsonl", shown: formatted.shown, missing: formatted.missing, truncated: formatted.truncated,
+            logFile: capture.logFile, terminationReason: capture.terminationReason, crashReport: capture.crashReport, notes: notes || undefined } : {}) },
       };
     }
 
     if (action === "wait") {
-      const capture = requireCapture(params.captureId);
+      const capture = requireCapture(params.captureId, params.device);
+      Object.assign(resolved, { captureId: capture.id, device: capture.deviceLabel, deviceId: capture.deviceId, bundleId: capture.bundleId });
       const needle = toFilter(params.match, params.regex);
       if (!needle) throw new Error("wait requires match (a substring to wait for, or a pattern with regex=true).");
       const since = params.since ?? queryCursors.get(capture) ?? 0;
@@ -1981,6 +2143,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
       return {
         content: [{ type: "text", text }],
         details: { captureId: capture.id, since, cursor: result.cursor, matched: result.matched, missing: result.missing,
+          timedOut: result.timedOut, cancelled: result.cancelled || signal?.aborted === true,
           assertion: params.absent ? "absent" : "present", terminationReason: capture.terminationReason, crashReport: capture.crashReport },
         isError: result.isError || signal?.aborted === true,
       };
@@ -1991,12 +2154,31 @@ export default function xcodebug(pi: ExtensionAPI): void {
       return { content: [{ type: "text", text }], details: { runs } };
     }
 
+    if (action === "export") {
+      execution.phase = "export";
+      const captureId = params.captureId!;
+      const exported = await exportDiagnostics(logDir(ctx), captureId, params.includeLogs === true, signal);
+      return { content: [{ type: "text", text: `Diagnostic bundle: ${exported.artifactPath} · ${exported.files.length} file(s)${exported.omitted.length ? ` · ${exported.omitted.length} omitted` : ""}` }],
+        details: { ...exported, target: { captureId } } };
+    }
+
     if (action === "status") {
-      if (state.captures.size === 0) {
-        return { content: [{ type: "text", text: "no captures in this session" }], details: {} };
+      const captures = [...state.captures.values()].map(capture => capture.status());
+      const active = activeCaptures();
+      const summary = {
+        total: captures.length,
+        running: captures.filter(capture => capture.running).length,
+        ended: captures.filter(capture => !capture.running).length,
+        console: captures.filter(capture => capture.mode === "console").length,
+        syslog: captures.filter(capture => capture.mode === "syslog").length,
+        activeCaptureId: active.size === 1 ? state.focusedCapture?.id : undefined,
+        ...(active.size > 0 ? { activeCaptures: Object.fromEntries([...active].map(([device, capture]) => [device, capture.id])) } : {}),
+      };
+      if (captures.length === 0) {
+        return { content: [{ type: "text", text: "no captures in this session" }], details: { summary } };
       }
-      const lines = [...state.captures.values()].map((capture) => {
-        const status = capture.status();
+      const lines = captures.map((status) => {
+        const capture = state.captures.get(status.id)!;
         const stateText = status.running ? "running" : `exited${status.exitCode !== undefined ? ` code=${status.exitCode}` : ""}`;
         const role = state.companions.get(status.id)
           ? " · primary"
@@ -2004,9 +2186,9 @@ export default function xcodebug(pi: ExtensionAPI): void {
             ? " · companion"
             : "";
         const relaunched = status.relaunches > 0 ? ` · app relaunched ${status.relaunches}×` : "";
-        return `- ${status.id} [${status.mode}] ${stateText}${role}${relaunched}${endedNote(capture)} · ${status.lineCount} lines · ${status.bundleId} · ${status.logFile}`;
+        return `- ${status.id} [${status.mode}] ${stateText}${role}${relaunched}${endedNote(capture)} · ${status.lineCount} lines · ${status.bundleId} on ${status.device} · ${status.logFile}`;
       });
-      return { content: [{ type: "text", text: lines.join("\n") }], details: { captures: [...state.captures.values()].map((capture) => capture.status()) } };
+      return { content: [{ type: "text", text: lines.join("\n") }], details: { captures, summary } };
     }
 
     if (action === "stop") {
@@ -2028,7 +2210,8 @@ export default function xcodebug(pi: ExtensionAPI): void {
         ? [requireCapture(params.captureId)]
         : [...state.captures.values()].filter((c) => !state.endedCaptures.has(c.id)));
       if (targets.length === 0 && !cleanupPending) {
-        const known = [...state.captures.values()].map((c) => `${c.id} (${c.mode}, ended)`);
+        const known = [...state.captures.values()].filter(capture => params.device === undefined || captureMatchesDevice(capture, params.device))
+          .map(capture => `${capture.id} (${capture.mode}, ended)`);
         const idleStopMessage = known.length > 0
           ? `nothing to stop - every capture has already ended: ${known.join(", ")}`
           : "nothing to stop - no capture has been started in this session";
@@ -2057,10 +2240,14 @@ export default function xcodebug(pi: ExtensionAPI): void {
     }
 
     if (action === "terminate") {
+      execution.phase = "device";
       const device = await resolveDeviceParam(params.device ?? config.device);
-      const capture = state.activeCaptureId ? state.captures.get(state.activeCaptureId) : undefined;
+      recordDevice(resolved, device);
+      execution.phase = "terminate";
+      const capture = params.device !== undefined ? activeCaptures().get(device.id) : state.focusedCapture;
       const bundleId = params.bundleId ?? capture?.bundleId ?? config.bundleId;
       if (!bundleId) throw new Error("terminate requires bundleId or an active capture.");
+      resolved.bundleId = bundleId;
       const sameTarget = capture?.deviceId === device.id && capture.bundleId === bundleId &&
         (params.processName === undefined || params.processName === capture.processName);
       const executable = params.processName ?? (sameTarget ? capture.processName : undefined) ??
@@ -2109,25 +2296,62 @@ export default function xcodebug(pi: ExtensionAPI): void {
     onUpdate: ActionUpdate | undefined,
     completedAction?: ActionResult,
   ): Promise<OperationResult> => {
-    // `restart` names no command of its own: it replays the remembered launch,
-    // and that launch may have carried the shell line. Resolving it here is what
-    // makes the edit → restart → test loop work; reading only `params.command`
-    // would rebuild and relaunch while silently skipping the test.
-    const last = params.action === "restart" ? state.lastLaunch : undefined;
-    const command = params.command ?? last?.command;
-    const projectRoot = last?.cwd ?? resolveProjectRoot(pi, ctx);
-    const primary = completedAction ?? await runAction(params, ctx, projectRoot, signal, onUpdate);
+    const execution: ActionContext = { target: {} };
+    let command = params.command;
+    let projectRoot = resolveProjectRoot(pi, ctx);
+    let primary = completedAction;
+    if (!primary) {
+      try {
+        if (params.action === "restart") {
+          execution.phase = "launch";
+          const last = [...state.launches.values()].at(-1);
+          if (params.device !== undefined && last) {
+            execution.phase = "device";
+            const device = await resolveDeviceParam(params.device);
+            execution.device = device;
+            recordDevice(execution.target, device);
+            execution.restart = state.launches.get(device.udid ?? device.id) ?? (state.launches.size === 1 ? last : undefined);
+            if (!execution.restart) throw new Error(`No previous launch for ${device.name}. Start a launch on that device first.`);
+          } else {
+            if (activeCaptures().size > 1) throw new Error("Several devices have active captures. Pass device to restart.");
+            execution.restart = last;
+          }
+          command ??= execution.restart?.params.command;
+          projectRoot = execution.restart?.cwd ?? projectRoot;
+        }
+        primary = await runAction(params, ctx, projectRoot, signal, onUpdate, undefined, execution);
+      } catch (error) {
+        if (shuttingDown || signal?.aborted) throw error;
+        primary = actionFailure(error);
+      }
+    }
+    const primaryDetails = asRecord(primary.details);
+    const launchDetails = asRecord(primaryDetails.launch);
+    const resultDetails = {
+      ...primaryDetails,
+      ...((launchDetails.timedOut === true || typeof launchDetails.exitCode === "number")
+        ? { timedOut: launchDetails.timedOut, exitCode: launchDetails.exitCode } : {}),
+      ...(typeof launchDetails.logFile === "string" ? { logFile: launchDetails.logFile } : {}),
+      phase: execution.phase ?? primaryDetails.phase ?? phaseForAction(params.action),
+      ...(Object.keys(execution.target).length ? { target: execution.target } : {}),
+    };
     if (primary.isError === true || !command || params.action === "await") {
-      return { ...primary, ranCommand: false };
+      return { ...primary, details: resultDetails, ranCommand: false };
     }
     signal?.throwIfAborted();
     state.uiCtx = ctx;
     setRunPhase(`command: ${command}`);
-    const outcome = await runCaseThenStop({ ...params, command }, signal, projectRoot);
+    const captureId = execution.target.captureId ?? params.captureId;
+    const device = execution.target.deviceId ?? params.device;
+    const outcome = await runCaseThenStop({ ...params, command, captureId, device }, signal, projectRoot);
     const head = primary.content[0]?.text ?? "";
     return {
       content: [{ type: "text", text: `${head}\n\n${outcome.text}` }],
-      details: { primary: primary.details, command: outcome.details },
+      details: { primary: resultDetails, command: outcome.details, phase: "command",
+        target: resultDetails.target ?? outcome.details.target, logFile: outcome.details.logFile,
+        exitCode: outcome.details.exitCode, timedOut: outcome.details.timedOut, cancelled: outcome.details.cancelled,
+        verdict: outcome.details.verdict, commandSummary: outcome.details.commandSummary,
+        terminationReason: outcome.details.terminationReason, crashReport: outcome.details.crashReport },
       isError: outcome.isError,
       ranCommand: true,
     };
@@ -2200,7 +2424,22 @@ export default function xcodebug(pi: ExtensionAPI): void {
   ): Promise<OperationResult> => {
     const unavailable = availabilityError(params.action, params.command);
     if (unavailable) return Promise.resolve({ ...unavailable, ranCommand: false });
-    if (params.action === "logs" || params.action === "wait") requireCapture(params.captureId);
+    const scoped = params.captureId !== undefined || params.device !== undefined;
+    let targets: Capture[] = [];
+    try {
+      if (params.action === "logs" || params.action === "wait") requireCapture(params.captureId, params.device);
+      if (params.action === "stop") {
+        targets = params.captureId !== undefined ? [requireCapture(params.captureId, params.device)]
+          : [...new Set([...state.captures.values(), ...captureStarts.values(), ...(activeOperation?.captures ?? [])])]
+            .filter(capture => !state.endedCaptures.has(capture.id) && !capture.stoppedByUser &&
+              (params.device === undefined || captureMatchesDevice(capture, params.device)));
+        if (params.device !== undefined && new Set(targets.map(capture => capture.deviceId)).size > 1) {
+          throw new Error("Several devices match stop. Pass a UDID, CoreDevice identifier, or captureId.");
+        }
+      }
+    } catch (error) {
+      return Promise.resolve({ ...actionFailure(error), ranCommand: false });
+    }
     if (params.action === "status" && params.command === undefined) {
       callerSignal?.throwIfAborted();
       return runActionThenCommand(params, ctx, callerSignal, onUpdate);
@@ -2209,11 +2448,8 @@ export default function xcodebug(pi: ExtensionAPI): void {
       return admitOperation(signal => runActionThenCommand(params, ctx, signal, onUpdate), callerSignal);
     }
 
-    const targets = params.captureId !== undefined
-      ? [requireCapture(params.captureId)]
-      : [...state.captures.values()].filter(capture => !state.endedCaptures.has(capture.id));
     callerSignal?.throwIfAborted();
-    const cancelled = params.captureId === undefined ? [...operations] : [];
+    const cancelled = scoped ? [] : [...operations];
     let cancelledOperations = 0;
     const cancellationReason = cancelled.length > 0 ? new Error("xcodebug operation cancelled by stop") : undefined;
     for (const operation of cancelled) {
@@ -2279,8 +2515,8 @@ export default function xcodebug(pi: ExtensionAPI): void {
     parameters,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const checked = validateParameters(params);
-      const result = await executeOperation(checked, ctx, signal, onUpdate);
-      return { content: result.content.map(({ type, text }) => ({ type, text: replyText(text, checked.action) })),
+      const result = enrichActionResult(checked, await executeOperation(checked, ctx, signal, onUpdate));
+      return { content: result.content.map(({ type, text }) => ({ type, text: checked.format === "jsonl" ? text : replyText(text, checked.action) })),
         details: result.details, isError: result.isError };
     },
   });
@@ -2315,24 +2551,32 @@ export default function xcodebug(pi: ExtensionAPI): void {
       let cleanupPending = false;
       let ranCommand = false;
       let parsed: ToolParams | undefined;
+      let goal: string | undefined;
+      let details: Record<string, unknown> = {};
       try {
         parsed = parseCommandArgs(args);
         ctx.ui.notify(`xcodebug: ${parsed.action}${parsed.match ? ` (${parsed.match})` : ""}…`, "info");
-        const result = await executeOperation(
+        const result = enrichActionResult(parsed, await executeOperation(
           parsed,
           ctx,
           undefined,
-          // Progress frames repaint the status line instead of each becoming a
-          // message: a build emits one every two seconds, which used to bury the
-          // conversation under identical bars.
           (update) => {
             const frame = update.content[0]?.text;
             if (frame) setRunPhase(frame);
           },
-        );
+        ));
         text = result.content[0]?.text ?? (result.isError ? "xcodebug failed" : "xcodebug done");
         isError = result.isError === true;
         ranCommand = result.ranCommand;
+        const resultDetails = asRecord(result.details);
+        const primary = asRecord(resultDetails.primary ?? resultDetails);
+        goal = parsed.goal ?? (parsed.action === "restart" ? asString(asRecord(primary.previous).goal) : undefined);
+        const { phase, target, requestedTarget, exitCode, timedOut, retryable, logFile, summary, diagnostics, code,
+          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing,
+          running, truncated, terminationReason, crashReport, buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = resultDetails;
+        details = { phase, target, requestedTarget, exitCode, timedOut, retryable, logFile, summary, diagnostics, code,
+          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing,
+          running, truncated, terminationReason, crashReport, buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded };
         cleanupPending = asRecord(result.details)?.cleanupPending === true || asRecord(asRecord(result.details)?.primary)?.cleanupPending === true;
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
@@ -2340,15 +2584,9 @@ export default function xcodebug(pi: ExtensionAPI): void {
           ? reason : `xcodebug${parsed ? ` ${parsed.action}` : ""} failed: ${reason}`;
         isError = true;
       }
-      // The phrase the user typed is what the run is for; without it the model
-      // sees build output and logs but not the thing being verified. Only
-      // `restart` needs a fallback: it is the one action that types no phrase,
-      // because it reuses the run it is restarting. A `stop` or `status` must
-      // not inherit that goal, or its output would claim a purpose it lacked.
-      const goal =
-        parsed?.goal ?? (parsed?.action === "restart" ? state.lastLaunch?.goal : undefined);
-      text = replyText(text, parsed?.action);
-      const withGoal = goal ? `goal: ${goal}\n${text}` : text;
+      const jsonl = parsed?.format === "jsonl" && !isError;
+      if (!jsonl) text = replyText(text, parsed?.action);
+      const withGoal = goal && !jsonl ? `goal: ${goal}\n${text}` : text;
       ctx.ui.notify(text, isError ? "error" : "info");
       // The command surface is how a verification run starts, so its outcome -
       // including a failed build or install - has to reach the session itself.
@@ -2359,7 +2597,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
             customType: CAPTURE_PREFIX,
             content: withGoal,
             display: true,
-            details: { action: parsed?.action, goal, isError, command: parsed?.command, ...(cleanupPending ? { cleanupPending: true } : {}) },
+            details: { ...details, action: parsed?.action, goal, isError, command: parsed?.command, ...(cleanupPending ? { cleanupPending: true } : {}) },
           },
           // A successful command run is the explicit analysis boundary. A bare
           // launch stays queued while the user drives the phone. Failures remain
@@ -2411,8 +2649,9 @@ export default function xcodebug(pi: ExtensionAPI): void {
     trackStoppingCleanup(resources);
     const finish = (): void => {
       state.captures.clear();
+      state.focusedCapture = undefined;
       state.endedCaptures.clear();
-      state.activeCaptureId = undefined;
+      state.launches.clear();
       ownedCaptures.clear();
       for (const capture of captures) history.update(capture, { state: "ended" });
       refreshStatus();

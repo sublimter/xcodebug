@@ -160,6 +160,8 @@ test("a failed build reports its errors, not the build commands its output ends 
     { logDir: join(root, "logs"), cwd: root, timeoutMs: 15_000 },
   );
   assert.equal(outcome.ok, false);
+  assert.equal(outcome.exitCode, 65);
+  assert.equal(outcome.timedOut, false);
   const lines = outcome.summary.split("\n");
   assert.equal(lines[0], "build failed (exit 65)");
   assert.deepEqual(lines.slice(1, 3), COMPILE_ERRORS);
@@ -186,6 +188,7 @@ test("a build timeout reports the effective budget instead of treating normal pr
     { logDir: join(root, "logs"), cwd: root, timeoutMs: 50 },
   );
   assert.equal(outcome.ok, false);
+  assert.equal(outcome.timedOut, true);
   assert.match(outcome.summary, /build timed out \(budget 0\.05s; elapsed /);
   assert.match(await readFile(outcome.logFile, "utf8"), /build timeout budget: 0\.05s/);
 });

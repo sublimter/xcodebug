@@ -122,3 +122,26 @@ export async function waitForEvidence(capture: Capture, options: WaitOptions): P
   return { cursor, cancelled, timedOut, ended, text: text + note, matched, missing,
     isError: cancelled || (absent ? !complete || matched > 0 : matched === 0) };
 }
+
+export async function checkRunEvidence(capture: Capture, options: {
+  since: number; until: number; continuous: boolean; success?: string | RegExp; failure?: string | RegExp; signal?: AbortSignal;
+}): Promise<{ verdict: "passed" | "log_assertion_failed" | "evidence_incomplete"; evidence: {
+  since: number; until: number; continuous: boolean; missing: number; successLine?: number; failureLine?: number;
+} }> {
+  const { since, until, continuous, success, failure } = options;
+  const deadline = AbortSignal.timeout(5_000);
+  const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+  const search = (grep: string | RegExp | undefined) => grep === undefined ? undefined
+    : capture.search({ since, until, limit: 1, grep, signal }).catch(error => {
+      if (!signal.aborted) throw error;
+      return undefined;
+    });
+  const [found, forbidden] = await Promise.all([search(success), search(failure)]);
+  const evidence = { since, until, continuous, missing: signal.aborted ? until - since : Math.max(found?.missing ?? 0, forbidden?.missing ?? 0),
+    successLine: found?.lines[0]?.index, failureLine: forbidden?.lines[0]?.index };
+  if (evidence.failureLine !== undefined) return { verdict: "log_assertion_failed", evidence };
+  if (!continuous || signal.aborted || (evidence.missing > 0 && (failure !== undefined || evidence.successLine === undefined))) {
+    return { verdict: "evidence_incomplete", evidence };
+  }
+  return { verdict: success === undefined || evidence.successLine !== undefined ? "passed" : "log_assertion_failed", evidence };
+}

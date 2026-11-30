@@ -29,6 +29,8 @@ export interface BuildOutcome {
   logFile: string;
   summary: string;
   durationMs: number;
+  exitCode: number;
+  timedOut: boolean;
 }
 
 function destination(device: DeviceInfo): string {
@@ -203,6 +205,8 @@ export async function buildForDevice(
     return {
       ok: false,
       logFile,
+      exitCode: result.code,
+      timedOut: result.timedOut,
       durationMs,
       summary: `${reason}\n${detail}`,
     };
@@ -239,12 +243,14 @@ export async function buildForDevice(
     options.onProgress?.(formatProgress(tracker.finish("done")));
     return {
       ok: true, appPath, executable: executable ?? asString(values.EXECUTABLE_NAME),
+      exitCode: result.code, timedOut: false,
       bundleId: bundleId ?? asString(values.PRODUCT_BUNDLE_IDENTIFIER), logFile, durationMs,
       summary: `build succeeded in ${(durationMs / 1000).toFixed(1)}s\napp: ${appPath}`,
     };
   } catch (error) {
     options.onProgress?.(formatProgress(tracker.finish("failed")));
-    return { ok: false, logFile, durationMs, summary: `Cannot resolve the built iOS app: ${(error as Error).message}` };
+    return { ok: false, logFile, durationMs, exitCode: settings.code, timedOut: settings.timedOut,
+      summary: `Cannot resolve the built iOS app: ${(error as Error).message}` };
   }
 }
 
@@ -252,15 +258,17 @@ export async function installApp(
   device: DeviceInfo,
   appPath: string,
   options: { timeoutMs: number; signal?: AbortSignal },
-): Promise<{ ok: boolean; message: string }> {
+): Promise<{ ok: boolean; message: string; exitCode: number; timedOut: boolean }> {
   const result = await runCommand(
     "xcrun",
     ["devicectl", "device", "install", "app", "--device", device.id, appPath],
     { timeoutMs: options.timeoutMs, maxBytes: 2_000_000, signal: options.signal },
   );
-  if (result.code === 0) return { ok: true, message: "installed" };
+  if (result.code === 0) return { ok: true, message: "installed", exitCode: 0, timedOut: false };
   return {
     ok: false,
+    exitCode: result.code,
+    timedOut: result.timedOut,
     message: `install failed (exit ${result.code}):\n${lastLines(`${result.stderr}\n${result.stdout}`, 15)}`,
   };
 }
@@ -284,15 +292,17 @@ export async function terminateApp(
   device: DeviceInfo,
   pid: number,
   options: { timeoutMs: number; signal?: AbortSignal },
-): Promise<{ ok: boolean; message: string }> {
+): Promise<{ ok: boolean; message: string; exitCode: number; timedOut: boolean }> {
   const result = await runCommand(
     "xcrun",
     ["devicectl", "device", "process", "terminate", "--device", device.id, "--pid", String(pid)],
     { timeoutMs: options.timeoutMs, maxBytes: 200_000, signal: options.signal },
   );
-  if (result.code === 0) return { ok: true, message: `terminated pid ${pid}` };
+  if (result.code === 0) return { ok: true, message: `terminated pid ${pid}`, exitCode: 0, timedOut: false };
   return {
     ok: false,
+    exitCode: result.code,
+    timedOut: result.timedOut,
     message: `terminate failed (exit ${result.code}): ${(result.stderr || result.stdout).trim().slice(0, 400)}`,
   };
 }

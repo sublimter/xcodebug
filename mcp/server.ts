@@ -20,13 +20,14 @@
  */
 import { mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { invalid, validateParameters } from "../parameters.ts";
-import { asRecord, asString, settlesWithin } from "../exec.ts";
+import { asRecord, asString, runCommand, settlesWithin, withCommandSignal } from "../exec.ts";
 import { runtimeVersion } from "../version.ts";
 import { availabilityError, shellUnavailable } from "../platform.ts";
+import { diagnoseDevices, listDevices } from "../devices.ts";
 
 /** Only the fields index.ts reads off its context. */
 interface ExtensionContextLike {
@@ -151,6 +152,25 @@ try {
   // No directory to sweep: publishUi() could not create it and said so.
 }
 const statusResource = { uri: "ui://xcodebug/statusline", name: "xcodebug live status", mimeType: "application/json" };
+const capabilitiesResource = { uri: "xcodebug://capabilities", name: "xcodebug execution host capabilities", mimeType: "application/json" };
+
+async function hostCapabilities() {
+  const host = {
+    host: hostname(), platform: process.platform, architecture: process.arch, version: runtimeVersion.identity.version,
+    shellAvailable: !shellUnavailable("await"), targets: process.platform === "darwin" ? ["physical-ios-usb"] : [],
+  };
+  if (process.platform !== "darwin") return { ...host, xcodeAvailable: false };
+  const [xcode, devices] = await Promise.all([
+    runCommand("xcodebuild", ["-version"], { timeoutMs: 15_000 }),
+    listDevices().then(devices => ({ diagnostics: diagnoseDevices(devices) }), () => ({ deviceDiscoveryFailed: true })),
+  ]);
+  return { ...host, xcodeAvailable: xcode.code === 0,
+    xcodeVersion: xcode.code === 0 ? xcode.stdout.trim().split("\n")[0] : undefined, ...devices };
+}
+
+let capabilityProbe: ReturnType<typeof hostCapabilities> | undefined;
+const capabilityAbort = new AbortController();
+const capabilityReplies = new Set<Promise<void>>();
 const normalizeStatusText = (value: string | undefined): string | undefined =>
   value?.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
 
@@ -254,7 +274,7 @@ for (const name in properties) {
   nullableFields.add(name);
 }
 
-const CWD_FREE_ACTIONS = { devices: true, logs: true, wait: true, history: true, status: true, stop: true, feedback: true };
+const CWD_FREE_ACTIONS = { devices: true, logs: true, wait: true, history: true, export: true, status: true, stop: true, feedback: true };
 
 function reply(id: unknown, result: unknown): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
@@ -316,7 +336,7 @@ async function callTool(
   }
   if (signal.aborted) throw new Error("Request cancelled");
   let cancelled = 0;
-  const bareStop = stopBoundary && args.captureId === undefined;
+  const bareStop = stopBoundary && args.captureId === undefined && args.device === undefined;
   const appendedCommand = bareStop && args.command ? args.command : undefined;
   const progress = makeCtx(projectCwd ?? process.cwd(), progressToken);
   try {
@@ -350,9 +370,11 @@ async function callTool(
       } else if (appendedCommand && !result.isError) {
         signal.throwIfAborted();
         const command = deferredShell ?? await tool.execute("mcp", { ...args, action: "await", push: args.push === undefined ? "off" : args.push }, signal, undefined, progress.ctx);
+        const { retryable, exitCode, timedOut, verdict, commandSummary } = asRecord(command.details);
         result = {
           content: [{ type: "text", text: `${result.content[0]?.text ?? ""}\n\n${command.content[0]?.text ?? ""}` }],
-          details: { primary: result.details, command: command.details },
+          details: { primary: result.details, command: command.details, action: "stop", phase: "command",
+            retryable, exitCode, timedOut, verdict, commandSummary },
           isError: command.isError,
         };
       }
@@ -398,7 +420,7 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
     return;
   }
   if (method === "resources/list") {
-    reply(id, { resources: [statusResource] });
+    reply(id, { resources: [statusResource, capabilitiesResource] });
     return;
   }
   if (method === "resources/templates/list") {
@@ -424,7 +446,14 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
       const details = asRecord(result.details), command = asRecord(details?.command);
       const availability = details?.code === "unsupported_platform" || details?.code === "unsupported_shell" ? details
         : command?.code === "unsupported_platform" || command?.code === "unsupported_shell" ? command : undefined;
-      reply(id, availability ? { ...result, structuredContent: availability } : result);
+      const { action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
+        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing,
+        running, truncated, terminationReason, crashReport, buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = details;
+      reply(id, { ...result, structuredContent: availability ?? {
+        action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
+        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing,
+        running, truncated, terminationReason, crashReport, buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded,
+      } });
     } catch (error) {
       reply(id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
     }
@@ -451,11 +480,12 @@ let exiting = false;
 async function shutdown(code: number): Promise<void> {
   if (exiting) return;
   exiting = true;
+  capabilityAbort.abort();
   for (const controller of inflight.values()) controller.abort();
   try {
     // Native cleanup has its own deadline; do not hide it behind held adapter I/O.
     const cleanup = endSession?.();
-    await Promise.all([cleanup, settlesWithin(queue, 3_000)]);
+    await Promise.all([cleanup, settlesWithin(queue, 3_000), settlesWithin(Promise.all(capabilityReplies), 3_000)]);
     if (!process.stdout.destroyed) {
       await new Promise<void>(resolve => process.stdout.write("", () => resolve()));
     }
@@ -472,7 +502,7 @@ process.stdout.on("close", () => { void shutdown(0); });
 
 const input = createInterface({ input: process.stdin });
 input.on("close", () => {
-  void queue.then(() => shutdown(0));
+  void Promise.all([queue, ...capabilityReplies]).then(() => shutdown(0));
 });
 input.on("line", (line) => {
   if (exiting) return;
@@ -490,6 +520,17 @@ input.on("line", (line) => {
   if (message.method === "resources/read") {
     if (message.id === undefined) return;
     const uri = (message.params as { uri?: string } | undefined)?.uri;
+    if (uri === capabilitiesResource.uri) {
+      const id = message.id;
+      capabilityProbe ??= withCommandSignal(capabilityAbort.signal, hostCapabilities).finally(() => { capabilityProbe = undefined; });
+      const response = capabilityProbe.then(
+        text => reply(id, { contents: [{ uri, mimeType: capabilitiesResource.mimeType, text: JSON.stringify(text) }] }),
+        () => replyError(id, -32603, "Could not query the xcodebug execution host"),
+      );
+      capabilityReplies.add(response);
+      void response.finally(() => capabilityReplies.delete(response));
+      return;
+    }
     if (uri !== statusResource.uri) {
       replyError(message.id, -32002, "Resource not found");
       return;

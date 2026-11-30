@@ -1,6 +1,13 @@
 import { accessSync, constants } from "node:fs";
 
-const MAC_ACTIONS: readonly string[] = ["devices", "changes", "build", "install", "launch", "syslog", "terminate", "restart"];
+const MAC_ACTIONS: readonly string[] = ["devices", "changes", "build", "buildStatus", "install", "launch", "syslog", "terminate", "restart"];
+const ACTION_PHASES: Record<string, string> = {
+  devices: "device", changes: "changes", build: "build", buildStatus: "build", install: "install", launch: "launch",
+  syslog: "capture", terminate: "terminate", restart: "launch", doctor: "diagnose", await: "command",
+};
+function resultMetadata(action: string): { phase: string; retryable: false } {
+  return { phase: ACTION_PHASES[action] ?? action, retryable: false };
+}
 type AvailabilityError = {
   content: Array<{ type: "text"; text: string }>;
   details: {
@@ -9,6 +16,8 @@ type AvailabilityError = {
     action: string;
     requiredPlatform?: "darwin";
     requiredShell?: "/bin/sh";
+    phase: string;
+    retryable: false;
   };
   isError: true;
 };
@@ -20,7 +29,7 @@ export function shellUnavailable(action: string): AvailabilityError | undefined 
   }
   return {
     content: [{ type: "text", text: `xcodebug ${action}: command= is unavailable on ${platform}; an executable /bin/sh is required.\nUse a POSIX execution host with /bin/sh. No shell command was started.` }],
-    details: { code: "unsupported_shell", platform, action, requiredShell: "/bin/sh" },
+    details: { code: "unsupported_shell", platform, action, requiredShell: "/bin/sh", ...resultMetadata(action) },
     isError: true,
   };
 }
@@ -30,7 +39,7 @@ export function availabilityError(action: string, command?: string): Availabilit
   if (platform !== "darwin" && MAC_ACTIONS.includes(action)) {
     return {
       content: [{ type: "text", text: `xcodebug ${action} is unavailable on ${platform}: this action requires macOS + Xcode.\nRun xcodebug on a Mac, or use an MCP server running on a Mac. No Xcode or device command was started.` }],
-      details: { code: "unsupported_platform", platform, action, requiredPlatform: "darwin" },
+      details: { code: "unsupported_platform", platform, action, requiredPlatform: "darwin", ...resultMetadata(action) },
       isError: true,
     };
   }

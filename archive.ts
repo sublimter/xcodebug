@@ -64,6 +64,20 @@ export async function clearArchives(workDir: string): Promise<{ removed: number;
 
 /** The files this extension writes: build, capture and pod install logs, and pulled crash reports. */
 const OWN_LOG = /^(?:build|console|syslog|pod-install|crash)-.+\.(?:log(?:\.\d+)?|ips)$/;
+const DIAGNOSTIC_DIRECTORY = /^diagnostics-[a-zA-Z0-9]{6}$/;
+
+async function pruneDiagnosticBundle(path: string, cutoff: number): Promise<void> {
+  const directory = await lstat(path);
+  if (!directory.isDirectory() || directory.mtimeMs >= cutoff || (directory.mode & 0o077) !== 0 ||
+      (process.getuid && directory.uid !== process.getuid())) return;
+  const names = await readdir(path);
+  const archive = join(path, "diagnostics.tar.gz");
+  if (names.length !== 1 || names[0] !== "diagnostics.tar.gz") return;
+  const info = await lstat(archive);
+  if (!info.isFile() || info.mtimeMs >= cutoff || (info.mode & 0o077) !== 0 || info.uid !== directory.uid) return;
+  await unlink(archive);
+  await rmdir(path);
+}
 
 /** Reclaim only expired, marked launch results whose owning process is definitely gone. */
 async function pruneLaunchResult(path: string, cutoff: number): Promise<void> {
@@ -150,10 +164,12 @@ export async function pruneLogs(logDir: string, maxAgeMs: number): Promise<void>
   const cutoff = Date.now() - maxAgeMs;
   for (const name of entries) {
     const launchResult = name.startsWith(".xcodebug-launch-") && name.length > ".xcodebug-launch-".length;
-    if (!OWN_LOG.test(name) && !launchResult) continue;
+    const diagnostics = DIAGNOSTIC_DIRECTORY.test(name);
+    if (!OWN_LOG.test(name) && !launchResult && !diagnostics) continue;
     const path = join(logDir, name);
     try {
       if (launchResult) await pruneLaunchResult(path, cutoff);
+      else if (diagnostics) await pruneDiagnosticBundle(path, cutoff);
       else if ((await stat(path)).mtimeMs < cutoff) await rm(path, { force: true });
     } catch {
       // A log or owned result that cannot be removed is not worth failing a run over.

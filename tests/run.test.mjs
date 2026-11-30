@@ -16,6 +16,10 @@ const DEVICE = { identifier: "test-device", properties: {
   hardware: { udid: "test-udid", reality: "physical" },
   connection: { state: "connected", transportType: "wired" }, state: { name: "Test" },
 } };
+const SECOND_DEVICE = { identifier: "second-device", properties: {
+  hardware: { udid: "second-udid", reality: "physical" },
+  connection: { state: "connected", transportType: "wired" }, state: { name: "Second" },
+} };
 const INFO_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleExecutable</key><string>Probe</string><key>CFBundleIdentifier</key><string>test.probe</string></dict></plist>
@@ -54,9 +58,14 @@ async function session(t) {
       echo $$ > "$root/device-query.pid"
       exec /bin/sleep 120
     fi
+    if [ -f "$root/second-device" ]; then
+      printf '%s\\n' '${JSON.stringify({ result: { devices: [DEVICE, SECOND_DEVICE] } })}'
+      exit 0
+    fi
     printf '%s\\n' '${JSON.stringify({ result: { devices: [DEVICE] } })}' ;;
   *" device install app "*)
     echo installed >> "$root/installs"
+    if [ -f "$root/fail-install" ]; then echo 'fixture install refused' >&2; exit 19; fi
     if [ -f "$root/hold-install" ]; then
       echo $$ > "$root/install.pid"
       exec /bin/sleep 120
@@ -111,6 +120,14 @@ async function session(t) {
       [ "$1" = "--json-output" ] && result_file="$2"
       shift
     done
+    if [ -f "$root/fail-launch" ]; then
+      if [ -f "$root/bad-table" ]; then /bin/sleep 0.25; fi
+      if [ ! -f "$root/no-launch-result" ]; then
+        printf '%s\\n' '{"info":{"commandType":"devicectl.device.process.launch","outcome":"failed"}}' > "$result_file"
+      fi
+      echo 'fixture launch refused' >&2
+      exit 20
+    fi
     echo launched >> "$root/launches"
     n=$(/usr/bin/wc -l < "$root/launches" | /usr/bin/tr -d ' ')
     # The instance being replaced stays in the process table for a moment.
@@ -128,7 +145,11 @@ async function session(t) {
     printf 'Launched application with test.probe bundle identifier.\\n'
     printf 'instance %s logging\\n' "$n" >&2
     trap '/bin/rm -f "$root/pid"; write_launch_result; exit 0' TERM
+    if [ -f "$root/hold-termination" ]; then
+      trap ': > "$root/termination-started"; while [ ! -f "$root/termination-release" ]; do /bin/sleep 0.01; done; /bin/rm -f "$root/pid"; write_launch_result; exit 0' TERM
+    fi
     while :; do
+      if [ -f "$root/emit" ]; then /bin/cat "$root/emit" >&2; /bin/rm "$root/emit"; fi
       if [ "$n" = 1 ] && [ -f "$root/drop" ]; then write_launch_result; exit 1; fi
       if [ -f "$root/die" ]; then
         /bin/rm -f "$root/pid"
@@ -257,6 +278,74 @@ test("native command results retain failures without waking an unsolicited model
   assert.deepEqual(message.options, { deliverAs: "steer", triggerTurn: true });
 });
 
+test("structured results expose device diagnostics and a status summary", { timeout: 10_000 }, async t => {
+  const s = await session(t);
+  const devices = await s.ok({ action: "devices" });
+  assert.equal(devices.details.action, "devices");
+  assert.equal(devices.details.phase, "device");
+  assert.equal(devices.details.diagnostics.physical, 1);
+  const idle = await s.ok({ action: "status" });
+  assert.deepEqual(idle.details.summary, { total: 0, running: 0, ended: 0, console: 0, syslog: 0, activeCaptureId: undefined });
+  const launched = await s.ok({ action: "launch", ...s.prebuilt });
+  assert.equal(launched.details.action, "launch");
+  assert.equal(launched.details.phase, "launch");
+  assert.equal(launched.details.target.device, "Test");
+  assert.equal(launched.details.target.deviceId, s.prebuilt.device);
+  assert.equal(launched.details.target.udid, "test-udid");
+  assert.equal(launched.details.target.bundleId, s.prebuilt.bundleId);
+  assert.equal(launched.details.requestedTarget.device, s.prebuilt.device);
+  const active = await s.ok({ action: "status" });
+  assert.equal(active.details.summary.total, active.details.captures.length);
+  assert.equal(active.details.summary.running, active.details.captures.filter(capture => capture.running).length);
+  assert.equal(active.details.summary.console, 1);
+  assert.ok(active.details.summary.running >= 1);
+  assert.ok(active.details.captures.some(capture => capture.mode === "console"));
+  await s.ok({ action: "stop" });
+});
+
+test("launch reports the failed stage and never starts the appended command", { timeout: 10_000 }, async t => {
+  const s = await session(t);
+  const command = `: > '${join(s.root, "command-ran")}'`;
+  await s.flag("fail-install");
+  const failedInstall = await s.call({ action: "launch", ...s.prebuilt, command });
+  assert.equal(failedInstall.isError, true);
+  assert.equal(failedInstall.details.phase, "install");
+  assert.equal(failedInstall.details.exitCode, 19);
+  assert.equal(failedInstall.details.target.appPath, s.app);
+  await rm(join(s.root, "fail-install"));
+  await s.flag("fail-launch");
+  await s.native(`launch appPath="${s.app}" device=test-udid push=off command="${command}"`);
+  const message = s.messages.at(-1);
+  assert.equal(message.details.isError, true);
+  assert.equal(message.details.phase, "launch");
+  assert.equal(message.details.exitCode, 20);
+  assert.equal(message.details.target.deviceId, s.prebuilt.device);
+  assert.match(message.details.logFile, /console-.*\.log$/);
+  assert.match(message.content, /fixture launch refused/);
+  await s.flag("no-launch-result");
+  const unconfirmed = await s.call({ action: "launch", ...s.prebuilt, command });
+  assert.equal(unconfirmed.isError, true);
+  assert.equal(unconfirmed.details.phase, "launch");
+  assert.equal(unconfirmed.details.exitCode, 20);
+  assert.match(unconfirmed.content[0].text, /fixture launch refused/);
+  assert.equal(await s.count("command-ran"), 0);
+  await s.flag("bad-table");
+  const delayed = await s.call({ action: "launch", ...s.prebuilt, command });
+  assert.equal(delayed.isError, true);
+  assert.equal(delayed.details.phase, "launch");
+  assert.equal(delayed.details.exitCode, 20);
+  assert.equal(await s.count("command-ran"), 0);
+});
+
+test("native launch reports an appended command verdict", { timeout: 10_000 }, async t => {
+  const s = await session(t);
+  await s.native(`launch appPath="${s.app}" device=test-udid push=off command="exit 7"`);
+  const { details } = s.messages.at(-1);
+  assert.equal(details.phase, "command");
+  assert.equal(details.exitCode, 7);
+  assert.equal(details.verdict, "command_failed");
+});
+
 test("local capture queries and cleanup remain available without a Mac execution host", { timeout: 10_000 }, async t => {
   const s = await session(t);
   const launched = await s.ok({ action: "launch", ...s.prebuilt });
@@ -284,6 +373,69 @@ test("restart uses the original directory for config, build and the replayed com
   for (const trace of [join(s.root, "builds"), commands]) {
     assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), [original, original]);
   }
+});
+
+test("captures and restart recipes stay isolated by physical device", { timeout: 20_000 }, async t => {
+  const s = await session(t);
+  await s.flag("second-device");
+  const first = (await s.ok({ action: "launch", ...s.prebuilt, scheme: "Primary", terminateExisting: false })).details.capture;
+  const second = (await s.ok({ action: "launch", ...s.prebuilt, device: "second-udid", scheme: "Secondary", terminateExisting: false })).details.capture;
+  const running = () => s.ok({ action: "status" }).then(result => result.details.captures.filter(c => c.running));
+  assert.deepEqual((await running()).map(c => c.id), [first.id, second.id]);
+  const ambiguousLogs = await s.call({ action: "logs" });
+  assert.equal(ambiguousLogs.isError, true);
+  assert.match(ambiguousLogs.content[0].text, /Several devices/);
+  const wrongDevice = await s.call({ action: "logs", device: "second-udid", captureId: first.id });
+  assert.equal(wrongDevice.isError, true);
+  assert.match(wrongDevice.content[0].text, /Unknown capture/);
+  assert.equal((await s.ok({ action: "logs", device: "second-udid" })).details.captureId, second.id);
+  const ambiguous = await s.call({ action: "restart" });
+  assert.equal(ambiguous.isError, true);
+  assert.match(ambiguous.content[0].text, /Several devices/);
+  const restarted = await s.ok({ action: "restart", device: "Tes", project: s.built.project, terminateExisting: false, dualChannel: false });
+  assert.equal(restarted.details.target.scheme, "Primary");
+  assert.equal(restarted.details.target.udid, "test-udid");
+  assert.deepEqual((await running()).map(c => c.id), [second.id, restarted.details.target.captureId]);
+  const finished = await s.ok({ action: "await", device: "test-udid", command: ":" });
+  assert.equal(finished.details.captureId, restarted.details.target.captureId);
+  assert.deepEqual((await running()).map(c => c.id), [second.id]);
+  await s.ok({ action: "stop", device: "Second" });
+  assert.deepEqual(await running(), []);
+});
+
+test("bare restart replays the last launch even if only another device is capturing", { timeout: 20_000 }, async t => {
+  const s = await session(t);
+  await s.flag("second-device");
+  const first = (await s.ok({ action: "launch", ...s.prebuilt, ...s.built, scheme: "Primary" })).details.capture;
+  const replayed = join(s.root, "replayed");
+  await s.ok({ action: "launch", ...s.prebuilt, ...s.built, device: "second-device",
+    scheme: "Secondary", command: `echo replay >> '${replayed}'` });
+  const result = await s.ok({ action: "restart" });
+  assert.equal(result.details.target.deviceId, "second-device");
+  assert.equal(result.details.target.scheme, "Secondary");
+  assert.equal(await s.count("replayed"), 2);
+  assert.equal((await s.capture()).id, first.id);
+  assert.equal((await s.capture()).running, true);
+});
+
+test("clearing the focused capture preserves legacy implicit read and command selection", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  const first = (await s.ok({ action: "syslog", device: "test-device", processName: "First" })).details.capture;
+  const second = (await s.ok({ action: "syslog", device: "test-device", processName: "Second" })).details.capture;
+  const focus = (await s.ok({ action: "launch", ...s.prebuilt })).details.capture;
+  await s.ok({ action: "stop", captureId: focus.id });
+  const ambiguous = await s.call({ action: "logs" });
+  assert.equal(ambiguous.isError, true);
+  assert.match(ambiguous.content[0].text, /Several captures/);
+  await s.ok({ action: "stop", captureId: second.id });
+  assert.equal((await s.ok({ action: "logs" })).details.captureId, first.id);
+  const run = await s.ok({ action: "await", command: "echo legacy-command" });
+  assert.match(run.content[0].text, /legacy-command/);
+  assert.equal(run.details.captureId, undefined);
+  const terminate = await s.call({ action: "terminate" });
+  assert.equal(terminate.isError, true);
+  assert.match(terminate.content[0].text, /requires bundleId or an active capture/);
+  assert.equal((await s.capture()).running, true);
 });
 
 test("each workspace regenerates its Pods project for the same new source file", { timeout: 30_000 }, async t => {
@@ -425,7 +577,10 @@ test("scoped stop and invalid controls preserve an unrelated build and its UI ow
   const control = params => s.tool.execute("control", params, undefined, undefined, controlCtx);
   await control({ action: "status" });
   await assert.rejects(control({ action: "stop", keepApp: "invalid" }), /keepApp/);
-  await assert.rejects(control({ action: "stop", captureId: "" }), /capture/i);
+  const invalidCapture = await control({ action: "stop", captureId: "" });
+  assert.equal(invalidCapture.isError, true);
+  assert.equal(invalidCapture.details.phase, "stop");
+  assert.match(invalidCapture.content[0].text, /Unknown capture/);
   await s.native("stop keepApp=invalid");
   assert.equal(s.messages.at(-1).details.isError, true);
   assert.match(s.uiState.status, /^🔨 xcodebug/);
@@ -464,6 +619,29 @@ test("stop keepApp=false still terminates the app when cancelling a command", { 
     assert.equal((await running).isError, true);
     assert.equal(await s.count("pid"), 0, "cancellation must not downgrade requested app termination to a keep-app capture kill");
   });
+});
+
+test("device stop preserves termination while a bound command finishes", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  await s.flag("hold-termination");
+  const captureId = (await s.ok({ action: "launch", ...s.prebuilt })).details.capture.id;
+  const running = s.call({ action: "await", captureId, command:
+    `: > '${join(s.root, "command-started")}'; until [ -f '${join(s.root, "termination-started")}' ]; do sleep 0.01; done` });
+  await until(() => s.count("command-started"), "the bound command to start");
+  const stopping = s.call({ action: "stop", device: "test-udid", keepApp: false });
+  try {
+    await until(() => s.count("termination-started"), "the bridge to handle SIGTERM");
+    // Keep the handler in flight while the command ends and its cleanup stops the capture again.
+    const log = join(s.logs, "runs", `${captureId}.json`);
+    assert.equal(await Promise.race([running.then(() => "finished"), delay(500, "terminating")]), "terminating");
+    assert.equal(JSON.parse(await readFile(log, "utf8")).state, "stopping");
+  } finally {
+    await s.flag("termination-release");
+    await Promise.all([running, stopping]);
+  }
+  assert.equal((await stopping).isError, false);
+  assert.equal((await running).details.exitCode, 0);
+  assert.equal(await s.count("pid"), 0);
 });
 
 test("a later stop cancels a command appended to stop without deadlocking cleanup", { timeout: 20_000 }, async t => {
@@ -788,6 +966,46 @@ test("absence assertion passes only a complete live interval and fails on a forb
   assert.match(incomplete.content[0].text, /inconclusive/);
 });
 
+test("await requires fresh evidence and gives forbidden logs priority", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  const release = join(s.root, "case-release");
+  const emit = join(s.root, "emit"), pending = join(s.root, "emit.tmp");
+  const command = `printf 'RUN_OK\\n' > '${pending}' && mv '${pending}' '${emit}' && while [ ! -f '${release}' ]; do sleep 0.01; done`;
+  const absent = await s.call({ action: "await", command, successMatch: "RUN_OK" });
+  assert.equal(absent.details.verdict, "capture_unavailable");
+  assert.equal(await s.count("emit"), 0, "the shell does not start without a live capture");
+  const started = (await s.ok({ action: "launch", ...s.prebuilt, dualChannel: false })).details.capture;
+  const ran = s.call({ action: "await", command, captureId: started.id, successMatch: "^RUN_OK$", failureMatch: "RUN_FAIL", regex: true });
+  try {
+    await until(() => readFile(started.logFile, "utf8").then(text => text.includes("RUN_OK")), "the console to receive fresh evidence");
+  } finally { await writeFile(release, ""); }
+  const passed = await ran;
+  assert.equal(passed.details.verdict, "passed", passed.content[0].text);
+  assert.ok(passed.details.evidence.successLine > passed.details.evidence.since);
+  assert.equal(passed.details.evidence.failureLine, undefined);
+  assert.equal((await s.capture()).running, false);
+
+  const second = (await s.ok({ action: "launch", ...s.prebuilt, dualChannel: false })).details.capture;
+  await s.ok({ action: "wait", captureId: second.id, match: "instance 2 logging", since: 0 });
+  const stale = await s.call({ action: "await", command: ":", captureId: second.id, successMatch: "instance 2 logging" });
+  assert.equal(stale.isError, true);
+  assert.equal(stale.details.verdict, "log_assertion_failed");
+  assert.equal(stale.details.evidence.successLine, undefined);
+
+  const third = (await s.ok({ action: "launch", ...s.prebuilt, dualChannel: false })).details.capture;
+  await rm(release);
+  const forbidden = s.call({ action: "await", command: command.replace("RUN_OK", "RUN_OK\\nRUN_FAIL"),
+    captureId: third.id, successMatch: "RUN_OK", failureMatch: "RUN_FAIL" });
+  try {
+    await until(() => readFile(third.logFile, "utf8").then(text => text.includes("RUN_FAIL")), "the console to receive both markers");
+  } finally { await writeFile(release, ""); }
+  const failed = await forbidden;
+  assert.equal(failed.isError, true);
+  assert.equal(failed.details.exitCode, 0);
+  assert.equal(failed.details.verdict, "log_assertion_failed");
+  assert.ok(failed.details.evidence.failureLine > failed.details.evidence.successLine, JSON.stringify(failed.details.evidence));
+});
+
 test("run records survive a new server session and bind command, build and capture identity", { timeout: 20000 }, async t => {
   const s = await session(t);
   const started = await s.ok({ action: "launch", ...s.built });
@@ -804,9 +1022,27 @@ test("run records survive a new server session and bind command, build and captu
   assert.equal(first.details.runs[0].build.source, "built");
   assert.match(first.details.runs[0].build.logFile, /build-.*\.log$/);
   assert.equal(first.details.runs[0].command.label, "exit");
+  assert.equal(first.details.runs[0].command.verdict, "command_failed");
+  const jsonl = await s.ok({ action: "logs", captureId: id, grep: "instance 1 logging", format: "jsonl" });
+  const rows = jsonl.content[0].text.split("\n").map(JSON.parse);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].text, "instance 1 logging");
+  assert.equal(rows[0].stream, "err");
+  assert.ok(rows[0].index <= jsonl.details.cursor);
+  const safe = await s.ok({ action: "export", captureId: id });
+  const manifest = execFileSync("tar", ["-xOzf", safe.details.artifactPath, "manifest.json"], { encoding: "utf8" });
+  assert.deepEqual(JSON.parse(manifest).files, ["manifest.json"]);
+  assert.equal(JSON.parse(manifest).runs[0].command.verdict, "command_failed");
+  for (const value of [id, s.repo, "test.probe", "test-udid", "private-run-argument"]) assert.ok(!manifest.includes(value));
+  const raw = await s.ok({ action: "export", captureId: id, includeLogs: true });
+  const consoleFile = raw.details.files.find(name => name.startsWith("console-"));
+  assert.ok(consoleFile);
+  assert.ok(raw.details.files.some(name => name.startsWith("build-")));
+  assert.match(execFileSync("tar", ["-xOzf", raw.details.artifactPath, consoleFile], { encoding: "utf8" }), /instance 1 logging/);
   assert.match(first.details.runs[0].command.sha256, /^[a-f0-9]{64}$/);
   const stored = await readFile(join(s.logs, "runs", `${id}.json`), "utf8");
   assert.doesNotMatch(stored, /private-run-argument/);
+  assert.equal(JSON.parse(stored).command.verdict, undefined, "older clients must still accept the v1 command record");
   assert.equal(first.details.runs[0].running, false);
   await s.shutdown();
   let tool;
@@ -817,8 +1053,34 @@ test("run records survive a new server session and bind command, build and captu
     const result = await tool.execute("history", { action: "history", captureId: id }, undefined, undefined, context);
     assert.equal(result.details.runs[0].captureId, id);
     assert.equal(result.details.runs[0].command.exitCode, 7);
+    assert.equal(result.details.runs[0].command.verdict, "command_failed");
     assert.equal(result.details.runs[0].logFile, started.details.capture.logFile);
   } finally { await hooks.get("session_shutdown")(); }
+});
+
+test("unreadable verdict leaves v1 history and export available", { timeout: 10_000 }, async t => {
+  const s = await session(t);
+  const captureId = (await s.ok({ action: "launch", ...s.prebuilt })).details.capture.id;
+  const command = await s.call({ action: "await", captureId, command: "exit 7" });
+  assert.equal(command.details.verdict, "command_failed");
+  const path = join(s.logs, "runs", `${captureId}.verdict.json`);
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === path) throw Object.assign(new Error("fixture access denied"), { code: "EACCES" });
+    return open(file, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const history = await s.ok({ action: "history", captureId });
+    assert.equal(history.details.runs[0].command.exitCode, 7);
+    assert.equal(history.details.runs[0].command.verdict, undefined);
+    const exported = await s.ok({ action: "export", captureId });
+    const manifest = execFileSync("tar", ["-xOzf", exported.details.artifactPath, "manifest.json"], { encoding: "utf8" });
+    assert.equal(JSON.parse(manifest).runs[0].command.exitCode, 7);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("session shutdown removes an owned launch result without waiting for its held read", { timeout: 20_000 }, async t => {
@@ -832,7 +1094,7 @@ test("session shutdown removes an owned launch result without waiting for its he
 
     await s.shutdown();
     assert.deepEqual((await readdir(s.logs)).filter(name => name.startsWith(".xcodebug-launch-")), []);
-    await assert.rejects(s.call({ action: "logs" }), /No active capture/);
+    assert.match((await s.call({ action: "logs" })).content[0].text, /No active capture/);
     assert.equal(await s.count("launches"), 1, "shutdown must not restart the app to finish diagnostics");
   } finally {
     metadata.restore();
@@ -922,7 +1184,9 @@ test("session shutdown joins an unregistered launch startup and prevents a late 
   const launching = s.call({ action: "launch", ...s.prebuilt }).then(value => ({ value }), error => ({ error }));
   try {
     await created;
-    await assert.rejects(s.call({ action: "logs" }), /No active capture/);
+    const logs = await s.call({ action: "logs" });
+    assert.equal(logs.isError, true);
+    assert.match(logs.content[0].text, /No active capture/);
     let closed = false;
     const closing = s.shutdown().then(() => { closed = true; });
     await delay(20);
@@ -932,7 +1196,43 @@ test("session shutdown joins an unregistered launch startup and prevents a late 
     assert.match((await launching).error?.message ?? "", /session is shutting down/);
     assert.equal(await s.count("launches"), 0, "the pending launch must never spawn after shutdown");
     assert.deepEqual((await readdir(s.logs)).filter(name => name.startsWith(".xcodebug-launch-")), []);
-    await assert.rejects(s.call({ action: "logs" }), /No active capture/);
+    assert.match((await s.call({ action: "logs" })).content[0].text, /No active capture/);
+  } finally {
+    release();
+    await launching;
+    fs.promises.mkdtemp = original;
+    syncBuiltinESMExports();
+  }
+});
+
+test("device stop joins an unregistered launch startup without stopping another device", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  await s.flag("second-device");
+  const other = (await s.ok({ action: "syslog", device: "second-device", processName: "Other" })).details.capture;
+  const original = fs.promises.mkdtemp;
+  let entered, release;
+  const starting = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  fs.promises.mkdtemp = async (...args) => {
+    const path = await original(...args);
+    if (path.startsWith(join(s.logs, ".xcodebug-launch-"))) {
+      entered();
+      await held;
+    }
+    return path;
+  };
+  syncBuiltinESMExports();
+  const launching = s.call({ action: "launch", ...s.prebuilt, command: `: > '${join(s.root, "command-ran")}'` });
+  try {
+    await starting;
+    const stopping = s.call({ action: "stop", device: "test-udid" });
+    release();
+    assert.match((await stopping).content[0].text, /stopped 1 capture/);
+    assert.equal((await launching).isError, true);
+    assert.equal(await s.count("launches"), 0);
+    assert.equal(await s.count("command-ran"), 0);
+    const { captures } = (await s.ok({ action: "status" })).details;
+    assert.deepEqual(captures.filter(capture => capture.running).map(capture => capture.id), [other.id]);
   } finally {
     release();
     await launching;
@@ -1015,7 +1315,12 @@ test("a line the buffer has dropped is still found, and the reply says where it 
   assert.match(await s.text({ action: "wait", captureId, since: 0, match: "^EARLY_(MARKER|FAILURE) ", regex: true, timeoutSeconds: 5 }), /^matched 1 line/);
   const literal = await s.call({ action: "wait", captureId, since: 0, match: "^EARLY_(MARKER|FAILURE) ", timeoutSeconds: 1 });
   assert.match(literal.content[0].text, /^timed out after 1s waiting for "\^EARLY_\(MARKER\|FAILURE\) "/);
-  await assert.rejects(s.call({ action: "wait", captureId, match: "EARLY_(", regex: true }), /is not a valid regular expression/);
+  assert.equal(literal.details.timedOut, true);
+  assert.equal(literal.details.retryable, true);
+  const invalid = await s.call({ action: "wait", captureId, match: "EARLY_(", regex: true });
+  assert.equal(invalid.isError, true);
+  assert.equal(invalid.details.phase, "wait");
+  assert.match(invalid.content[0].text, /is not a valid regular expression/);
 });
 
 test("an app that dies under a capture ends it with the reason and its crash report", { timeout: 60_000 }, async t => {
@@ -1053,15 +1358,17 @@ test("an app that dies under a capture ends it with the reason and its crash rep
   assert.match(onDisk, / \[xcodebug\] crash report: /);
 });
 
-test("an interrupted command returns the system cause and report before replying", { timeout: 60_000 }, async t => {
+test("a confirmed crash overrides the run verdict but preserves the command exit status", { timeout: 20_000 }, async t => {
   const s = await session(t);
   const captureId = (await s.ok({ action: "launch", ...s.prebuilt })).details.capture.id;
   await s.flag("crash-pid", "4001");
   await s.flag("crash-name", "Probe-2026-11-19-101010.ips");
   const result = await s.call({ action: "await", captureId,
-    command: `: > '${join(s.root, "die")}'; sleep 1.5; exit 7` });
-  assert.equal(result.isError, true);
-  assert.equal(result.details.exitCode, 7);
+    command: `: > '${join(s.root, "die")}'; while [ -f '${join(s.root, "pid")}' ]; do sleep 0.01; done; sleep 0.2; exit 0` });
+  assert.notEqual(result.isError, true, "without assertions the tool retains the shell's exit semantics");
+  assert.equal(result.details.exitCode, 0);
+  assert.equal(result.details.verdict, "app_crashed");
+  assert.equal((await s.ok({ action: "history", captureId })).details.runs[0].command.verdict, "app_crashed");
   assert.match(result.content[0].text, /system termination: FRONTBOARD 0x8BADF00D: scene-create watchdog transgression/);
   assert.match(result.content[0].text, /crash report: \S+Probe-2026-11-19-101010\.ips/);
   assert.equal(result.details.terminationReason, "FRONTBOARD 0x8BADF00D: scene-create watchdog transgression");
@@ -1407,7 +1714,10 @@ test("a config file that does not parse is an error, not an absent config", { ti
   const s = await session(t);
   await writeFile(join(s.repo, ".xcodebug.json"), '{ "scheme": "Other", }');
   assert.match(await s.text({ action: "doctor" }), /\nconfig: \S+\.xcodebug\.json is not valid JSON: /);
-  await assert.rejects(s.call({ action: "launch", ...s.built }), /\.xcodebug\.json is not valid JSON: /);
+  const rejected = await s.call({ action: "launch", ...s.built });
+  assert.equal(rejected.isError, true);
+  assert.equal(rejected.details.phase, "project");
+  assert.match(rejected.content[0].text, /\.xcodebug\.json is not valid JSON: /);
   assert.equal(await s.count("builds"), 0, "the scheme it would have overridden was not built");
   // Reading and stopping a capture use nothing from the file.
   assert.equal(await s.text({ action: "status" }), "no captures in this session");

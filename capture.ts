@@ -46,6 +46,7 @@ export interface CaptureInit {
   mode: CaptureMode;
   deviceId: string;
   deviceLabel: string;
+  udid?: string;
   bundleId: string;
   processName?: string;
   /** App process id when known (launch); never the bridge pid. */
@@ -65,6 +66,8 @@ export interface CaptureStatus {
   id: string;
   mode: CaptureMode;
   device: string;
+  deviceId: string;
+  udid?: string;
   bundleId: string;
   processName?: string;
   /** Bridge process id (devicectl/idevicesyslog). */
@@ -147,6 +150,7 @@ export class Capture {
   readonly mode: CaptureMode;
   readonly deviceId: string;
   readonly deviceLabel: string;
+  readonly udid?: string;
   readonly bundleId: string;
   readonly processName?: string;
   /** Operational live PID; exit diagnosis replaces it with the owned launch result's PID. */
@@ -242,6 +246,7 @@ export class Capture {
     this.mode = init.mode;
     this.deviceId = init.deviceId;
     this.deviceLabel = init.deviceLabel;
+    this.udid = init.udid;
     this.bundleId = init.bundleId;
     this.processName = init.processName;
     this.appPid = init.appPid;
@@ -606,6 +611,8 @@ export class Capture {
 
   /** Stop the bridge. SIGKILL keeps the app alive; SIGTERM lets devicectl forward termination. */
   stop(terminateApp: boolean): void {
+    // Ordinary cleanup must not interrupt a pending SIGTERM. Shutdown still reaps the bridge.
+    if (this.stoppedByUser && !this.shuttingDown) return;
     this.stoppedByUser = true;
     this.abort.abort();
     const child = this.child;
@@ -871,6 +878,8 @@ export class Capture {
       id: this.id,
       mode: this.mode,
       device: this.deviceLabel,
+      deviceId: this.deviceId,
+      udid: this.udid,
       bundleId: this.bundleId,
       processName: this.processName,
       pid: this.pid,

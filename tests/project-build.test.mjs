@@ -89,6 +89,7 @@ test("build resolves the installable iOS app among a scheme's frameworks, extens
     await s.setSettings(rows);
     const result = await s.invoke("build", options);
     assert.equal(result.isError, true);
+    assert.equal(result.details.phase, "build");
     assert.match(result.content[0].text, error);
     assert.equal(result.details.appPath, undefined);
   }
@@ -101,6 +102,9 @@ test("autocreated scheme probes, builds and changes use the same ordered build a
   await s.write("Client/.xcodebug.json", JSON.stringify({ xcodebuildArgs: flags }));
   const first = await s.ok("build");
   assert.equal(first.details.appPath, join(s.root, "products/Host.app"));
+  assert.equal(first.details.target.scheme, "Host");
+  assert.equal(first.details.target.deviceId, device.identifier);
+  assert.equal(first.details.target.device, "Fixture");
   const calls = (await s.calls()).filter(call => call.name === "xcodebuild");
   assert.ok(calls.some(call => call.args.includes("-list")));
   assert.equal(calls.filter(call => call.args.includes("-showBuildSettings")).length, 2);
@@ -131,4 +135,32 @@ test("build uses the invocation's nearest config and an explicit project replace
     assert.deepEqual(args.slice(0, 9), ["-project", join(s.repo, "Other.xcodeproj"), "-scheme", "Host",
       "-configuration", "Release", "-derivedDataPath", join(s.repo, "Client/build/cache"), "SETTING=two words"]);
   }
+});
+
+test("profiles select their own project and build status detects an overwritten product", async t => {
+  const s = await session(t);
+  await s.write("Client/.xcodebug.json", JSON.stringify({ workspace: "Suite.xcworkspace", scheme: "Default",
+    xcodebuildArgs: ["OLD=1"], profiles: { qa: { project: "Probe.xcodeproj", scheme: "QA", configuration: "Release",
+      extraArgs: ["NEW=1"] } } }));
+  const options = { profile: "qa", scheme: "Explicit" };
+  const missing = await s.ok("buildStatus", options);
+  assert.equal(missing.details.buildState, "missing");
+  assert.equal(missing.details.target.project, join(s.repo, "Client/Probe.xcodeproj"));
+  assert.equal(missing.details.target.scheme, "Explicit");
+  assert.equal(missing.details.target.configuration, "Release");
+  assert.ok((await s.calls()).every(call => call.name === "xcrun"), "status did not build or install pods");
+  const built = await s.ok("build", options);
+  const reusable = await s.ok("buildStatus", options);
+  assert.equal(reusable.details.buildState, "reusable");
+  assert.equal(reusable.details.logFile, built.details.logFile);
+  assert.equal(reusable.details.target.appPath, built.details.appPath);
+  await writeFile(join(built.details.appPath, "Marker"), "external build wrote the product");
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "stale");
+  const commands = (await s.calls()).filter(call => call.name === "xcodebuild");
+  assert.equal(commands.length, 2, "only the explicit build and its settings query invoked Xcode");
+  for (const call of commands) assert.ok(call.args.includes("NEW=1") && !call.args.includes("OLD=1"));
+  const unknown = await s.invoke("buildStatus", { profile: "missing" });
+  assert.equal(unknown.isError, true);
+  assert.equal(unknown.details.phase, "project");
+  assert.match(unknown.content[0].text, /unknown profile/);
 });

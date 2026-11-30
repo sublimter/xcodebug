@@ -421,6 +421,8 @@ export interface PodInstallOutcome {
   message: string;
   logFile: string;
   durationMs: number;
+  exitCode: number;
+  timedOut: boolean;
 }
 
 export async function runPodInstall(
@@ -448,6 +450,8 @@ export async function runPodInstall(
     ok,
     durationMs,
     logFile: options.logFile,
+    exitCode: result.code,
+    timedOut: result.timedOut,
     message: ok
       ? `pod install succeeded in ${(durationMs / 1000).toFixed(1)}s`
       : `pod install failed (exit ${result.code})\n${output.trim().split("\n").slice(-25).join("\n")}`,

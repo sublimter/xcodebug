@@ -48,7 +48,7 @@ function validateOptions(value: unknown, label: string): asserts value is Projec
   }
 }
 
-export async function readConfigDetails(cwd: string): Promise<{ config: ProjectConfig; path?: string }> {
+export async function readConfigDetails(cwd: string, profile?: string): Promise<{ config: ProjectConfig; path?: string }> {
   for (const dir of await searchDirectories(cwd)) {
     const path = join(dir, ".xcodebug.json");
     let text: string;
@@ -65,16 +65,33 @@ export async function readConfigDetails(cwd: string): Promise<{ config: ProjectC
       throw new Error(`${path} is not valid JSON: ${(error as Error).message}`);
     }
     validateOptions(value, path);
+    const { profiles, ...defaults } = value as ProjectConfig & { profiles?: unknown };
+    if (profiles !== undefined && !record(profiles)) throw new Error(`${path}: profiles must be an object.`);
+    for (const [name, options] of Object.entries(profiles ?? {})) {
+      const label = `${path}: profile ${JSON.stringify(name)}`;
+      validateOptions(options, label);
+      if (Object.hasOwn(options, "profiles")) throw new Error(`${label} cannot contain nested profiles.`);
+      if (options.workspace && options.project) throw new Error(`${label}: workspace and project are mutually exclusive.`);
+    }
+    if (profile !== undefined && (!profiles || !Object.hasOwn(profiles, profile))) {
+      throw new Error(`${path}: unknown profile ${JSON.stringify(profile)}.`);
+    }
+    const selected = (profile === undefined ? undefined : profiles?.[profile]) as ProjectConfig | undefined;
+    const config: ProjectConfig = { ...defaults, ...selected };
+    if (selected?.workspace) delete config.project;
+    if (selected?.project) delete config.workspace;
+    if (selected?.extraArgs !== undefined && selected.xcodebuildArgs === undefined) delete config.xcodebuildArgs;
     return {
       path,
       config: {
-        ...value,
-        ...(value.workspace ? { workspace: resolve(dir, value.workspace) } : {}),
-        ...(value.project ? { project: resolve(dir, value.project) } : {}),
-        ...(value.derivedDataPath ? { derivedDataPath: resolve(dir, value.derivedDataPath) } : {}),
+        ...config,
+        ...(config.workspace ? { workspace: resolve(dir, config.workspace) } : {}),
+        ...(config.project ? { project: resolve(dir, config.project) } : {}),
+        ...(config.derivedDataPath ? { derivedDataPath: resolve(dir, config.derivedDataPath) } : {}),
       },
     };
   }
+  if (profile !== undefined) throw new Error(`No .xcodebug.json found for profile ${JSON.stringify(profile)} in ${cwd}.`);
   return { config: {} };
 }
 

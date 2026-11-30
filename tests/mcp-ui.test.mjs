@@ -781,6 +781,7 @@ test("stop preserves appended command output when it cancels queued work", { tim
   const result = await stopping;
   assert.ok(!result.isError, result.content[0].text);
   assert.match(result.content[0].text, /(?:^|\n)nothing to stop(?:\n|$)/, "cancellation status must not rewrite command stdout");
+  assert.equal(result.structuredContent.verdict, "passed");
   await assert.rejects(access(join(root, "queued.pid")), { code: "ENOENT" });
 });
 
@@ -815,6 +816,16 @@ test("MCP keepApp=false sets console termination intent before aborting an activ
   assert.equal((await launching).isError, true);
   await assertStopped(pids);
   assert.ok(replies.every(reply => replies.filter(other => other.id === reply.id).length === 1));
+});
+
+test("MCP launch reports an appended command verdict in structured content", { timeout: 10_000 }, async t => {
+  const { root, action } = await stopFixture(t);
+  const result = await action({ action: "launch", appPath: join(root, "Probe.app"), device: "test-device",
+    bundleId: "test.probe", processName: "Probe", command: "exit 7" });
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.phase, "command");
+  assert.equal(result.structuredContent.exitCode, 7);
+  assert.equal(result.structuredContent.verdict, "command_failed");
 });
 
 for (const hold of ["preparation", "startup"]) {

@@ -65,6 +65,23 @@ test("pruning reclaims only stale dead-owner result directories, including marke
   assert.deepEqual(await readdir(dir), []);
 });
 
+test("pruning reclaims expired completed diagnostic bundles only", async t => {
+  const dir = await fixture(t);
+  for (const suffix of ["abcdef", "bcdefg", "cdefgh", "defghi", "efghij"]) {
+    const path = join(dir, `diagnostics-${suffix}`);
+    await mkdir(path, { mode: 0o700 });
+    if (suffix === "efghij") await symlink(join(dir, "untouched"), join(path, "diagnostics.tar.gz"));
+    else if (suffix !== "defghi") await writeFile(join(path, "diagnostics.tar.gz"), "bundle", { mode: 0o600 });
+    if (suffix === "cdefgh") await writeFile(join(path, "untouched"), "unrelated");
+    if (suffix === "defghi") await mkdir(join(path, "files"));
+    if (suffix !== "bcdefg") await ageContents(path);
+  }
+  await writeFile(join(dir, "untouched"), "target");
+  await pruneLogs(dir, AGE);
+  assert.deepEqual((await readdir(dir)).sort(), ["diagnostics-bcdefg", "diagnostics-cdefgh", "diagnostics-defghi", "diagnostics-efghij", "untouched"]);
+  assert.equal(await readFile(join(dir, "untouched"), "utf8"), "target");
+});
+
 test("fresh marker, directory or either known file preserves the entire result directory", async t => {
   const dir = await fixture(t);
   const paths = [];

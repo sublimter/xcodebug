@@ -32,6 +32,21 @@ test("context includes neighboring lines once, without relabeling them as matche
   assert.match(result.text, /2 match/);
 });
 
+test("JSONL preserves order and escapes input within its byte budget", async () => {
+  const c = capture();
+  c.pushLine("out", 'a "quote"');
+  c.pushLine("err", "漢😀\t".repeat(2_000));
+  const result = await formatLogLines(c, { since: 0, limit: 2, jsonl: true });
+  const rows = result.text.split("\n").map(JSON.parse);
+  assert.deepEqual(rows.map(row => row.index), [1, 2]);
+  assert.equal(rows[0].text, 'a "quote"');
+  assert.equal(rows[1].stream, "err");
+  assert.equal(rows[1].truncated, true);
+  assert.doesNotMatch(result.text, /�/);
+  assert.ok(Buffer.byteLength(result.text) <= MAX_REPLY_BYTES);
+  assert.equal((await formatLogLines(c, { since: result.cursor, limit: 2, jsonl: true })).text, "");
+});
+
 test("context reads old neighboring lines from disk and preserves captured indices", async t => {
   const dir = await mkdtemp(join(tmpdir(), "xcodebug-context-"));
   const c = new Capture({ mode: "syslog", deviceId: "d", deviceLabel: "Test", bundleId: "test.app", command: process.execPath, args: ["-e", "setTimeout(()=>{},60000)"], logDir: dir });

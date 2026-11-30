@@ -3,7 +3,7 @@ import { Value } from "typebox/value";
 import { MAX_COMMAND_TIMEOUT_MS } from "./exec.ts";
 import { runtimeVersion } from "./version.ts";
 
-const actions = ["devices", "changes", "build", "install", "launch", "syslog", "logs", "wait", "history", "status", "stop", "terminate", "doctor", "restart", "await", "feedback"] as const;
+const actions = ["devices", "changes", "build", "buildStatus", "install", "launch", "syslog", "logs", "wait", "history", "status", "stop", "terminate", "doctor", "restart", "await", "export", "feedback"] as const;
 const text = (description?: string) => Type.Optional(Type.String({ description }));
 const flag = (description: string) => Type.Optional(Type.Boolean({ description }));
 const strings = (description: string) => Type.Optional(Type.Array(Type.String(), { description }));
@@ -15,6 +15,7 @@ const parameterType = Type.Object({
   body: text("feedback only: issue body, using only text explicitly supplied by the user; no logs or files are attached automatically"),
   device: text("Device name, UDID, ECID or CoreDevice UUID. Defaults to the configured device or the only connected physical device."),
   scheme: text(), workspace: text(), project: text(), configuration: text("Defaults to Debug"), derivedDataPath: text(),
+  profile: text("Named project profile for changes, build, buildStatus, install, launch, syslog, terminate, or doctor"),
   xcodebuildArgs: strings("Additional xcodebuild arguments, one argv element per item"),
   extraArgs: strings("Alias for xcodebuildArgs"),
   bundleId: text("Defaults to the built product's CFBundleIdentifier"),
@@ -23,11 +24,15 @@ const parameterType = Type.Object({
   captureId: text("Capture to query/control, or exact run for history. stop with an ID is scoped; without one it cancels executing/queued work and all captures."),
   since: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Exclusive capture line index. logs defaults to 0. wait resumes from the last logs/wait reply for this capture. Use 0 to replay." })),
   limit: Type.Optional(Type.Integer({ minimum: 1, description: "Maximum log lines (default 200) or history records" })),
+  format: Type.Optional(Type.Enum(["text", "jsonl"] as const, { description: "logs output format (default text)" })),
+  includeLogs: flag("export: include raw captured console, syslog, build and crash files in the private local bundle"),
   grep: text("logs: return lines containing this text"),
   match: text("wait: pattern to observe. Also filters native pushes or standalone syslog."),
   context: Type.Optional(Type.Integer({ minimum: 0, maximum: 20, description: "Only action=logs with a non-empty grep: include neighboring lines around each match. Omit for other actions, including launch; 0 is not an unset value." })),
   absent: flag("wait: succeed only after the complete interval if no matching line was observed"),
-  regex: flag("logs/wait: interpret grep or match as a regular expression"),
+  successMatch: text("await: require a matching log line captured while the command runs"),
+  failureMatch: text("await: reject a matching log line captured while the command runs"),
+  regex: flag("logs/wait/await: interpret the supplied log patterns as regular expressions"),
   times: flag("logs/wait: prefix each line with the local host time it arrived (HH:MM:SS.mmm)"),
   timeoutSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0, maximum: MAX_COMMAND_TIMEOUT_MS / 1000, description: "Per-stage timeout in seconds for scheme discovery, build/pod install, install action, wait or feedback. Maximum 2147483.647s. Discovery defaults to 120s; build/pod install 900s; install 180s; wait 30s; await 1800s; feedback 60s. Not an overall launch deadline." })),
   command: text("Shell line to run to completion for await or after an action, e.g. cd /repo && npm test. A restart replays the last launch's command unless overridden."),
@@ -64,6 +69,19 @@ export function validateParameters(input: unknown): ToolParams {
   if (input.absent && input.action !== "wait") invalid("absent requires action=wait");
   if (input.context !== undefined && (input.action !== "logs" || !input.grep)) invalid("context requires action=logs with grep; omit context for other actions, even when it is 0");
   if (input.command !== undefined && input.action === "history") invalid("history is read-only and does not accept command");
+  if (input.profile !== undefined && (!input.profile.trim() || !["changes", "build", "buildStatus", "install", "launch", "syslog", "terminate", "doctor"].includes(input.action))) {
+    invalid("profile must name a project profile for changes, build, buildStatus, install, launch, syslog, terminate, or doctor");
+  }
+  if (input.action === "buildStatus" && input.command !== undefined) invalid("buildStatus is read-only and does not accept command");
+  if (input.format !== undefined && input.action !== "logs") invalid("format requires action=logs");
+  if (input.includeLogs !== undefined && input.action !== "export") invalid("includeLogs requires action=export");
+  if (input.action === "export" && (!input.captureId?.trim() || input.command !== undefined)) {
+    invalid("export requires an exact captureId and does not accept command");
+  }
+  if (input.successMatch !== undefined || input.failureMatch !== undefined) {
+    if (input.action !== "await" || !input.command?.trim()) invalid("log assertions require action=await with command");
+    if (input.successMatch === "" || input.failureMatch === "") invalid("log assertion patterns must be nonempty");
+  }
   if ((input.title !== undefined || input.body !== undefined) && input.action !== "feedback") invalid("title and body require action=feedback");
   if (input.action === "feedback") {
     if (!input.title?.trim()) invalid('feedback requires a nonempty title; use feedback title="..." body="..."');

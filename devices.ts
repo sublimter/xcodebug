@@ -26,6 +26,30 @@ export interface DeviceInfo {
    * crash. Surfacing the transport lets that be diagnosed instead of guessed at.
    */
   transport?: string;
+  pairingState?: string;
+  developerModeStatus?: string;
+}
+
+export interface DeviceDiagnostics {
+  total: number;
+  physical: number;
+  simulators: number;
+  wired: number;
+  network: number;
+  connected: number;
+  selectable: number;
+}
+
+export function diagnoseDevices(devices: DeviceInfo[]): DeviceDiagnostics {
+  return {
+    total: devices.length,
+    physical: devices.filter(device => device.physical).length,
+    simulators: devices.filter(device => !device.physical).length,
+    wired: devices.filter(device => device.transport === "wired").length,
+    network: devices.filter(device => device.transport === "network").length,
+    connected: devices.filter(device => device.state === "connected").length,
+    selectable: devices.filter(device => device.physical && device.transport !== "network").length,
+  };
 }
 
 export function describeDevices(devices: DeviceInfo[]): string {
@@ -61,6 +85,8 @@ function toDevice(raw: unknown): DeviceInfo | undefined {
     state: asString(connection.state) ?? asString(connection.tunnelState) ?? "unknown",
     physical: asString(hardware.reality) === "physical",
     transport: asString(connection.transportType),
+    pairingState: asString(connection.pairingState),
+    developerModeStatus: asString(state.developerModeStatus),
   };
 }
 
@@ -69,9 +95,8 @@ export async function listDevices(): Promise<DeviceInfo[]> {
     timeoutMs: 45_000,
   });
   if (result.code !== 0) {
-    throw new Error(
-      `devicectl list devices failed (exit ${result.code}): ${(result.stderr || result.stdout).trim().slice(0, 600)}`,
-    );
+    throw Object.assign(new Error(`devicectl list devices failed (exit ${result.code}): ${
+      (result.stderr || result.stdout).trim().slice(0, 600)}`), { exitCode: result.code, timedOut: result.timedOut });
   }
   let parsed: unknown;
   try {
@@ -112,9 +137,12 @@ export async function resolveDevice(selector?: string): Promise<DeviceResolution
       [device.id, device.udid, device.name]
         .filter((value): value is string => Boolean(value))
         .map((value) => value.toLowerCase());
-    const exact = devices.find((device) => identifiers(device).includes(wanted));
-    const partial = devices.find((device) => identifiers(device).some((value) => value.includes(wanted)));
-    const match = exact ?? partial;
+    const exact = devices.filter(device => identifiers(device).includes(wanted));
+    const matches = exact.length ? exact : devices.filter(device => identifiers(device).some(value => value.includes(wanted)));
+    if (matches.length > 1) {
+      throw new Error(`Several devices match "${selector}". Pass a UDID or CoreDevice identifier.\n${describeDevices(matches)}`);
+    }
+    const match = matches[0];
     if (!match) {
       throw new Error(`No device matches "${selector}".\n${describeDevices(devices)}`);
     }
