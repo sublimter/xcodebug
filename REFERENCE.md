@@ -314,7 +314,8 @@ tell you to restart the client even when the package version did not change.
 | Stage | Default budget |
 |---|---|
 | Automatic scheme list and iOS app probing | 120 seconds per Xcode query |
-| Build | 900 seconds |
+| CocoaPods installation | 900 seconds |
+| Build | 3600 seconds |
 
 `timeoutSeconds` overrides these budgets per invocation, not for the whole launch.
 The maximum is `2147483.647` seconds, matching Node's timer limit.

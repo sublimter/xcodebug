@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
-const TOOL_TIMEOUT_SECONDS = 4_200;
+const TOOL_TIMEOUT_SECONDS = 5_400;
 const STATUSLINE_MIN_CODEX_VERSION = [0, 171, 0];
 const STATUSLINE_FEATURE = "features.tui_extensions_statusline";
 const MARKETPLACE = "sublimter-xcodebug";

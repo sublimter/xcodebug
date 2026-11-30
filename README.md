@@ -346,7 +346,7 @@ codex plugin add xcodebug@sublimter-xcodebug --json
 Open a new project session, select `xcodebug:xcodebug` in the `$` picker, and
 ask for `doctor`. Confirm `source:` points to the installed plugin. Its MCP
 server is named `xcodebug_marketplace` so an old manual `xcodebug` registration
-cannot hide it. The plugin sets a 4200-second tool timeout, and its skill passes
+cannot hide it. The plugin sets a 5400-second tool timeout, and its skill passes
 the project directory as `cwd`. Direct project-scoped calls need the absolute
 path of an existing directory. `restart` reuses the last launch directory.
 If a symlink and `..` make the path ambiguous, pass the resolved directory.
@@ -369,7 +369,7 @@ xcodebug-setup-codex
 # For a checkout, skip npm and run node bin/xcodebug-setup-codex.mjs from its root.
 ```
 
-Setup registers `xcodebug` with Bun if absent and adds a 4200-second tool
+Setup registers `xcodebug` with Bun if absent and adds a 5400-second tool
 timeout only if none is set. It preserves custom server commands and warns about
 project overrides. On CLI 0.171.0 or later, it enables the statusline feature
 and selects `xcodebug / xcodebug_ui` only when the user-level selection is
@@ -386,14 +386,15 @@ command, environment variables, and timeout that you still need.
 [mcp_servers.xcodebug]
 command = "bun"
 args = ["/absolute/path/to/xcodebug/mcp/server.ts"]
-tool_timeout_sec = 4200
+tool_timeout_sec = 5400
 ```
 
 For the optional manual footer, use the [footer settings below](#codex-live-display-experimental)
 with `server = "xcodebug"`. Check `codex mcp get xcodebug`. For the `$` picker,
 [link the shared skill](REFERENCE.md#install-the-manual-entry-point) before opening a new session.
-Increase the MCP timeout if your stage budgets need more time. It does not
-change stage deadlines or the separate status-line deadlines.
+The MCP timeout covers the whole request, including an appended `command`.
+Increase it if the combined stages need more time. Existing manual timeout
+settings, including the previous 4200-second default, are preserved by setup.
 
 ### Codex migration
 

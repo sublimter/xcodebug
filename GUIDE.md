@@ -208,7 +208,7 @@ xcodebug action=launch scheme=MyApp
 xcodebug action=launch force=true          # rebuild even with no changes
 xcodebug action=launch installPods=false   # skip the automatic pod install
 xcodebug action=restart                    # after editing: rebuild + relaunch + reuse params
-xcodebug action=launch timeoutSeconds=1800  # explicitly allow longer discovery/build stages
+xcodebug action=launch timeoutSeconds=1800  # set discovery, pod install and build budgets explicitly
 
 # read logs
 xcodebug action=logs limit=200

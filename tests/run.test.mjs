@@ -1021,6 +1021,7 @@ test("run records survive a new server session and bind command, build and captu
   assert.ok(first.details.runs[0].fingerprint);
   assert.equal(first.details.runs[0].build.source, "built");
   assert.match(first.details.runs[0].build.logFile, /build-.*\.log$/);
+  assert.match(await readFile(first.details.runs[0].build.logFile, "utf8"), /build timeout budget: 3600s/);
   assert.equal(first.details.runs[0].command.label, "exit");
   assert.equal(first.details.runs[0].command.verdict, "command_failed");
   const jsonl = await s.ok({ action: "logs", captureId: id, grep: "instance 1 logging", format: "jsonl" });

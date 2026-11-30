@@ -15,7 +15,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 // the loader maps to the same module, so a fork-only name would tie this file to
 // one distribution of the engine.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { parameters, parseCommandArgs, validateParameters, type ToolParams } from "./parameters.ts";
+import { DEFAULT_BUILD_TIMEOUT_SECONDS, parameters, parseCommandArgs, validateParameters, type ToolParams } from "./parameters.ts";
 import { Capture } from "./capture.ts";
 import { clipBytes, formatEvidenceLines, formatLogLines, MAX_REPLY_BYTES } from "./log-output.ts";
 import { checkRunEvidence, waitForEvidence } from "./log-wait.ts";
@@ -1646,7 +1646,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
         cwd: projectRoot,
         // Several frames a second: repaint one line instead of emitting messages.
         onProgress: (text) => setRunPhase(text),
-        timeoutMs: (params.timeoutSeconds ?? 900) * 1000,
+        timeoutMs: (params.timeoutSeconds ?? DEFAULT_BUILD_TIMEOUT_SECONDS) * 1000,
         signal,
       });
       Object.assign(resolved, { appPath: outcome.appPath, bundleId: outcome.bundleId });
@@ -1794,7 +1794,7 @@ export default function xcodebug(pi: ExtensionAPI): void {
           logDir: logDir(ctx),
           cwd: projectRoot,
           onProgress: (text) => setRunPhase(text),
-          timeoutMs: (params.timeoutSeconds ?? 900) * 1000,
+          timeoutMs: (params.timeoutSeconds ?? DEFAULT_BUILD_TIMEOUT_SECONDS) * 1000,
           signal,
         });
         if (!build.ok) {

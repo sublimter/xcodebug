@@ -84,9 +84,9 @@ if (args[0] === "--version") {
 test("setup configures xcodebug and selects its statusline provider on first install", async t => {
   const root = await fixture(t);
   const result = await runSetup(root);
-  assert.match(result.stdout, /Configured xcodebug MCP timeout: 4200s/);
+  assert.match(result.stdout, /Configured xcodebug MCP timeout: 5400s/);
   const config = await readFile(join(root, "home", "config.toml"), "utf8");
-  assert.match(config, /tool_timeout_sec = 4200/);
+  assert.match(config, /tool_timeout_sec = 5400/);
   assert.match(config, /tui_extensions_statusline = true/);
   assert.match(config, /mcp_servers\.xcodebug/);
   const saved = await readConfig(root);
@@ -183,7 +183,7 @@ test("setup does not enable or select a statusline provider on an older CLI", as
   const saved = await readConfig(root);
   assert.equal(saved.features.tui_extensions_statusline, false);
   assert.equal(saved.tui.status_line_provider, "default");
-  assert.equal(saved.mcp_servers.xcodebug.tool_timeout_sec, 4200);
+  assert.equal(saved.mcp_servers.xcodebug.tool_timeout_sec, 5400);
 });
 
 test("setup preserves statusline choices when the CLI version command fails", async t => {

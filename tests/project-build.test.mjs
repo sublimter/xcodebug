@@ -83,15 +83,18 @@ test("build resolves the installable iOS app among a scheme's frameworks, extens
   ];
   const options = { project: "Fixture.xcodeproj", scheme: "Suite", force: true };
   await s.setSettings([...others, ...s.settings]);
-  assert.equal((await s.ok("build", options)).details.appPath, join(s.root, "products/Host.app"));
+  const built = await s.ok("build", options);
+  assert.equal(built.details.appPath, join(s.root, "products/Host.app"));
+  assert.match(await readFile(built.details.logFile, "utf8"), /build timeout budget: 3600s/);
   for (const [rows, error] of [[others, /no installable iOS app/i],
     [[...s.settings, row("Other", "Other.app", {})], /several.*(Host.*Other|Other.*Host)/is]]) {
     await s.setSettings(rows);
-    const result = await s.invoke("build", options);
+    const result = await s.invoke("build", { ...options, timeoutSeconds: 60 });
     assert.equal(result.isError, true);
     assert.equal(result.details.phase, "build");
     assert.match(result.content[0].text, error);
     assert.equal(result.details.appPath, undefined);
+    assert.match(await readFile(result.details.logFile, "utf8"), /build timeout budget: 60s/);
   }
 });
 
