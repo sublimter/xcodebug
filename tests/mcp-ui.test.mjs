@@ -23,6 +23,14 @@ case " $* " in
     touch '${root}/install-started'
     while [ ! -f '${root}/install-release' ]; do /bin/sleep 0.05; done
     exit 0 ;;
+  *" device process launch "*)
+    printf '%s\\n' 'Launched application with test.probe bundle identifier.' 'Waiting for the application to terminate…'
+    while [ ! -f '${root}/emit-app-log' ]; do
+      if [ -f '${root}/drop-console' ]; then /bin/rm '${root}/drop-console'; exit 0; fi
+      /bin/sleep 0.05
+    done
+    printf '%s\\n' '[xcodebug] App log from fixture' >&2
+    exec /bin/sleep 120 ;;
 esac
 printf '%s\\n' '${JSON.stringify({ result: { devices: [device] } })}'
 `, { mode: 0o755 });
@@ -36,6 +44,14 @@ exit 65
 `, { mode: 0o755 });
   await writeFile(join(bin, "idevicesyslog"), `#!/bin/sh
 if [ "$1" = "--version" ]; then echo 'idevicesyslog fake'; exit 0; fi
+if [ "$4" = QuietProbe ]; then
+  touch '${root}/quiet-syslog-started'
+  if [ ! -f '${root}/drop-syslog' ]; then
+    while [ ! -f '${root}/drop-syslog' ]; do /bin/sleep 0.05; done
+    exit 0
+  fi
+  exec /bin/sleep 120
+fi
 n=0
 while :; do
   n=$((n + 1))
@@ -235,8 +251,11 @@ done
       await waitForStart("install-started");
       const duringInstall = await snapshot();
       assert.ok(duringInstall.rows.some(row => row.includes("installing on Test")), JSON.stringify(duringInstall));
+      assert.match(duringInstall.live.status, /installing on Test/);
+      assert.equal(duringInstall.live.rows, undefined);
       const onDisk = await published();
       assert.ok(onDisk.rows.some(row => row.includes("installing on Test")), JSON.stringify(onDisk));
+      assert.deepEqual(onDisk.live, duringInstall.live);
       assert.ok(onDisk.seq > idle.seq, "each repaint must advance seq, so a reader can tell a live file from a frozen one");
     } finally {
       await writeFile(join(root, "install-release"), "");
@@ -245,6 +264,40 @@ done
     assert.deepEqual((await snapshot()).rows, []);
     assert.deepEqual((await published()).rows, []);
     assert.equal(await statusline(codexState), defaultFooter);
+  });
+  await t.test("Claude waits for App logs across bridge reconnects and clears on stop", async () => {
+    try {
+      const launched = await action({ action: "launch", device: "test-device", appPath: "/test/Probe.app",
+        bundleId: "test.probe", dualChannel: false });
+      assert.ok(!launched.isError, launched.content[0].text);
+      const quiet = await waitForSnapshot(value => value.rows.some(row => row.includes("Waiting for the application")));
+      assert.match(quiet.live.status, /capturing/);
+      assert.equal(quiet.live.rows, undefined);
+      const syslog = await action({ action: "syslog", device: "test-device", processName: "QuietProbe", push: "off" });
+      assert.ok(!syslog.isError, syslog.content[0].text);
+      await waitForStart("quiet-syslog-started");
+      for (const [mode, captureId] of [["syslog", syslog.details.capture.id], ["console", launched.details.capture.id]]) {
+        const message = `[xcodebug] ${mode} bridge reattached`;
+        await writeFile(join(root, `drop-${mode}`), "");
+        const deadline = Date.now() + 5_000;
+        for (;;) {
+          const logs = await action({ action: "logs", captureId, grep: message });
+          if (logs.details?.total > 0) break;
+          assert.ok(Date.now() < deadline, `${mode} bridge did not reattach: ${logs.content[0].text}`);
+          await delay(25);
+        }
+        const { seq } = await snapshot();
+        const reconnected = await waitForSnapshot(value => value.seq > seq);
+        assert.match(reconnected.live.status, /capturing/);
+        assert.equal(reconnected.live.rows, undefined, `${mode} diagnostics opened the App log band`);
+      }
+      await writeFile(join(root, "emit-app-log"), "");
+      const logging = await waitForSnapshot(value => value.live.rows?.some(row => row.includes("[xcodebug] App log from fixture")));
+      assert.doesNotMatch(logging.live.rows.join("\n"), /Launched application|Waiting for the application|bridge reattached/);
+    } finally {
+      await action({ action: "stop" });
+    }
+    assert.deepEqual((await snapshot()).live, {});
   });
   await t.test("a long command stays within the Codex text budget and executes unchanged", async () => {
     const command = `: > command-started; while [ ! -f command-release ]; do sleep 0.05; done; printf 'command-complete\\n' # ${"🚀".repeat(4500)}`;
@@ -294,6 +347,8 @@ done
       const duringBuild = await snapshot();
       assert.match(duringBuild.rows[0], /running/);
       assert.ok(duringBuild.rows.some(row => /building|compil/i.test(row)), JSON.stringify(duringBuild));
+      assert.match(duringBuild.live.status, /building|compil/i);
+      assert.equal(duringBuild.live.rows, undefined);
       const footer = await Promise.race([statusline(), delay(700).then(() => { throw new Error("statusline was blocked by build"); })]);
       assert.match(footer, /building|compil/i);
     } finally {

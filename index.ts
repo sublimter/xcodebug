@@ -16,7 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 // one distribution of the engine.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_BUILD_TIMEOUT_SECONDS, parameters, parseCommandArgs, validateParameters, type ToolParams } from "./parameters.ts";
-import { Capture, type LogLine } from "./capture.ts";
+import { Capture, DIAGNOSTIC_LINE, type LogLine } from "./capture.ts";
 import { clipBytes, formatEvidenceLines, formatLogLines, MAX_REPLY_BYTES } from "./log-output.ts";
 import { checkRunEvidence, waitForEvidence } from "./log-wait.ts";
 import { runtimeVersion } from "./version.ts";
@@ -390,7 +390,14 @@ function actionFailure(error: unknown): ActionResult {
   };
 }
 
-export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false } = {}): void {
+export interface LiveDisplay {
+  status?: string;
+  rows?: string[];
+}
+
+export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
+  onLiveDisplay?: (display: LiveDisplay) => void;
+} = {}): void {
   const hostNotice = platformNotice();
   let platformNotified = false;
   const history = new RunHistory(LOG_RETENTION_MS);
@@ -473,49 +480,19 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
     }
   };
 
-  /**
-   * Paint the live verification state: a footer line that is always visible and
-   * a widget above the editor with the most recent log lines. Both are cleared
-   * when no operation or capture is running, so a finished task leaves no stale chrome.
-   */
-  const refreshStatus = (): void => {
-    const ctx = state.uiCtx;
-    if (!ctx?.hasUI) return;
-    if (stoppingCleanups.size > 0 && (!activeOperation || activeOperation.controller.signal.aborted)) {
-      ctx.ui.setStatus("xcodebug", "xcodebug · stopping · resource cleanup pending");
-      ctx.ui.setWidget("xcodebug", showOperationWidget
-        ? ["Xcodebug · stopping", "  Resource cleanup remains pending"] : undefined, { placement: "aboveEditor" });
-      return;
-    }
-    const phase = state.runPhase;
-    if (phase) {
-      const secs = Math.round((Date.now() - phase.startedAt) / 1000);
-      ctx.ui.setStatus("xcodebug", `🔨 xcodebug · ${phase.label} · ${secs}s`);
-      if (showOperationWidget) {
-        ctx.ui.setWidget("xcodebug", ["Xcodebug · running", `  ${phase.label}`, `  ${secs}s`], { placement: "aboveEditor" });
-        return;
-      }
-    }
-    const running = [...state.captures.values()].filter(c => c.running &&
-      (showOperationWidget || (!c.stoppedByUser && !startingConsoles.has(c))));
-    if (running.length === 0) {
-      if (!phase) ctx.ui.setStatus("xcodebug", undefined);
-      ctx.ui.setWidget("xcodebug", undefined);
-      return;
-    }
-
-    const priority = (capture: Capture): number => state.companions.has(capture.id) ? 2 : Number(capture.pushMode !== undefined);
-    running.sort((a, b) => priority(b) - priority(a));
+  const captureDisplay = (captures: Capture[], includeBridgeOutput: boolean): LiveDisplay => {
+    const running = includeBridgeOutput ? captures : captures.filter(c => !c.stoppedByUser && !startingConsoles.has(c));
+    if (running.length === 0) return {};
     const previewLines = (capture: Capture): LogLine[] => {
       const lines = state.recentLines.get(capture.id) ?? capture.read({ limit: 5 }).lines;
-      if (showOperationWidget || capture.mode !== "console") return lines;
+      if (includeBridgeOutput) return lines;
       const acknowledgement = `Launched application with ${capture.bundleId} bundle identifier.`;
-      return lines.filter(line => line.stream !== "out" ||
-        (line.text !== acknowledgement && !/^Waiting for the application to terminate(?:…|\.{3})$/.test(line.text)));
+      return lines.filter(line => !line[DIAGNOSTIC_LINE] && (capture.mode !== "console" || line.stream !== "out" ||
+        (line.text !== acknowledgement && !/^Waiting for the application to terminate(?:…|\.{3})$/.test(line.text))));
     };
     let primary = running[0];
     let recent = previewLines(primary);
-    if (!showOperationWidget && recent.length === 0) {
+    if (!includeBridgeOutput && recent.length === 0) {
       for (let i = 1; i < running.length; i++) {
         recent = previewLines(running[i]);
         if (recent.length === 0) continue;
@@ -528,15 +505,8 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
     const silentSec = Math.round((Date.now() - lastAt) / 1000);
     const elapsed = Math.round((Date.now() - status.startedAt) / 1000);
     const silence = silentSec >= 60 ? ` · quiet ${silentSec}s` : "";
-    if (!phase) {
-      ctx.ui.setStatus("xcodebug", `📖 xcodebug · capturing · ${status.lineCount} lines · ${elapsed}s${silence} · /xcodebug stop to end`);
-    }
-
-    // Keep the logs on disk and in action=logs even when there is no preview to show.
-    if (!showOperationWidget && recent.length === 0) {
-      ctx.ui.setWidget("xcodebug", undefined);
-      return;
-    }
+    const footer = `📖 xcodebug · capturing · ${status.lineCount} lines · ${elapsed}s${silence} · /xcodebug stop to end`;
+    if (!includeBridgeOutput && recent.length === 0) return { status: footer };
     // Report the pushed channels only: a syslog companion is a safety net, not a
     // second stream into the session, and counting it would overstate coverage.
     // A push=off run has no pushed channel at all - saying "0 streaming" next to
@@ -550,7 +520,36 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
       recent.length > 0
         ? recent.slice(-4).map((line) => `  ${line.text.slice(0, 110)}`)
         : ["  (waiting for the first line…)"];
-    ctx.ui.setWidget("xcodebug", [header, `  ${summary}`, ...rows], { placement: "aboveEditor" });
+    return { status: footer, rows: [header, `  ${summary}`, ...rows] };
+  };
+
+  const refreshStatus = (): void => {
+    const ctx = state.uiCtx;
+    if (!ctx?.hasUI) return;
+    if (stoppingCleanups.size > 0 && (!activeOperation || activeOperation.controller.signal.aborted)) {
+      const status = "xcodebug · stopping · resource cleanup pending";
+      ctx.ui.setStatus("xcodebug", status);
+      ctx.ui.setWidget("xcodebug", onLiveDisplay
+        ? ["Xcodebug · stopping", "  Resource cleanup remains pending"] : undefined, { placement: "aboveEditor" });
+      onLiveDisplay?.({ status });
+      return;
+    }
+    const phase = state.runPhase;
+    const secs = phase ? Math.round((Date.now() - phase.startedAt) / 1000) : undefined;
+    const status = phase ? `🔨 xcodebug · ${phase.label} · ${secs}s` : undefined;
+    if (phase && onLiveDisplay) {
+      ctx.ui.setStatus("xcodebug", status);
+      ctx.ui.setWidget("xcodebug", ["Xcodebug · running", `  ${phase.label}`, `  ${secs}s`], { placement: "aboveEditor" });
+      onLiveDisplay({ status });
+      return;
+    }
+
+    const priority = (capture: Capture): number => state.companions.has(capture.id) ? 2 : Number(capture.pushMode !== undefined);
+    const running = [...state.captures.values()].filter(c => c.running).sort((a, b) => priority(b) - priority(a));
+    const display = captureDisplay(running, Boolean(onLiveDisplay));
+    ctx.ui.setStatus("xcodebug", status ?? display.status);
+    ctx.ui.setWidget("xcodebug", display.rows, { placement: "aboveEditor" });
+    onLiveDisplay?.(captureDisplay(running, false));
   };
 
   /**
@@ -861,14 +860,14 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
         capture.crashReport = report.path;
         if (!capture.endReason && report.terminationReason) endCapture(capture, "the app exited");
         capture.terminationReason = report.terminationReason ?? "not recorded in the crash report";
-        capture.pushLine("err", `[xcodebug] system termination: ${capture.terminationReason}`);
-        capture.pushLine("err", `[xcodebug] crash report: ${report.path}`);
+        capture.pushDiagnostic(`system termination: ${capture.terminationReason}`);
+        capture.pushDiagnostic(`crash report: ${report.path}`);
         return;
       }
     }
     if (capture.endReason || capture.stoppedByUser) {
       capture.terminationReason = "unavailable: the device returned no matching crash report";
-      capture.pushLine("err", `[xcodebug] system termination: ${capture.terminationReason}`);
+      capture.pushDiagnostic(`system termination: ${capture.terminationReason}`);
     }
   };
 
@@ -896,7 +895,7 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
       }
       if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) {
         capture.terminationReason = "unavailable: the app identity was not verified by the console launch";
-        capture.pushLine("err", `[xcodebug] system termination: ${capture.terminationReason}`);
+        capture.pushDiagnostic(`system termination: ${capture.terminationReason}`);
         return;
       }
       capture.appPid = pid;
@@ -913,7 +912,7 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
       } catch (error) {
         if (!crashSearchAbort.signal.aborted && isCurrentBridge(capture, launch, result)) {
           capture.terminationReason = "unavailable: exit diagnostics failed";
-          capture.pushLine("err", `[xcodebug] ${capture.terminationReason}: ${error instanceof Error ? error.message : String(error)}`);
+          capture.pushDiagnostic(`${capture.terminationReason}: ${error instanceof Error ? error.message : String(error)}`);
         }
       } finally {
         const current = crashSearches.get(capture.id);
@@ -957,7 +956,7 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
   const endCapture = (capture: Capture, reason: string): void => {
     const last = lastWords(capture);
     capture.endReason = last ? `${reason}; last line before the bridge ended: "${last}"` : reason;
-    capture.pushLine("err", `[xcodebug] ${capture.endReason}; stopping capture`);
+    capture.pushDiagnostic(`${capture.endReason}; stopping capture`);
     stopCapture(capture, false);
   };
 
@@ -1019,7 +1018,7 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
             // failed query; carrying on would relaunch an app the user has let go.
             if (capture.stoppedByUser) return;
             if (lookup.queryFailed) {
-              capture.pushLine("err", "[xcodebug] could not read the process table; still retrying");
+              capture.pushDiagnostic("could not read the process table; still retrying");
               continue;
             } else if (lookup.pid === undefined) {
               endCapture(capture, "the app exited");
@@ -1041,7 +1040,7 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
             }
           }
 
-          capture.pushLine("err", `[xcodebug] reconnecting ${label} bridge (attempt ${attempts})`);
+          capture.pushDiagnostic(`reconnecting ${label} bridge (attempt ${attempts})`);
           capture.resetForReconnect();
           try {
             await startCapture(capture);
@@ -1061,17 +1060,16 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
               // the old one, and none is better than one that may be wrong.
               capture.appPid = undefined;
               if (listed !== undefined) void discoverAppPid(capture, device, listed);
-              capture.pushLine(
-                "err",
-                `[xcodebug] console bridge reattached - this relaunched the app (relaunch ${capture.relaunches}), so the state it had is gone`,
+              capture.pushDiagnostic(
+                `console bridge reattached - this relaunched the app (relaunch ${capture.relaunches}), so the state it had is gone`,
               );
             } else {
-              capture.pushLine("err", `[xcodebug] ${label} bridge reattached`);
+              capture.pushDiagnostic(`${label} bridge reattached`);
             }
             history.update(capture, { crashStatus: undefined });
             return;
           } catch (error) {
-            capture.pushLine("err", `[xcodebug] reconnect failed: ${(error as Error).message}`);
+            capture.pushDiagnostic(`reconnect failed: ${(error as Error).message}`);
           }
         }
       } finally {
@@ -1084,7 +1082,7 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
     capture.onExit((code, signal) => {
       stopPush(capture.id);
       const reason = signal ? `signal ${signal}` : `exit ${code ?? "?"}`;
-      capture.pushLine("err", `[xcodebug] bridge ended (${reason})`);
+      capture.pushDiagnostic(`bridge ended (${reason})`);
 
       // A user stop is the only reason not to reconnect. Both channels are
       // reconnected: the syslog bridge can drop while the app is perfectly
@@ -1124,7 +1122,7 @@ export default function xcodebug(pi: ExtensionAPI, { showOperationWidget = false
           primary?.running === true && Date.now() - primary.lastLineAt < SYSLOG_SILENCE_MS;
         if (!appEmitting) return;
         if (Date.now() - capture.lastLineAt < SYSLOG_SILENCE_MS) return;
-        capture.pushLine("err", `[xcodebug] syslog silent for ${Math.round(SYSLOG_SILENCE_MS / 1000)}s while the app is still logging; restarting the bridge`);
+        capture.pushDiagnostic(`syslog silent for ${Math.round(SYSLOG_SILENCE_MS / 1000)}s while the app is still logging; restarting the bridge`);
         // Kill without `stop()`: that would record a user intent this watchdog
         // does not have, and clearing it afterwards could undo a real stop.
         // Reattaching is left to the exit hook, which is the single path that

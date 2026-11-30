@@ -22,11 +22,15 @@ export const MAX_READ_LINES = 5_000;
 
 export type CaptureMode = "console" | "syslog";
 
+// Keep preview metadata out of JSONL and on-disk evidence.
+export const DIAGNOSTIC_LINE = Symbol("xcodebug diagnostic");
+
 export interface LogLine {
   index: number;
   at: number;
   stream: "out" | "err";
   text: string;
+  [DIAGNOSTIC_LINE]?: true;
 }
 
 /** A line as a search returns it: one read back from disk has no stream. */
@@ -466,7 +470,7 @@ export class Capture {
       void collectResult();
       if (this.child !== child) return;
       this.error = error.message;
-      this.pushLine("err", `[xcodebug] failed to start: ${error.message}`);
+      this.pushDiagnostic(`failed to start: ${error.message}`);
       finish(undefined, undefined);
     });
     // `close` can itself wait forever while a backed-up writer pauses the pipes.
@@ -542,10 +546,15 @@ export class Capture {
     if (rest.trim().length > 0) this.pushLine(stream, rest);
   }
 
-  pushLine(stream: "out" | "err", raw: string): void {
+  pushDiagnostic(message: string): void {
+    this.pushLine("err", `[xcodebug] ${message}`, true);
+  }
+
+  pushLine(stream: "out" | "err", raw: string, diagnostic = false): void {
     const text = clean(raw);
     if (text.trim().length === 0) return;
     const line: LogLine = { index: ++this.cursor, at: Date.now(), stream, text };
+    if (diagnostic) line[DIAGNOSTIC_LINE] = true;
     // Every line proves the bridge is alive, whether or not it is being pushed.
     this.lastLineAt = line.at;
     // UTF-16 size is a conservative text bound even on engines storing Latin-1.

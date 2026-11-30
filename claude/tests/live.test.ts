@@ -10,7 +10,9 @@ const LAUNCH = { tool: TOOL, action: 'launch' } as const
 const QUIET_ACTIONS = ['doctor', 'devices', 'changes', 'history', 'status', 'logs', 'wait', 'stop', 'terminate']
 const START = { surface: 'terminal', isInteractive: true, cwd: '/work' } as const
 
-const reply = (snapshot: unknown) => ({ value: { content: [{ type: 'text', text: JSON.stringify(snapshot) }] } })
+type Display = { rows: string[]; status?: string; seq?: number; file?: string }
+const snapshotJson = ({ rows, status, ...metadata }: Display) => JSON.stringify({ ...metadata, live: { rows, status } })
+const reply = (snapshot: Display) => ({ value: { content: [{ type: 'text', text: snapshotJson(snapshot) }] } })
 const failure = { value: { isError: true, content: [{ type: 'text', text: 'server unavailable' }] } }
 
 test('an idle session reads the display once, then never again', async ($, on) => {
@@ -119,11 +121,16 @@ test('actions that paint nothing do not start the display', async ($, on) => {
 
 test('a quiet action that carries a command shows its phase, then stops', async ($, on) => {
   const clock = mock.clock(on)
-  let snapshot: { rows: string[] } = { rows: [] }
+  let snapshot: Display = { rows: [] }
   let reads = 0
   let finish: (result: unknown) => void = () => {}
   on('session.start', () => ({ cwd: '/work' }))
   on('tool.call', () => new Promise(resolve => { finish = resolve }))
+  let footer: string | undefined
+  on('ui.status', ($, e) => {
+    footer = e.text
+    return { value: undefined }
+  })
   on('mcp.call', () => {
     reads += 1
     return reply(snapshot)
@@ -132,19 +139,29 @@ test('a quiet action that carries a command shows its phase, then stops', async 
   await clock.advance(1000)
   reads = 0
 
-  snapshot = { rows: ['Xcodebug · running', '  command: sleep 3'] }
+  snapshot = { rows: [], status: 'command: sleep 3' }
   const call = $.tool.call({ tool: TOOL, action: 'changes', command: 'sleep 3' })
   const ui = await $.ui.mount(BAND)
   await clock.advance(1000)
-  expect(await ui.find({ type: 'Text', text: /command: sleep 3/ })).toBeDefined()
-  snapshot = { rows: [] }
+  expect(footer).toBe('command: sleep 3')
+  expect(await ui.find({ type: 'Text', text: /command: sleep 3/ })).toBeUndefined()
+  snapshot = { rows: [], status: 'capturing · waiting for App logs' }
   finish({ result: {} })
   await call
   await clock.advance(1000)
-  expect(await ui.find({ type: 'Text', text: /command: sleep 3/ })).toBeUndefined()
-  expect(reads).toBe(2)
+  expect(footer).toBe('capturing · waiting for App logs')
+  expect(await ui.find({ type: 'Text', text: /waiting for App logs/ })).toBeUndefined()
+  snapshot = { rows: ['first App log'], status: 'capturing' }
+  await clock.advance(1000)
+  expect(footer).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'first App log' })).toBeDefined()
+  snapshot = { rows: [] }
+  await clock.advance(1000)
+  expect(footer).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'first App log' })).toBeUndefined()
+  expect(reads).toBe(4)
   await clock.advance(5000)
-  expect(reads).toBe(2)
+  expect(reads).toBe(4)
 })
 
 test('a failed UI read removes stale logs and recovers on the next timer', async ($, on) => {
@@ -209,7 +226,7 @@ test('one tool call per activity: later reads come from the snapshot file', asyn
   on('fs.read', ($, e) => {
     expect(e.path).toBe(FILE)
     fileReads += 1
-    return { value: JSON.stringify(snapshot) }
+    return { value: snapshotJson(snapshot) }
   })
   await $.session.start(START)
   await clock.advance(1000)
@@ -247,7 +264,7 @@ test('a snapshot file that stops changing sends the next read to the server', as
     return down ? failure : reply({ rows: ['capturing · stuck'], seq: 7, file: FILE })
   })
   // The server died without clearing its file: same seq on every read.
-  on('fs.read', () => ({ value: JSON.stringify({ rows: ['capturing · stuck'], seq: 7 }) }))
+  on('fs.read', () => ({ value: snapshotJson({ rows: ['capturing · stuck'], seq: 7 }) }))
   await $.session.start(START)
   await $.tool.call(LAUNCH)
   const ui = await $.ui.mount(BAND)
@@ -274,7 +291,7 @@ test('a snapshot file that cannot be read sends that read to the server', async 
   })
   on('fs.read', () => {
     if (gone) throw new Error('ENOENT')
-    return { value: JSON.stringify({ rows: ['from the file'], seq: 100 }) }
+    return { value: snapshotJson({ rows: ['from the file'], seq: 100 }) }
   })
   await $.session.start(START)
   await $.tool.call(LAUNCH)
@@ -301,7 +318,7 @@ test('a call while the display runs asks the server again, in case it was replac
   on('tool.call', () => ({ result: {} }))
   on('mcp.call', () => reply(server))
   on('fs.read', ($, e) => ({
-    value: JSON.stringify(e.path === OLD
+    value: snapshotJson(e.path === OLD
       ? { rows: ['old capture'], seq: oldServerRuns ? ++oldSeq : oldSeq }
       : { rows: ['new build'], seq: ++newSeq }),
   }))

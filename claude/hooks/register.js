@@ -16,6 +16,7 @@ const MAX_STALE_READS = 5;
 const QUIET_ACTIONS = new Set(['doctor', 'devices', 'changes', 'history', 'status', 'logs', 'wait', 'stop', 'terminate']);
 
 let rows = [];
+let shownStatus;
 let polling = false;
 let timer;
 let calls = 0;
@@ -58,9 +59,12 @@ export function watch($, server) {
   timer ??= $.clock.every(POLL_MS, async () => {
     if (polling) return;
     polling = true;
+    let status;
     try {
       const snapshot = await readFile($) ?? await readServer($, server);
-      rows = snapshot.rows?.length ? snapshot.rows : snapshot.status ? [snapshot.status] : [];
+      if (!snapshot.live) throw new Error('Update the xcodebug MCP server and restart Claude Code');
+      rows = snapshot.live.rows ?? [];
+      status = rows.length === 0 ? snapshot.live.status : undefined;
       failures = 0;
     } catch (error) {
       rows = ['Xcodebug · live display unavailable', String(error.message ?? error).slice(0, MAX_ERROR_CHARS)];
@@ -69,13 +73,17 @@ export function watch($, server) {
       polling = false;
     }
     // A call still in flight may not have painted its first status yet.
-    if (calls === 0 && (rows.length === 0 || failures >= MAX_FAILURES)) {
+    if (calls === 0 && ((!status && rows.length === 0) || failures >= MAX_FAILURES)) {
       timer?.cancel();
       timer = undefined;
       rows = [];
       failures = 0;
       // The next activity may meet a restarted server, with a file of its own.
       file = undefined;
+    }
+    if (status !== shownStatus) {
+      $.ui.status(status);
+      shownStatus = status;
     }
     $.ui.invalidate('ui.render');
   });

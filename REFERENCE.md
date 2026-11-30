@@ -725,8 +725,9 @@ session.
 - In pi/omp, the footer shows build and launch progress. During a build it shows
   the latest recognized Xcode activity, reported task lines and operation time,
   then shows when xcodebug is locating the App product. The widget above the
-  editor opens when a live capture has App logs. Claude Code can load the
-  [live display Mod](README.md#claude-code-live-display).
+  editor opens when a live capture has App logs. The Claude Code
+  [live display Mod](README.md#claude-code-live-display) shows progress below
+  the prompt and opens its band above the prompt when App logs are available.
   Codex can enable the [experimental status line](README.md#codex-live-display-experimental).
 - Native pushed log batches are **hidden from the transcript** (`display: false`)
   but delivered to the model, subject to the per-batch limit. MCP does not push

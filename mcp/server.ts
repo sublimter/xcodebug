@@ -28,6 +28,7 @@ import { asRecord, asString, runCommand, settlesWithin, withCommandSignal } from
 import { runtimeVersion } from "../version.ts";
 import { availabilityError, shellUnavailable } from "../platform.ts";
 import { diagnoseDevices, listDevices } from "../devices.ts";
+import type { LiveDisplay } from "../index.ts";
 
 /** Only the fields index.ts reads off its context. */
 interface ExtensionContextLike {
@@ -92,9 +93,12 @@ const stubPi: StubPi = {
 // up. The cast is the adapter boundary: the extension declares the full
 // ExtensionAPI, this server supplies only the members it reads.
 const extensionModule = (await import("../index.ts")) as unknown as {
-  default(pi: StubPi, options: { showOperationWidget: boolean }): void;
+  default(pi: StubPi, options: { onLiveDisplay(display: LiveDisplay): void }): void;
 };
-extensionModule.default(stubPi, { showOperationWidget: true });
+extensionModule.default(stubPi, { onLiveDisplay(display) {
+  uiSnapshot.live = display;
+  publishUi();
+} });
 if (!registered) {
   console.error("xcodebug-mcp: the extension did not register a tool");
   process.exit(1);
@@ -103,7 +107,7 @@ const tool = registered;
 
 // The native Claude mod reads this without joining the mutating action queue.
 // Keep the last repaint alive after tools/call ends; only progress is request-scoped.
-const uiSnapshot: { status?: string; rows: string[] } = { rows: [] };
+const uiSnapshot: { status?: string; rows: string[]; live: LiveDisplay } = { rows: [], live: {} };
 
 // Every xcodebug_ui call runs the client's tool hooks, so a mod that polled it
 // once a second ran them once a second for as long as a capture lived. The same
@@ -237,12 +241,10 @@ function makeCtx(cwd: string, progressToken: unknown): { ctx: ExtensionContextLi
         notify() {},
         setStatus(_key, text) {
           uiSnapshot.status = text;
-          publishUi();
           report(text);
         },
         setWidget(_key, rows) {
           uiSnapshot.rows = rows ?? [];
-          publishUi();
         },
       },
     },

@@ -280,19 +280,18 @@ describe this installation mechanism.
 In your project session, run `/xcodebug:xcodebug launch scheme=MyApp` for
 Marketplace, or `/xcodebug launch scheme=MyApp` for manual setup.
 
-During build, install, launch, and the rebuild within `restart`, the band shows
-the current phase and elapsed time. An operation's phase takes priority over
-an existing capture; capture continues in the background. When the operation
-finishes, fails, or is cancelled, the band returns to the running capture's
-line count and latest four log lines.
+During build, install, launch, and the rebuild within `restart`, the Mod shows
+the current phase and elapsed time below the prompt. When the operation ends,
+the band above the prompt shows the latest four App log lines once available.
+A confirmed capture with no App logs yet shows its status below the prompt.
+Bridge reconnect diagnostics remain available through `logs` without opening the band.
 
-The band refreshes once a second between and during turns, then clears when
-no operation or capture is running. When the Mod starts, it checks the current
+The status and band refresh once a second between and during turns, then clear
+when no operation or capture is running. When the Mod starts, it checks the current
 MCP connection once and resumes polling if there is active work. A new Claude
 session does not inherit an old server's captures. Read-only and cleanup
-actions do not start polling unless they carry a `command`. Build percentages
-are estimates; installation shows elapsed time. Use `logs` or `wait` to give
-the model log evidence.
+actions do not start polling unless they carry a `command`. Build progress shows
+observed Xcode activity. Use `logs` or `wait` to give the model log evidence.
 
 The Mod calls the read-only `xcodebug_ui` tool on the existing connection once
 when a display starts. That in-memory read bypasses the action queue, so a
@@ -319,8 +318,7 @@ Codex does not load this Claude-only Mod.
    manual setup. If the manual server lacks `xcodebug_ui`, inspect its path with
    `claude mcp get xcodebug`; the adapter may be out of date.
 3. Run `/xcodebug:xcodebug status` for Marketplace or `/xcodebug status` for
-   manual setup in that session. The band is empty when there is no active
-   capture or operation to show.
+   manual setup in that session. The band opens when there are App logs to show.
 4. After updating the plugin, server, or Mod, restart Claude Code. Reloading
    the plugin files does not restart an existing MCP server. `claude -p`
    sessions do not draw the band.
