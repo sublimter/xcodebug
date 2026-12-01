@@ -94,7 +94,24 @@ test("parses quoted, Unicode, arrow-containing and renamed Git paths", async t =
   assert.notEqual(await fingerprint(), first);
   git("mv", path, "重命名.swift");
   await write("other.swift", "// untracked\n");
-  assert.deepEqual((await changed()).sort(), ["other.swift", "重命名.swift"]);
+  assert.deepEqual((await changed()).sort(), ["other.swift", path, "重命名.swift"]);
+});
+
+test("renaming a pod source to an ignored extension still invalidates the old path", async t => {
+  const { root, git, write } = await repository(t);
+  await mkdir(join(root, "Classes"));
+  await write("Classes/Feature.swift", "// feature\n");
+  await write("Kit.podspec", 's.name = "Kit"\ns.source_files = "Classes/**/*.swift"\n');
+  git("config", "status.renames", "true");
+  git("add", "-A");
+  git("commit", "-qm", "base");
+  const before = await detectChanges(root);
+  git("mv", "Classes/Feature.swift", "Feature.md");
+  const after = await detectChanges(root);
+  assert.notEqual(after.fingerprint, before.fingerprint);
+  assert.deepEqual(after.changed.map(({ path, deleted }) => ({ path, deleted })), [{ path: "Classes/Feature.swift", deleted: true }]);
+  assert.deepEqual(after.removedComponentFiles.map(file => file.path), ["Classes/Feature.swift"]);
+  assert.deepEqual(after.podsNeedingInstall, ["Kit"]);
 });
 
 test("a pod installed from outside the repository is part of the target's fingerprint", async t => {

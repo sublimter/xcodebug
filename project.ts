@@ -1,8 +1,8 @@
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { userInfo } from "node:os";
 import type { BuildTarget } from "./xcode.ts";
-import { MAX_COMMAND_TIMEOUT_MS, runCommand } from "./exec.ts";
+import { asRecord, asString, MAX_COMMAND_TIMEOUT_MS, runCommand } from "./exec.ts";
 
 export interface ProjectOptions {
   workspace?: string;
@@ -244,17 +244,21 @@ async function listedSchemes(chosen: ResolvedSelection, cwd: string, extraArgs: 
   return [...new Set(schemes)].sort();
 }
 
-async function referencedProjects(workspace: string): Promise<string[]> {
-  let xml: string;
+async function readOptionalFile(path: string): Promise<string | undefined> {
   try {
-    xml = await readFile(join(workspace, "contents.xcworkspacedata"), "utf8");
+    return await readFile(path, "utf8");
   } catch (error) {
-    if (missing(error)) return [];
+    if (missing(error)) return undefined;
     throw error;
   }
+}
+
+async function workspaceReferences(workspace: string, includePackages = false): Promise<string[]> {
+  const xml = await readOptionalFile(join(workspace, "contents.xcworkspacedata"));
+  if (xml === undefined) return [];
   const container = dirname(workspace);
   const groups = [container];
-  const projects = new Set<string>();
+  const references = new Set<string>();
   const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
   for (const match of xml.matchAll(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\/?(?:Group|FileRef)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/g)) {
     const tag = match[0];
@@ -273,22 +277,92 @@ async function referencedProjects(workspace: string): Promise<string[]> {
       /&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (_, entity: string) =>
         entity.startsWith("#") ? String.fromCodePoint(parseInt(entity.slice(entity[1] === "x" ? 2 : 1), entity[1] === "x" ? 16 : 10)) : entities[entity],
     );
-    if (!group && !location.replace(/\/+$/, "").endsWith(".xcodeproj")) continue;
+    const project = location.replace(/\/+$/, "").endsWith(".xcodeproj");
+    if (!group && !project && !includePackages) continue;
     const colon = location.indexOf(":");
     const kind = colon < 0 ? "group" : location.slice(0, colon);
     const path = colon < 0 ? location : location.slice(colon + 1);
     if (!["group", "container", "absolute"].includes(kind) || (kind === "absolute" && !isAbsolute(path))) {
+      if (!group && !project) continue;
       throw new Error(`Unsupported workspace reference ${location} in ${workspace}.`);
     }
     const resolved = resolve(kind === "group" ? groups.at(-1)! : container, path);
     if (group) {
       if (!/\/\s*>$/.test(tag)) groups.push(resolved);
     } else {
-      projects.add(resolved);
+      references.add(resolved);
     }
   }
   if (groups.length !== 1) throw new Error(`Unbalanced workspace groups in ${workspace}.`);
-  return [...projects];
+  return [...references];
+}
+
+async function localPackagePaths(project: string): Promise<string[]> {
+  if (!project.endsWith(".xcodeproj")) {
+    try {
+      return (await stat(join(project, "Package.swift"))).isFile() ? [project] : [];
+    } catch (error) {
+      if (missing(error)) return [];
+      throw error;
+    }
+  }
+  const path = join(project, "project.pbxproj");
+  const source = await readOptionalFile(path);
+  if (!source?.includes("XCLocalSwiftPackageReference")) return [];
+  const result = await runCommand("/usr/bin/plutil", ["-convert", "json", "-o", "-", path], {
+    timeoutMs: 30_000, maxBytes: 32_000_000,
+  });
+  if (result.code !== 0 || result.timedOut || result.truncated) {
+    throw new Error(`Cannot read local Swift packages in ${path}.`);
+  }
+  const plist = asRecord(JSON.parse(result.stdout));
+  const objects = asRecord(plist.objects);
+  const ids = asRecord(objects[asString(plist.rootObject) ?? ""]).packageReferences;
+  if (ids === undefined) return [];
+  if (!Array.isArray(ids)) throw new Error(`Invalid packageReferences in ${path}.`);
+  const packages: string[] = [];
+  for (const id of ids) {
+    const reference = asRecord(objects[String(id)]);
+    if (reference.isa !== "XCLocalSwiftPackageReference") continue;
+    const relativePath = asString(reference.relativePath);
+    if (!relativePath) throw new Error(`Missing relativePath for local Swift package ${id} in ${path}.`);
+    packages.push(resolve(dirname(project), relativePath));
+  }
+  return packages;
+}
+
+export async function swiftPMInputs(container: string): Promise<{ packages: string[]; resolved: string | undefined }> {
+  const isWorkspace = container.endsWith(".xcworkspace");
+  const workspace = isWorkspace ? container : join(container, "project.xcworkspace");
+  const references = isWorkspace ? await workspaceReferences(container, true) : [container];
+  const [direct, resolved] = await Promise.all([
+    Promise.all(references.map(localPackagePaths)),
+    readOptionalFile(join(workspace, "xcshareddata", "swiftpm", "Package.resolved")),
+  ]);
+  const pending = direct.flat();
+  const packages = new Set<string>();
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    const path = await realpath(next);
+    if (packages.has(path)) continue;
+    packages.add(path);
+    const result = await runCommand("/usr/bin/xcrun", ["swift", "package", "--package-path", path, "dump-package"], {
+      cwd: path, timeoutMs: 30_000, maxBytes: 4_000_000,
+    });
+    if (result.code !== 0 || result.timedOut || result.truncated) {
+      const detail = (result.stderr || result.stdout).trim().slice(0, 500);
+      throw new Error(`Cannot read Swift package manifest at ${path}${detail ? `: ${detail}` : "."}`);
+    }
+    const dependencies = asRecord(JSON.parse(result.stdout)).dependencies;
+    if (!Array.isArray(dependencies)) throw new Error(`Invalid Swift package manifest output at ${path}.`);
+    for (const dependency of dependencies) {
+      const local = asRecord(dependency).fileSystem;
+      if (local === undefined) continue;
+      const localPath = Array.isArray(local) && local.length === 1 ? asString(asRecord(local[0]).path) : undefined;
+      if (!localPath || !isAbsolute(localPath)) throw new Error(`Invalid local Swift dependency in ${path}.`);
+      pending.push(localPath);
+    }
+  }
+  return { packages: [...packages], resolved };
 }
 
 async function schemeVisibility(container: string, username: string): Promise<Map<string, boolean> | undefined> {
@@ -325,7 +399,7 @@ async function schemeVisibility(container: string, username: string): Promise<Ma
 }
 
 async function shownSchemes(chosen: ResolvedSelection, listed: string[]): Promise<{ shown: string[]; projectNames: Set<string> }> {
-  const projects = chosen.project ? [chosen.project] : await referencedProjects(chosen.workspace!);
+  const projects = chosen.project ? [chosen.project] : await workspaceReferences(chosen.workspace!);
   const projectNames = new Set<string>();
   const username = userInfo().username;
   const visibility = new Map<string, boolean>();

@@ -125,6 +125,7 @@ test("stopping console stops its companion before the console writer drains", { 
     await writeFile(join(bin, "xcrun"), `#!/bin/sh
 case "$*" in
   *"list devices"*) printf '%s\\n' ${quote(devicesJSON)} ;;
+  *"info apps"*) printf '%s\\n' '{"result":{"apps":[{"bundleIdentifier":"test.review","url":"file:///ReviewApp.app/"}]}}' ;;
   *"info processes"*)
     if [ -f ${quote(join(root, "launched"))} ]; then printf '%s\\n' ${quote(processesJSON)}
     else printf '%s\\n' '{"result":{"runningProcesses":[]}}'; fi ;;

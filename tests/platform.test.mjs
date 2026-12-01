@@ -121,7 +121,7 @@ for (const platform of ["linux", "win32"]) {
       assert.deepEqual(native.details, { ...native.details, code: "unsupported_platform", platform, action, requiredPlatform: "darwin", retryable: false });
       const mcp = await h.action({ action, cwd: "/missing-project" });
       assert.equal(mcp.isError, true);
-      assert.deepEqual(mcp.structuredContent, native.details);
+      assert.deepEqual(mcp.structuredContent, { ...native.details, text: mcp.content[0].text });
     }
     await h.slash("launch scheme=Missing", h.ctx);
     assert.equal(h.messages.at(-1).details.isError, true);
@@ -214,7 +214,7 @@ test("a Windows client can use Xcode actions on a Mac MCP execution host", { tim
   const missing = await h.action({ action: "install", cwd: h.root, device: "missing", appPath: "Probe.app" });
   assert.equal(missing.isError, true);
   assert.deepEqual(missing.structuredContent, { action: "install", phase: "device", retryable: false,
-    requestedTarget: { device: "missing", appPath: "Probe.app" } });
+    requestedTarget: { device: "missing", appPath: "Probe.app" }, text: missing.content[0].text });
   const calls = (await readFile(h.calls, "utf8")).trim().split("\n").map(JSON.parse);
   const { resources } = await h.request("resources/list", {});
   assert.ok(resources.some(resource => resource.uri === "xcodebug://capabilities"));
@@ -234,7 +234,7 @@ test("capture selection and device discovery failures are structured on both sur
   const expected = { action: "logs", phase: "logs", retryable: false, requestedTarget: { captureId: "missing" } };
   const rpc = await h.action(missing);
   assert.equal(rpc.isError, true);
-  assert.deepEqual(rpc.structuredContent, expected);
+  assert.deepEqual(rpc.structuredContent, { ...expected, text: rpc.content[0].text });
   await h.slash("logs captureId=missing", h.ctx);
   const message = h.messages.at(-1);
   assert.equal(message.details.isError, true);
@@ -242,7 +242,8 @@ test("capture selection and device discovery failures are structured on both sur
   await writeFile(join(h.root, "fail-devices"), "");
   const discovery = await h.action({ action: "devices" });
   assert.equal(discovery.isError, true);
-  assert.deepEqual(discovery.structuredContent, { action: "devices", phase: "device", retryable: false, exitCode: 23, timedOut: false });
+  assert.deepEqual(discovery.structuredContent, { action: "devices", phase: "device", retryable: false, exitCode: 23, timedOut: false,
+    text: discovery.content[0].text });
   assert.match(discovery.content[0].text, /fixture discovery failed/);
 });
 

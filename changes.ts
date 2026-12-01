@@ -1,11 +1,9 @@
 /**
- * Local-change detection for a CocoaPods iOS project.
+ * Local-change detection for an Xcode iOS project.
  *
  * Two decisions matter before a device run:
  *   1. Did any build-relevant source change since the last run? -> rebuild.
- *   2. Did a *new* file land inside a pod? -> `pod install` first, because the
- *      generated Pods project enumerates pod sources and will not compile a
- *      file it has never seen.
+ *   2. Did a file enter or leave a pod's generated source list? -> `pod install` first.
  *
  * Pod membership is derived from the repo's own podspecs (`source_files`
  * globs), so it follows whatever layout the podspec declares.
@@ -13,6 +11,7 @@
 import { lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import { runCommand } from "./exec.ts";
+import { swiftPMInputs } from "./project.ts";
 
 const SOURCE_EXTENSIONS = new Set([
   ".swift", ".h", ".m", ".mm", ".c", ".cc", ".cpp", ".metal",
@@ -49,12 +48,14 @@ interface PodEntry {
 export interface ChangeReport {
   repoRoot: string;
   gitHead?: string;
-  /** True when git could not report (no repo, no git binary). */
+  /** True when the working tree or selected dependencies cannot be fingerprinted. */
   unavailable: boolean;
   reason?: string;
   changed: ChangedFile[];
   /** New (untracked or added) files that belong to a pod. */
   newComponentFiles: Array<ChangedFile & { pods: string[] }>;
+  /** Deleted files that were part of a pod's generated source list. */
+  removedComponentFiles: Array<ChangedFile & { pods: string[] }>;
   /** Pods whose file list changed and therefore need `pod install`. */
   podsNeedingInstall: string[];
   /** Stable hash of the relevant change set; equal hashes mean "no change since". */
@@ -81,7 +82,7 @@ function isSource(path: string): boolean {
 const NEVER_BUILT = new Set([".md", ".log", ".ips", ".patch", ".diff"]);
 
 function isRelevant(path: string): boolean {
-  const normalized = `/${path.replace(/\\/g, "/")}`;
+  const normalized = `/${path}`;
   if (IGNORED_SEGMENTS.some((segment) => normalized.includes(segment))) return false;
   // Agent state is not app source: a session file or skill under a config dir
   // must not trigger a device build.
@@ -198,24 +199,42 @@ async function fileSignature(repoRoot: string, file: ChangedFile): Promise<strin
  * Fingerprint every file's path, time and size in a built product or source tree.
  *
  * Products include all directories: even a resource called `build` is installed
- * app content. Source trees omit generated/build directories and git metadata
- * so a local pod's build output does not invalidate its own inputs.
+ * app content. Pod sources omit generated directories. Swift packages can use
+ * those names inside targets and can include files reached through symlinks.
  * Undefined when the directory is missing or changes under the walk, which is
  * never "the same as before".
  */
-export async function directorySignature(root: string, kind: "product" | "source" = "product"): Promise<string | undefined> {
+export async function directorySignature(root: string, kind: "product" | "source" | "package" = "product"): Promise<string | undefined> {
   const files: string[] = [];
   const pending = [root];
+  const visited = kind === "package" ? new Set<string>() : undefined;
   for (let dir = pending.pop(); dir !== undefined; dir = pending.pop()) {
+    if (visited?.has(dir)) continue;
+    visited?.add(dir);
     try {
       for (const entry of await readdir(dir, { withFileTypes: true })) {
         const path = join(dir, entry.name);
         if (entry.isDirectory()) {
-          if (kind === "product" || !IGNORED_SEGMENTS.includes(`/${entry.name}/`)) pending.push(path);
+          const skip = kind === "source"
+            ? IGNORED_SEGMENTS.includes(`/${entry.name}/`)
+            : kind === "package" && (entry.name === ".git" || (dir === root && entry.name === ".build"));
+          if (!skip) pending.push(path);
           continue;
         }
-        // Not followed: a link is recorded as itself, so one that points at a
-        // directory, or at nothing, does not make the whole tree unreadable.
+        if (kind === "package" && entry.isSymbolicLink()) {
+          let target: string;
+          try {
+            target = await realpath(path);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            files.push(JSON.stringify([path, "missing"]));
+            continue;
+          }
+          const info = await stat(target);
+          files.push(JSON.stringify([path, target, info.mtimeMs, info.size]));
+          if (info.isDirectory()) pending.push(target);
+          continue;
+        }
         const info = await lstat(path);
         files.push(`${path}:${info.mtimeMs}:${info.size}`);
       }
@@ -326,9 +345,8 @@ export async function checkPodLockSync(
 }
 
 /**
- * `containerPath` is the .xcworkspace/.xcodeproj the run targets, resolved from
- * `cwd` when relative. With it, the fingerprint also covers pods that container
- * installs from outside the repository; without it, only what git can see.
+ * `containerPath` is resolved from `cwd` when relative and adds the selected
+ * workspace's SwiftPM pins, direct local packages and external pods.
  */
 export async function detectChanges(cwd: string, containerPath?: string): Promise<ChangeReport> {
   const root = await runCommand("git", ["rev-parse", "--show-toplevel"], { cwd, timeoutMs: 30_000 });
@@ -339,6 +357,7 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
       reason: "not a git repository",
       changed: [],
       newComponentFiles: [],
+      removedComponentFiles: [],
       podsNeedingInstall: [],
       fingerprint: "no-git",
       needsBuild: true,
@@ -353,6 +372,7 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
       reason: status.reason ?? "git status failed",
       changed: [],
       newComponentFiles: [],
+      removedComponentFiles: [],
       podsNeedingInstall: [],
       fingerprint: "no-git-status",
       needsBuild: true,
@@ -365,8 +385,13 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
     if (!record) continue;
     const statusCode = record.slice(0, 2);
     const path = record.slice(3);
-    // Porcelain v1 -z reports the destination first, then the source.
-    if (/[RC]/.test(statusCode)) i++;
+    // Renames remove the source as well as creating the destination. Copies leave it in place.
+    if (/[RC]/.test(statusCode)) {
+      const source = status.records[++i];
+      if (source && statusCode.includes("R") && isRelevant(source)) {
+        changed.push({ status: "D ", path: source, untracked: false, deleted: true });
+      }
+    }
     if (!isRelevant(path)) continue;
     changed.push({
       status: statusCode,
@@ -378,15 +403,14 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
 
   const pods = await loadPods(repoRoot);
   const newComponentFiles: Array<ChangedFile & { pods: string[] }> = [];
+  const removedComponentFiles: Array<ChangedFile & { pods: string[] }> = [];
   const podsNeedingInstall = new Set<string>();
   for (const file of changed) {
-    if (file.deleted) continue;
-    const isNew = file.untracked || file.status.includes("A");
-    // Only a file the generated Pods project would compile needs it regenerated.
-    if (!isNew || !isSource(file.path)) continue;
+    const isNew = file.untracked || /[ARC]/.test(file.status);
+    if ((!file.deleted && !isNew) || !isSource(file.path)) continue;
     const matched = podsForPath(file.path, pods);
     if (matched.length === 0) continue;
-    newComponentFiles.push({ ...file, pods: matched });
+    (file.deleted ? removedComponentFiles : newComponentFiles).push({ ...file, pods: matched });
     for (const pod of matched) podsNeedingInstall.add(pod);
   }
 
@@ -397,23 +421,37 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
   const head = await runCommand("git", ["rev-parse", "HEAD", "HEAD^{tree}"], { cwd: repoRoot, timeoutMs: 30_000 });
   const [gitHead, tree] = head.code === 0 ? head.stdout.trim().split("\n") : [];
   const signatures = await Promise.all(changed.map((file) => fileSignature(repoRoot, file)));
-  const outside = containerPath ? await outsidePodDirs(containerPath, repoRoot, cwd) : [];
-  const outsideSignatures = await Promise.all(
-    outside.map(async (dir) => `${dir}:${(await directorySignature(dir, "source")) ?? "unreadable"}`),
-  );
+  const externalPods = containerPath ? await outsidePodDirs(containerPath, repoRoot, cwd) : [];
+  let dependencySignatures: string[] = [];
+  let reason: string | undefined;
+  try {
+    const inputs = containerPath ? await swiftPMInputs(resolve(cwd, containerPath)) : undefined;
+    const localPackages = new Set(inputs?.packages);
+    const directories = [...new Set([...externalPods, ...localPackages])].sort();
+    dependencySignatures = await Promise.all(directories.map(async (dir) => {
+      const signature = await directorySignature(dir, localPackages.has(dir) ? "package" : "source");
+      if (signature === undefined && localPackages.has(dir)) throw new Error(`Cannot fingerprint local Swift package ${dir}.`);
+      return `${dir}:${signature ?? "unreadable"}`;
+    }));
+    if (inputs?.resolved !== undefined) dependencySignatures.push(`Package.resolved:${inputs.resolved}`);
+  } catch (error) {
+    reason = (error as Error).message;
+  }
   const fingerprint = hashString(
-    [tree ?? "no commit", ...signatures.sort(), ...outsideSignatures].join("\n"),
+    [tree ?? "no commit", ...signatures.sort(), ...dependencySignatures].join("\n"),
   );
 
   return {
     repoRoot,
     gitHead,
-    unavailable: false,
+    unavailable: reason !== undefined,
+    reason,
     changed,
     newComponentFiles,
+    removedComponentFiles,
     podsNeedingInstall: [...podsNeedingInstall].sort(),
     fingerprint,
-    needsBuild: changed.length > 0,
+    needsBuild: reason !== undefined || changed.length > 0,
   };
 }
 
@@ -471,7 +509,7 @@ export function describeChanges(report: ChangeReport): string {
   }
   if (report.changed.length > 15) lines.push(`  … and ${report.changed.length - 15} more`);
   if (report.podsNeedingInstall.length > 0) {
-    lines.push(`new component files -> pod install required: ${report.podsNeedingInstall.join(", ")}`);
+    lines.push(`component file list changed -> pod install required: ${report.podsNeedingInstall.join(", ")}`);
   }
   return lines.join("\n");
 }

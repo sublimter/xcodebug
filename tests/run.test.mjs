@@ -71,8 +71,23 @@ async function session(t) {
       exec /bin/sleep 120
     fi
     exit 0 ;;
+  *" device info apps "*)
+    case " $* " in
+      *" --bundle-id test.other "*) printf '%s\\n' '{"result":{"apps":[{"bundleIdentifier":"test.other","url":"file:///private/X/Other%20Container/Probe.app/"}]}}' ;;
+      *" --bundle-id test.probe "*)
+        if [ -f "$root/mismatched-app-name" ]; then app='Brand%20Name'; else app=Probe; fi
+        printf '{"result":{"apps":[{"bundleIdentifier":"test.probe","url":"file:///private/X/%s.app/"}]}}\\n' "$app" ;;
+      *) printf '%s\\n' '{"result":{"apps":[]}}' ;;
+    esac ;;
+  *" device process terminate "*)
+    for last do :; done
+    printf '%s\\n' "$last" >> "$root/terminated" ;;
   *" device info processes "*)
     if [ -f "$root/bad-table" ]; then echo invalid-json; exit 0; fi
+    if [ -f "$root/reused-pid" ]; then
+      printf '%s\\n' '{"result":{"runningProcesses":[{"executable":"file:///private/Y/Probe.app/Probe","processIdentifier":4001}]}}'
+      exit 0
+    fi
     if [ -f "$root/stale-table" ] || { [ -f "$root/late-table" ] && [ -f "$root/launches" ]; }; then
       if [ -f "$root/late-table" ]; then
         while [ ! -s "$root/pid" ]; do /bin/sleep 0.01; done
@@ -91,9 +106,9 @@ async function session(t) {
     if [ -f "$root/slow-table" ]; then /bin/sleep 2; fi
     if [ -s "$root/pid" ]; then
       if [ -f "$root/mismatched-app-name" ]; then
-        printf '{"result":{"runningProcesses":[{"executable":"file:///private/X/Other.app/Probe","processIdentifier":55},{"executable":"file:///private/X/Brand%%20Name.app/PlugIns/Widget.appex/Probe","processIdentifier":56},{"executable":"file:///private/X/Brand%%20Name.app/Probe","processIdentifier":%s}]}}\\n' "$(/bin/cat "$root/pid")"
+        printf '{"result":{"runningProcesses":[{"executable":"file:///private/Y/Brand%%20Name.app/Probe","processIdentifier":55},{"executable":"file:///private/X/Brand%%20Name.app/PlugIns/Widget.appex/Probe","processIdentifier":56},{"executable":"file:///private/X/Brand%%20Name.app/Probe","processIdentifier":%s}]}}\\n' "$(/bin/cat "$root/pid")"
       else
-        printf '{"result":{"runningProcesses":[{"executable":"file:///private/var/containers/Bundle/Application/X/Probe.app/PlugIns/Widget.appex/Widget","processIdentifier":55},{"executable":"file:///private/var/containers/Bundle/Application/X/Probe.app/Probe","processIdentifier":%s}]}}\\n' "$(/bin/cat "$root/pid")"
+        printf '{"result":{"runningProcesses":[{"executable":"file:///private/X/Probe.app/PlugIns/Widget.appex/Widget","processIdentifier":55},{"executable":"file:///private/X/Probe.app/Probe","processIdentifier":%s}]}}\\n' "$(/bin/cat "$root/pid")"
       fi
     else
       printf '{"result":{"runningProcesses":[{"executable":"file:///private/var/containers/Bundle/Application/X/Probe.app/PlugIns/Widget.appex/Widget","processIdentifier":55}]}}\\n'
@@ -475,6 +490,27 @@ test("each workspace regenerates its Pods project for the same new source file",
     await s.ok({ action: "build", workspace: join(dir, "Probe.xcworkspace"), scheme: "Probe", device: "test-device" });
   }
   assert.deepEqual((await readFile(installs, "utf8")).trim().split("\n"), workspaces.map(dir => fs.realpathSync(dir)));
+});
+
+test("pod source moves regenerate the selected workspace once per file-list change", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  await writeFile(join(s.root, "bin", "pod"), `#!/bin/sh\necho installed >> '${join(s.root, "pod-installs")}'\n`, { mode: 0o755 });
+  await mkdir(join(s.repo, "Pods"));
+  await mkdir(join(s.repo, "Classes"));
+  await writeFile(join(s.repo, "Probe.podspec"), 's.name = "Probe"\ns.source_files = "Classes/**/*"\n');
+  for (const name of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, name), "synced\n");
+  s.git("config", "status.renames", "true");
+  s.git("add", "-A");
+  s.git("commit", "-qm", "pod fixture");
+  s.git("mv", "A.swift", "Classes/A.swift");
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.podInstallNeeded, true);
+  await s.ok({ action: "build", ...s.built });
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.buildState, "reusable");
+  await s.ok({ action: "build", ...s.built });
+  assert.equal(await s.count("pod-installs"), 1);
+  s.git("mv", "Classes/A.swift", "A.swift");
+  await s.ok({ action: "build", ...s.built });
+  assert.equal(await s.count("pod-installs"), 2, "undoing the move restores the original generated source list");
 });
 
 test("stop cancels an executing command even when no capture exists", { timeout: 20_000 }, async t => {
@@ -1625,6 +1661,25 @@ test("finds an app process when its .app wrapper differs from its executable", {
   await writeFile(join(appPath, "Info.plist"), INFO_PLIST);
   const launched = await s.ok({ action: "launch", ...s.prebuilt, appPath });
   assert.equal(launched.details.capture.appPid, 4001);
+});
+
+test("terminate checks the installed container before signaling a same-name process", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  await s.flag("pid", "4001");
+  const options = { action: "terminate", device: s.prebuilt.device, processName: "Probe" };
+  const other = await s.ok({ ...options, bundleId: "test.other" });
+  assert.match(other.content[0].text, /no running process for test\.other/);
+  assert.equal(await s.count("terminated"), 0);
+  await rm(join(s.root, "pid"));
+  await s.ok({ action: "launch", ...s.prebuilt });
+  await s.flag("reused-pid");
+  const replaced = await s.ok({ ...options, bundleId: "test.probe" });
+  assert.match(replaced.content[0].text, /no running process for test\.probe/);
+  assert.equal(await s.count("terminated"), 0);
+  await rm(join(s.root, "reused-pid"));
+  const matching = await s.ok({ ...options, bundleId: "test.probe" });
+  assert.equal(matching.details.pid, 4001);
+  assert.equal((await readFile(join(s.root, "terminated"), "utf8")).trim(), "4001");
 });
 
 test("missing or malformed native launch results never fall back to table PID or app name", { timeout: 60_000 }, async t => {

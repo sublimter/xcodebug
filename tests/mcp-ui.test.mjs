@@ -568,6 +568,7 @@ const stopFixture = async (t, hold) => {
 case " $* " in
   *" list devices "*) printf '%s\\n' '${JSON.stringify({ result: { devices: [device] } })}' ;;
   *" device install app "*) exit 0 ;;
+  *" device info apps "*) printf '%s\\n' '{"result":{"apps":[{"bundleIdentifier":"test.probe","url":"file:///Probe.app/"}]}}' ;;
   *" device info processes "*)
     if [ -f '${root}/app-running' ]; then printf '%s\\n' '{"result":{"runningProcesses":[{"executable":"/Probe.app/Probe","processIdentifier":1234}]}}'
     else printf '%s\\n' '{"result":{"runningProcesses":[]}}'; fi ;;
@@ -585,7 +586,11 @@ case " $* " in
   *) exit 1 ;;
 esac
 `, { mode: 0o755 });
-  await writeFile(join(bin, "idevicesyslog"), `#!/bin/sh\nprintf '%s' "$$" > '${root}/capture.pid'\nexec /bin/sleep 120\n`, { mode: 0o755 });
+  await writeFile(join(bin, "idevicesyslog"), `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'idevicesyslog fake'; exit 0; fi
+printf '%s' "$$" > '${root}/capture.pid'
+exec /bin/sleep 120
+`, { mode: 0o755 });
   for (const [name, marker] of [["long-command", "command"], ["xcodebuild", "build"]]) {
     await writeFile(join(bin, name), `#!/bin/sh
 if [ "$1" = "-version" ]; then echo 'Xcode fake'; exit 0; fi
@@ -881,6 +886,22 @@ test("MCP launch reports an appended command verdict in structured content", { t
   assert.equal(result.structuredContent.phase, "command");
   assert.equal(result.structuredContent.exitCode, 7);
   assert.equal(result.structuredContent.verdict, "command_failed");
+});
+
+test("MCP clients using only structured content can diagnose and read console logs", { timeout: 15_000 }, async t => {
+  const { root, action } = await stopFixture(t);
+  const doctor = await action({ action: "doctor", cwd: root });
+  assert.match(doctor.structuredContent.text, /^xcodebug: .*\n[\s\S]*^source: /m);
+  const launch = await action({ action: "launch", appPath: join(root, "Probe.app"), device: "test-device",
+    bundleId: "test.probe", processName: "Probe", dualChannel: false });
+  assert.ok(!launch.isError, launch.content[0].text);
+  const { captureId } = launch.structuredContent.target;
+  const ready = await action({ action: "wait", captureId, match: "console ready", timeoutSeconds: 3 });
+  assert.ok(!ready.isError, ready.content[0].text);
+  const logs = await action({ action: "logs", captureId, format: "jsonl", grep: "console ready" });
+  assert.equal(logs.structuredContent.target.captureId, captureId);
+  assert.equal(JSON.parse(logs.structuredContent.text).text, "console ready");
+  assert.match((await action({ action: "stop", captureId })).structuredContent.text, /stopped 1 capture/);
 });
 
 for (const hold of ["preparation", "startup"]) {

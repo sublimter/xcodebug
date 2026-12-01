@@ -167,3 +167,62 @@ test("profiles select their own project and build status detects an overwritten 
   assert.equal(unknown.details.phase, "project");
   assert.match(unknown.content[0].text, /unknown profile/);
 });
+
+test("SwiftPM manifests, external package contents and ignored pins govern build reuse", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const s = await session(t);
+  const lock = "Client/Suite.xcworkspace/xcshareddata/swiftpm/Package.resolved";
+  const projectPackage = "../External Kit";
+  const workspacePackage = "Client/Libraries/Workspace & Kit";
+  const transitivePackage = "../Local Tokens";
+  const resource = `${projectPackage}/Sources/Kit/Resources/build/palette.txt`;
+  const linkedSource = "../SharedSources/Linked.swift";
+  await s.write(".gitignore", `/${lock}\n/Client/Libraries/\n`);
+  await s.write("Client/Suite.xcworkspace/contents.xcworkspacedata", `<Workspace>
+    <Group location="group:Apps"><FileRef location="group:Host.xcodeproj" /></Group>
+    <Group location="group:Libraries"><FileRef location="group:Workspace &amp; Kit" /></Group>
+  </Workspace>`);
+  await s.write("Client/Apps/Host.xcodeproj/project.pbxproj", `{
+    rootObject = Root;
+    objects = {
+      Root = { isa = PBXProject; packageReferences = (Kit); };
+      Kit = { isa = XCLocalSwiftPackageReference; relativePath = "../../../External Kit"; };
+    };
+  }`);
+  const manifest = (name, declarations = "") => `// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "${name}"${declarations})
+`;
+  await s.write(`${projectPackage}/Package.swift`, manifest("Kit", `,
+    dependencies: [.package(path: "../Local Tokens")],
+    targets: [.target(name: "Kit", resources: [.copy("Resources/build")])]`));
+  await s.write(`${workspacePackage}/Package.swift`, manifest("WorkspaceKit"));
+  await s.write(`${transitivePackage}/Package.swift`, manifest("LocalTokens"));
+  await s.write(`${projectPackage}/Sources/Kit/Kit.swift`, "// original\n");
+  await s.write(`${workspacePackage}/Sources/Kit.swift`, "// original\n");
+  await s.write(`${transitivePackage}/Sources/LocalTokens/Color.swift`, "// original\n");
+  await s.write(resource, "original resource\n");
+  await s.write(linkedSource, "// original linked source\n");
+  await symlink(join(s.repo, linkedSource), join(s.repo, projectPackage, "Sources/Kit/Linked.swift"));
+  await symlink(join(s.repo, projectPackage), join(s.repo, projectPackage, "Cycle"));
+  await s.write(lock, '{"version":3,"pins":[]}');
+  const options = { workspace: "../Suite.xcworkspace", scheme: "Host" };
+  const status = async () => (await s.ok("buildStatus", options)).details;
+  for (const path of [resource, linkedSource, `${transitivePackage}/Sources/LocalTokens/Color.swift`,
+    `${workspacePackage}/Sources/Kit.swift`, lock]) {
+    await s.ok("build", options);
+    assert.equal((await status()).buildState, "reusable");
+    await s.write(path, path === lock ? '{"version":3,"pins":[],"originHash":"changed"}' : "changed input\n");
+    const changed = await status();
+    assert.equal(changed.buildState, "stale", path);
+    assert.equal(changed.podInstallNeeded, false, path);
+  }
+  await s.ok("build", options);
+  await s.write(`${transitivePackage}/Package.swift`, "invalid manifest\n");
+  assert.equal((await status()).buildState, "stale");
+  const uncacheable = await s.ok("build", options);
+  assert.match(uncacheable.content[0].text, /build was not cached.*Cannot read Swift package manifest/);
+  assert.equal((await status()).buildState, "missing");
+  assert.ok((await s.calls()).every(call => call.name !== "pod"));
+});

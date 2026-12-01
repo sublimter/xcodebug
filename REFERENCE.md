@@ -157,6 +157,8 @@ during `launch` can report `device`, `project`, `changes`, `podInstall`, `build`
 `install`, `launch`, or `capture`. Subprocess exits and available log paths are
 reported as `exitCode` and `logFile`. A recorded timeout is marked retryable.
 These fields are available to native commands and in MCP `structuredContent`.
+MCP also includes the rendered response in `structuredContent.text` so clients
+that prefer structured results still receive diagnostics and log lines.
 Appended commands also expose their run `verdict` and command summary in these results.
 
 `devices` adds `diagnostics` with counts for physical devices, simulators,
@@ -375,11 +377,9 @@ Every `build` and `launch` first inspects the working tree with
    `.log`, `.ips`, `.patch`, `.diff`) - so what a run leaves in the tree does
    not trigger a build. A run that writes files of other types into the
    repository, such as JSON results, does.
-2. **A new file inside a pod** forces `pod install --no-repo-update` first,
-   because the generated Pods project enumerates pod sources and will not
-   compile a file it has never seen. Pod membership comes from the repo's own
-   podspec `source_files` globs, so `Packages/FeatureX/Classes/**` maps to
-   `FeatureX`, etc.
+2. **A source file added to or removed from a pod**, including either side of
+   a rename, forces `pod install --no-repo-update` first. The generated Pods
+   project enumerates sources using the repo's own podspec `source_files` globs.
 3. **`Podfile.lock` out of step with `Pods/Manifest.lock`** also forces
    `pod install`. That mismatch fails every target's "[CP] Check Pods
    Manifest.lock" phase with an error the user cannot act on from a build log.
@@ -397,6 +397,12 @@ reinstall a different project's pods.
      does not;
    - the same files in every pod the workspace installs from a path outside the
      repository (`:path` in `Podfile.lock`), which `git status` cannot see;
+   - the same `Package.resolved` in the selected Xcode workspace (including a
+     project's embedded workspace) and the same files in its local Swift
+     packages, including transitive path dependencies. xcodebug evaluates local
+     manifests with SwiftPM and tracks linked resources and sources, even when
+     they live outside Git. Xcode resolves remote packages during the build.
+     If local manifests or inputs cannot be read, the build is not reused;
    - the built `.app` is as that build left it. Xcode, or an `xcodebuild` in
      another terminal, writes the same product path.
 
@@ -545,7 +551,8 @@ own still launches first.
 When a PID cannot confirm startup, xcodebug waits up to 20 seconds for the console
 launch acknowledgement or for the bridge to exit. An unconfirmed launch fails
 without starting the shell command.
-Process lookup matches the executable directly inside its `.app` bundle; the bundle and executable names need not match.
+Process lookup matches the executable inside the complete installed `.app`
+path on the device. The bundle and executable names can differ.
 
 The two-step form remains available when the app is already up:
 

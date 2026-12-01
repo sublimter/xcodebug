@@ -21,7 +21,7 @@ import { clipBytes, formatEvidenceLines, formatLogLines, MAX_REPLY_BYTES } from 
 import { checkRunEvidence, waitForEvidence } from "./log-wait.ts";
 import { runtimeVersion } from "./version.ts";
 import { commandIdentity, pruneRunHistory, RunHistory, runHistoryResult, type RunIdentity } from "./history.ts";
-import { describeDevices, diagnoseDevices, installedAppBundleName, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
+import { describeDevices, diagnoseDevices, installedAppPath, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
 import { asRecord, asString, lastLines, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
 import { buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
 import { checkPodLockSync, describeChanges, detectChanges, directorySignature, runPodInstall, type ChangeReport } from "./changes.ts";
@@ -86,7 +86,7 @@ interface SessionState {
   builds: Map<string, { fingerprint: string; gitHead?: string; appPath: string; product: string; logFile: string; bundleId?: string; executable?: string }>;
   /** Old logs are cleared once per session, by its first run. */
   logsPruned?: boolean;
-  /** Podfile directory -> key of the new-component-file set already installed. */
+  /** Podfile directory -> key of the component file-list changes already applied. */
   installedPodsFingerprints: Map<string, string>;
   /** console capture id -> parallel syslog capture id. */
   companions: Map<string, string>;
@@ -802,7 +802,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
    * result can identify the instance that ended.
    */
   const discoverAppPid = async (capture: Capture, device: DeviceInfo, replaced: number | undefined, signal = capture.signal): Promise<void> => {
-    if (!capture.processName || capture.processExited) return;
+    if (!capture.processName || !capture.installedAppPath || capture.processExited) return;
     const launch = capture.relaunches;
     const result = capture.launchResult;
     const deadline = Date.now() + 20_000;
@@ -812,7 +812,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     try {
       while (!capture.signal.aborted && Date.now() < deadline && capture.running &&
         !capture.processExited && isCurrentBridge(capture, launch, result)) {
-        const { pid } = await lookupProcess(device, capture.processName, { attempts: 1, signal, appBundleName: capture.appBundleName });
+        const { pid } = await lookupProcess(device, capture.processName, { attempts: 1, signal, installedPath: capture.installedAppPath });
         if (capture.processExited || capture.naturalExitAt !== undefined || !isCurrentBridge(capture, launch, result)) return;
         if (pid !== undefined && pid !== replaced) {
           capture.appPid = pid;
@@ -1010,10 +1010,20 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           // `listed` is the app's pid as the table has it now, when it could be read.
           let listed: number | undefined;
           if (capture.mode === "console" && capture.processName) {
+            const installedPath = capture.installedAppPath ?? await installedAppPath(device, capture.bundleId, capture.signal);
+            if (capture.stoppedByUser) return;
+            if (installedPath === undefined) {
+              capture.pushDiagnostic("could not identify the installed app; still retrying");
+              continue;
+            }
+            if (installedPath === null) {
+              endCapture(capture, "the app is no longer installed");
+              return;
+            }
             const lookup = await lookupProcess(device, capture.processName, {
               attempts: 1,
               signal: capture.signal,
-              appBundleName: capture.appBundleName,
+              installedPath,
             });
             // A stop that lands during the probe aborts it, which reads as a
             // failed query; carrying on would relaunch an app the user has let go.
@@ -1226,14 +1236,13 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     const notes: string[] = [];
     let podInstallNote: string | undefined;
 
-    // Key on the set of new component files, not the whole-tree fingerprint:
-    // an untracked pod file keeps showing up in git status, so a whole-tree key
-    // would re-run pod install after every unrelated edit.
-    const podKeyOf = (r: ChangeReport): string =>
-      r.newComponentFiles
-        .map((file) => `${file.path}:${file.pods.join(",")}`)
-        .sort()
-        .join("|");
+    // Source list changes remain in git status after regeneration. Ordinary
+    // edits do not change which files belong to the Pods project.
+    const podKeyOf = (r: ChangeReport): string => JSON.stringify(
+      [...r.newComponentFiles, ...r.removedComponentFiles]
+        .map(file => JSON.stringify([file.path, file.deleted, file.pods]))
+        .sort(),
+    );
     const podKey = podKeyOf(report);
 
     // A lock/manifest mismatch breaks every target's "Check Pods Manifest.lock"
@@ -1244,13 +1253,12 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         ? undefined
         : await checkPodLockSync(resolve(options.root, options.containerPath));
     const podfileDir = lockCheck?.podfileDir;
-    const newFilesNeedInstall =
-      options.installPods !== false &&
-      report.podsNeedingInstall.length > 0 &&
-      (podfileDir === undefined || state.installedPodsFingerprints.get(podfileDir) !== podKey);
+    const installedPodKey = podfileDir === undefined ? undefined : state.installedPodsFingerprints.get(podfileDir);
+    const podFilesNeedInstall = options.installPods !== false &&
+      (installedPodKey === undefined ? report.podsNeedingInstall.length > 0 : installedPodKey !== podKey);
     const lockNeedsInstall = lockCheck !== undefined && !lockCheck.synced;
 
-    if (newFilesNeedInstall || lockNeedsInstall) {
+    if (podFilesNeedInstall || lockNeedsInstall) {
       // pod install only runs in the directory that owns this container's
       // Podfile. Searching elsewhere risks reinstalling another project's pods.
       if (options.preview && podfileDir) {
@@ -1259,12 +1267,12 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       if (!podfileDir) {
         notes.push(
           `pod install skipped: no Podfile beside ${options.containerPath ?? "the container"} ` +
-            `(${newFilesNeedInstall ? `new files in ${report.podsNeedingInstall.join(", ")}` : "Podfile.lock out of sync"})`,
+            `(${podFilesNeedInstall ? `source list changed in ${report.podsNeedingInstall.join(", ")}` : "Podfile.lock out of sync"})`,
         );
       } else {
         const why = lockNeedsInstall
           ? (lockCheck?.reason ?? "Podfile.lock out of sync")
-          : `${report.podsNeedingInstall.join(", ")} changed`;
+          : "pod source list changed";
         options.onUpdate?.(`pod install (${why})…`);
         const outcome = await runPodInstall(podfileDir, {
           timeoutMs: (options.timeoutSeconds ?? 900) * 1000,
@@ -1280,9 +1288,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         // tree: storing the pre-install fingerprint would make the next launch
         // think the pods are still stale and install them again.
         report = await detectChanges(options.root, options.containerPath);
-        // Record the key derived from the post-install tree, not the one that
-        // triggered this install: pod install can change the new-file set, and a
-        // stale key would make the next run skip an install it still needs.
+        // Use the post-install file list because generated files can change Git status.
         state.installedPodsFingerprints.set(podfileDir, podKeyOf(report));
 
         // The install is only meaningful if the lock actually converged. Re-check
@@ -1325,14 +1331,15 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     outcome: BuildOutcome,
   ): Promise<string | undefined> => {
     if (!outcome.appPath) return undefined;
-    const after = (await detectChanges(root, containerPath)).fingerprint;
-    if (after !== before.fingerprint) {
+    const after = before.unavailable ? before : await detectChanges(root, containerPath);
+    if (after.unavailable) return `build was not cached because change detection was unavailable (${after.reason ?? "unknown"})`;
+    if (after.fingerprint !== before.fingerprint) {
       return "the working tree changed while this was building, so the next run builds again instead of reusing it";
     }
     const product = await directorySignature(outcome.appPath);
     if (product === undefined) return undefined;
     state.builds.set(key, {
-      fingerprint: after,
+      fingerprint: after.fingerprint,
       gitHead: before.gitHead,
       appPath: outcome.appPath,
       logFile: outcome.logFile,
@@ -1621,7 +1628,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         const buildState = built ? (gate.needsBuild ? "stale" : "reusable") : "missing";
         Object.assign(resolved, { appPath: built?.appPath, bundleId: built?.bundleId });
         return {
-          content: [{ type: "text", text: `Build for ${target.scheme} on ${device.name}: ${buildState}${built ? `\napp: ${built.appPath}\nlog: ${built.logFile}` : ""}` }],
+          content: [{ type: "text", text: [
+            `Build for ${target.scheme} on ${device.name}: ${buildState}`,
+            ...(built ? [`app: ${built.appPath}`, `log: ${built.logFile}`] : []),
+            ...(gate.report.unavailable ? [describeChanges(gate.report)] : []),
+          ].join("\n") }],
           details: { buildState, fingerprint: gate.report.fingerprint, builtFingerprint: built?.fingerprint,
             gitHead: built?.gitHead, podInstallNeeded: gate.podInstallNeeded === true, logFile: built?.logFile },
         };
@@ -1847,16 +1858,20 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         },
       };
       executable ??= params.processName ?? (await readBundleExecutable(appPath));
-      const appBundleName = basename(appPath);
+      const resolvedBundleId = bundleId ?? (await readBundleIdentifier(appPath));
+      if (!resolvedBundleId) throw new Error("launch requires bundleId (or an appPath whose Info.plist carries one).");
 
       // The instance this launch is about to replace, read before the install
       // because installing over a running app can end it already. The pid
       // recorded further down must not be this one, so when the table cannot be
       // read none is recorded.
+      const replacesProcess = executable !== undefined && params.terminateExisting !== false;
+      const previousPath = replacesProcess
+        ? await installedAppPath(device, resolvedBundleId, signal) : undefined;
       const before =
-        executable && params.terminateExisting !== false
-          ? await lookupProcess(device, executable, { attempts: 1, signal, appBundleName })
-          : { queryFailed: false, pid: undefined };
+        executable && previousPath
+          ? await lookupProcess(device, executable, { attempts: 1, signal, installedPath: previousPath })
+          : { queryFailed: replacesProcess && previousPath === undefined, pid: undefined };
       // Another session's capture, or the user's own running app: its state is
       // gone once this launch goes through, which is worth a line.
       if (before.pid !== undefined && ![...state.captures.values()].some(c => c.deviceId === device.id && c.appPid === before.pid)) {
@@ -1870,8 +1885,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       }
 
       execution.phase = "launch";
-      const resolvedBundleId = bundleId ?? params.bundleId ?? (await readBundleIdentifier(appPath));
-      if (!resolvedBundleId) throw new Error("launch requires bundleId (or an appPath whose Info.plist carries one).");
+      const installedPath = executable ? (await installedAppPath(device, resolvedBundleId, signal)) ?? undefined : undefined;
       resolved.bundleId = resolvedBundleId;
       resolved.processName = executable;
 
@@ -1898,7 +1912,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         deviceLabel: device.name,
         bundleId: resolvedBundleId,
         processName: executable,
-        appBundleName,
+        installedAppPath: installedPath,
         logDir: logDir(ctx),
         collectLaunchResult: true,
         command: "xcrun",
@@ -2267,13 +2281,15 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         (params.processName === undefined || params.processName === capture.processName);
       const executable = params.processName ?? (sameTarget ? capture.processName : undefined) ??
         (bundleId === config.bundleId ? config.scheme : undefined);
-      let pid = sameTarget ? capture.appPid : undefined;
-      if (pid === undefined && executable) {
-        const appBundleName = (sameTarget ? capture.appBundleName : undefined) ?? await installedAppBundleName(device, bundleId, signal);
-        if (!appBundleName) throw new Error(`Cannot identify the installed app bundle for ${bundleId} on ${device.name}.`);
-        const lookup = await lookupProcess(device, executable, { signal, appBundleName });
-        if (lookup.queryFailed) throw new Error(`Cannot identify a unique running process for ${bundleId} on ${device.name}.`);
-        pid = lookup.pid;
+      let pid: number | undefined;
+      if (executable) {
+        const installedPath = await installedAppPath(device, bundleId, signal);
+        if (installedPath === undefined) throw new Error(`Cannot identify the installed app bundle for ${bundleId} on ${device.name}.`);
+        if (installedPath !== null) {
+          const lookup = await lookupProcess(device, executable, { signal, installedPath });
+          if (lookup.queryFailed) throw new Error(`Cannot identify a unique running process for ${bundleId} on ${device.name}.`);
+          pid = lookup.pid;
+        }
       }
       signal?.throwIfAborted();
       if (!pid) {

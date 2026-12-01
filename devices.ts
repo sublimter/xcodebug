@@ -5,7 +5,7 @@
  * every identifier we keep is accepted verbatim by later commands.
  */
 import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { asRecord, asString, runCommand } from "./exec.ts";
 
@@ -247,19 +247,10 @@ export interface ProcessLookup {
   queryFailed: boolean;
 }
 
-export async function findProcessPid(
-  device: DeviceInfo,
-  executableName: string,
-  options: { attempts?: number; delayMs?: number } = {},
-): Promise<number | undefined> {
-  const lookup = await lookupProcess(device, executableName, options);
-  return lookup.pid;
-}
-
 export async function lookupProcess(
   device: DeviceInfo,
   executableName: string,
-  options: { attempts?: number; delayMs?: number; signal?: AbortSignal; appBundleName?: string } = {},
+  options: { attempts?: number; delayMs?: number; signal?: AbortSignal; installedPath: string },
 ): Promise<ProcessLookup> {
   const attempts = Math.max(1, options.attempts ?? 3);
   const delayMs = options.delayMs ?? 800;
@@ -268,7 +259,7 @@ export async function lookupProcess(
     // The probe can take up to 45s; aborting it is what makes a user stop take
     // effect immediately instead of after the device finally answers.
     if (options.signal?.aborted) return { queryFailed: true };
-    const result = await findProcessPidOnce(device, executableName, options.appBundleName, options.signal);
+    const result = await findProcessPidOnce(device, executableName, options.installedPath, options.signal);
     if (result.pid !== undefined) return { pid: result.pid, queryFailed: false };
     if (result.queryFailed) queryFailed = true;
     if (attempt < attempts - 1) await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -279,7 +270,7 @@ export async function lookupProcess(
 async function findProcessPidOnce(
   device: DeviceInfo,
   executableName: string,
-  appBundleName?: string,
+  installedPath: string,
   signal?: AbortSignal,
 ): Promise<ProcessLookup> {
   const result = await runCommand(
@@ -288,7 +279,7 @@ async function findProcessPidOnce(
     { timeoutMs: 45_000, signal },
   );
   // A failed command says nothing about the app; report it as inconclusive.
-  if (result.code !== 0) return { queryFailed: true };
+  if (result.code !== 0 || result.truncated) return { queryFailed: true };
   let parsed: unknown;
   try {
     parsed = JSON.parse(result.stdout);
@@ -302,31 +293,37 @@ async function findProcessPidOnce(
   for (const raw of processes) {
     const entry = asRecord(raw);
     const executable = devicePath(entry.executable);
-    if (!executable || basename(executable) !== executableName || typeof entry.processIdentifier !== "number") continue;
-    const bundle = basename(dirname(executable));
-    if (!bundle.endsWith(".app") || (appBundleName !== undefined && bundle !== appBundleName)) continue;
-    if (pid !== undefined && pid !== entry.processIdentifier) return { queryFailed: true };
-    pid = entry.processIdentifier;
+    const candidate = entry.processIdentifier;
+    if (!executable || basename(executable) !== executableName || typeof candidate !== "number" ||
+      !Number.isSafeInteger(candidate) || candidate <= 0) continue;
+    if (dirname(executable) !== installedPath) continue;
+    if (pid !== undefined && pid !== candidate) return { queryFailed: true };
+    pid = candidate;
   }
   return { pid, queryFailed: false };
 }
 
 function devicePath(value: unknown): string | undefined {
   if (typeof value !== "string") return;
-  if (isAbsolute(value)) return value;
-  try { return fileURLToPath(value); } catch { return undefined; }
+  try {
+    const path = normalize(isAbsolute(value) ? value : fileURLToPath(value)).replace(/\/+$/, "");
+    return path.startsWith("/var/") ? `/private${path}` : path;
+  } catch { return undefined; }
 }
 
-export async function installedAppBundleName(device: DeviceInfo, bundleId: string, signal?: AbortSignal): Promise<string | undefined> {
-  const result = await runCommand("xcrun", ["devicectl", "device", "info", "apps", "--device", device.id,
+/** Null means the app is absent. Undefined means the installed path could not be verified. */
+export async function installedAppPath(device: DeviceInfo, bundleId: string, signal?: AbortSignal): Promise<string | null | undefined> {
+  const result = await runCommand("xcrun", ["devicectl", "device", "info", "apps", "--quiet", "--device", device.id,
     "--bundle-id", bundleId, "--json-output", "-"], { timeoutMs: 45_000, signal });
   if (result.code !== 0 || result.truncated) return;
   let apps: unknown;
   try { apps = asRecord(asRecord(JSON.parse(result.stdout)).result).apps; } catch { return; }
   if (!Array.isArray(apps)) return;
-  const path = devicePath(apps.map(asRecord).find(app => app.bundleIdentifier === bundleId)?.url);
-  const name = path && basename(path);
-  return name?.endsWith(".app") ? name : undefined;
+  const matches = apps.map(asRecord).filter(app => app.bundleIdentifier === bundleId);
+  if (matches.length === 0) return null;
+  if (matches.length !== 1) return undefined;
+  const path = devicePath(matches[0].url);
+  return path?.endsWith(".app") ? path : undefined;
 }
 
 /**

@@ -282,6 +282,12 @@ function reply(id: unknown, result: unknown): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
 }
 
+function replyTool(id: unknown, result: ToolResult, metadata: Record<string, unknown>): void {
+  // Some clients display only structuredContent when both MCP fields are present.
+  const text = result.content.map(block => block.text).join("\n");
+  reply(id, { ...result, structuredContent: { ...metadata, text } });
+}
+
 function replyError(id: unknown, code: number, message: string): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } })}\n`);
 }
@@ -451,11 +457,11 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
       const { action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
         verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing,
         running, truncated, terminationReason, crashReport, buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = details;
-      reply(id, { ...result, structuredContent: availability ?? {
+      replyTool(id, result, availability ?? {
         action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
         verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing,
         running, truncated, terminationReason, crashReport, buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded,
-      } });
+      });
     } catch (error) {
       reply(id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
     }
@@ -586,7 +592,7 @@ input.on("line", (line) => {
         const { cwd, ...nativeArgs } = args;
         validateParameters(nativeArgs);
         if (cwd !== undefined && typeof cwd !== "string") invalid("cwd must be an absolute project directory path.");
-        reply(message.id, { ...unavailable, structuredContent: unavailable.details });
+        replyTool(message.id, unavailable, unavailable.details);
       } catch (error) {
         reply(message.id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
       } finally {
