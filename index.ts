@@ -6,6 +6,7 @@
  * OS_ACTIVITY_DT_MODE=YES, which bridges the app's stdout/stderr plus os_log —
  * the same surface Xcode's debug console shows. No jailbreak, no debugger.
  */
+import { lstat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 // `import type` is erased at compile time, so this specifier never reaches the
@@ -24,7 +25,7 @@ import { commandIdentity, pruneRunHistory, RunHistory, runHistoryResult, type Ru
 import { describeDevices, diagnoseDevices, installedAppPath, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
 import { asRecord, asString, lastLines, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
 import { buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
-import { checkPodLockSync, describeChanges, detectChanges, directorySignature, runPodInstall, type ChangeReport } from "./changes.ts";
+import { checkPodLockSync, describeChanges, detectChanges, directorySignature, podSourceChangesSince, runPodInstall, type ChangeReport, type PodSourceChange } from "./changes.ts";
 import { clearArchives, pruneLogs } from "./archive.ts";
 import { exportDiagnostics } from "./diagnostic-export.ts";
 import { detectContainer, readConfigDetails, withContainer, type ProjectConfig } from "./project.ts";
@@ -86,8 +87,12 @@ interface SessionState {
   builds: Map<string, { fingerprint: string; gitHead?: string; appPath: string; product: string; logFile: string; bundleId?: string; executable?: string }>;
   /** Old logs are cleared once per session, by its first run. */
   logsPruned?: boolean;
-  /** Podfile directory -> key of the component file-list changes already applied. */
-  installedPodsFingerprints: Map<string, string>;
+  /** Podfile directory -> Git baseline, source rules, and file changes applied by the last install. */
+  installedPodFiles: Map<string, {
+    gitHead?: string;
+    sourceRules?: string;
+    files: Map<string, { path: string; present: boolean | undefined }>;
+  }>;
   /** console capture id -> parallel syslog capture id. */
   companions: Map<string, string>;
   /** capture id -> timestamp of the last line seen by the push loop. */
@@ -413,7 +418,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     pushTimers: new Map(),
     pushCursors: new Map(),
     builds: new Map(),
-    installedPodsFingerprints: new Map(),
+    installedPodFiles: new Map(),
     companions: new Map(),
     lastLineAt: new Map(),
     silenceNotified: new Set(),
@@ -1236,14 +1241,22 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     const notes: string[] = [];
     let podInstallNote: string | undefined;
 
-    // Source list changes remain in git status after regeneration. Ordinary
-    // edits do not change which files belong to the Pods project.
-    const podKeyOf = (r: ChangeReport): string => JSON.stringify(
-      [...r.newComponentFiles, ...r.removedComponentFiles]
-        .map(file => JSON.stringify([file.path, file.deleted, file.pods]))
-        .sort(),
+    const podFilesOf = (r: ChangeReport, delta?: PodSourceChange[]) => {
+      const files = new Map<string, string>();
+      const groups = delta === undefined ? [r.newComponentFiles, r.removedComponentFiles]
+        : [delta, r.newComponentFiles.filter(file => file.untracked)];
+      for (const changes of groups) {
+        for (const file of changes) {
+          const path = join(r.repoRoot, file.path);
+          files.set(JSON.stringify([path, file.deleted, file.pods]), path);
+        }
+      }
+      return files;
+    };
+    const sourcePresent = (path: string): Promise<boolean | undefined> => lstat(path).then(
+      info => !info.isDirectory(),
+      (error: NodeJS.ErrnoException) => error.code === "ENOENT" || error.code === "ENOTDIR" ? false : undefined,
     );
-    const podKey = podKeyOf(report);
 
     // A lock/manifest mismatch breaks every target's "Check Pods Manifest.lock"
     // phase with an error the user cannot act on from a build log, so it forces
@@ -1253,10 +1266,37 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         ? undefined
         : await checkPodLockSync(resolve(options.root, options.containerPath));
     const podfileDir = lockCheck?.podfileDir;
-    const installedPodKey = podfileDir === undefined ? undefined : state.installedPodsFingerprints.get(podfileDir);
-    const podFilesNeedInstall = options.installPods !== false &&
-      (installedPodKey === undefined ? report.podsNeedingInstall.length > 0 : installedPodKey !== podKey);
+    let podFilesNeedInstall = false;
     const lockNeedsInstall = lockCheck !== undefined && !lockCheck.synced;
+    if (options.installPods !== false && !lockNeedsInstall) {
+      const installed = podfileDir === undefined ? undefined : state.installedPodFiles.get(podfileDir);
+      const sourceRulesChanged = installed !== undefined && installed.sourceRules !== report.podSourceRules;
+      const baseline = installed?.gitHead;
+      const headChanged = installed !== undefined && baseline !== report.gitHead;
+      // A clean status can hide committed files that were never applied to Pods.
+      const delta = !sourceRulesChanged && headChanged && baseline && report.gitHead
+        ? await podSourceChangesSince(report.repoRoot, baseline) : undefined;
+      const current = sourceRulesChanged || (headChanged && delta === undefined) ? undefined : podFilesOf(report, delta);
+      const files = installed?.files;
+      podFilesNeedInstall = current === undefined;
+      if (current) {
+        for (const key of current.keys()) {
+          if (files?.has(key)) continue;
+          podFilesNeedInstall = true;
+          break;
+        }
+        // A commit can also hide an undo; compare the paths no longer in the delta.
+        if (!podFilesNeedInstall && files && files.size > current.size) {
+          for (const [key, { path, present }] of files) {
+            if (current.has(key)) continue;
+            if (present === undefined || await sourcePresent(path) !== present) {
+              podFilesNeedInstall = true;
+              break;
+            }
+          }
+        }
+      }
+    }
 
     if (podFilesNeedInstall || lockNeedsInstall) {
       // pod install only runs in the directory that owns this container's
@@ -1274,6 +1314,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           ? (lockCheck?.reason ?? "Podfile.lock out of sync")
           : "pod source list changed";
         options.onUpdate?.(`pod install (${why})…`);
+        const sourceRules = report.podSourceRules;
         const outcome = await runPodInstall(podfileDir, {
           timeoutMs: (options.timeoutSeconds ?? 900) * 1000,
           signal: options.signal,
@@ -1288,8 +1329,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         // tree: storing the pre-install fingerprint would make the next launch
         // think the pods are still stale and install them again.
         report = await detectChanges(options.root, options.containerPath);
-        // Use the post-install file list because generated files can change Git status.
-        state.installedPodsFingerprints.set(podfileDir, podKeyOf(report));
+        const installed = new Map<string, { path: string; present: boolean | undefined }>();
+        for (const [key, path] of podFilesOf(report)) {
+          installed.set(key, { path, present: await sourcePresent(path) });
+        }
+        state.installedPodFiles.set(podfileDir, { gitHead: report.gitHead, sourceRules, files: installed });
 
         // The install is only meaningful if the lock actually converged. Re-check
         // rather than trusting the pre-install verdict.

@@ -58,6 +58,8 @@ export interface ChangeReport {
   removedComponentFiles: Array<ChangedFile & { pods: string[] }>;
   /** Pods whose file list changed and therefore need `pod install`. */
   podsNeedingInstall: string[];
+  /** Parsed local podspec source_files rules, when Git status was available. */
+  podSourceRules?: string;
   /** Stable hash of the relevant change set; equal hashes mean "no change since". */
   fingerprint: string;
   needsBuild: boolean;
@@ -171,6 +173,33 @@ export async function loadPods(repoRoot: string): Promise<PodEntry[]> {
 
 function podsForPath(path: string, pods: PodEntry[]): string[] {
   return pods.filter((pod) => pod.globs.some((pattern) => pattern.test(path))).map((pod) => pod.pod);
+}
+
+export interface PodSourceChange {
+  path: string;
+  deleted: boolean;
+  pods: string[];
+}
+
+/** Tracked source-list changes from the installed baseline to the working tree. */
+export async function podSourceChangesSince(repoRoot: string, head: string): Promise<PodSourceChange[] | undefined> {
+  const diff = await runCommand(
+    "git", ["diff", "--no-renames", "--diff-filter=AD", "--name-status", "-z", head, "--"],
+    { cwd: repoRoot, timeoutMs: 30_000, maxBytes: 8_000_000 },
+  );
+  if (diff.code !== 0 || diff.timedOut || diff.truncated) return undefined;
+  if (!diff.stdout) return [];
+
+  const pods = await loadPods(repoRoot);
+  const records = diff.stdout.split("\0");
+  const changes: PodSourceChange[] = [];
+  for (let i = 0; i + 1 < records.length; i += 2) {
+    const path = records[i + 1];
+    if (!isRelevant(path) || !isSource(path)) continue;
+    const matched = podsForPath(path, pods);
+    if (matched.length > 0) changes.push({ path, deleted: records[i] === "D", pods: matched });
+  }
+  return changes;
 }
 
 /**
@@ -450,6 +479,9 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
     newComponentFiles,
     removedComponentFiles,
     podsNeedingInstall: [...podsNeedingInstall].sort(),
+    podSourceRules: JSON.stringify(pods.map(({ podspec, pod, globs }) =>
+      [podspec, pod, globs.map(glob => glob.source).sort()] as const,
+    ).sort(([left], [right]) => left.localeCompare(right))),
     fingerprint,
     needsBuild: reason !== undefined || changed.length > 0,
   };

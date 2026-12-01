@@ -41,9 +41,9 @@ leaves the app running.
 Native stop waits up to five seconds for cleanup; native session shutdown has
 a three-second cleanup deadline. MCP also bounds its wait for preceding
 requests. An error with `cleanupPending=true` means resources are still
-settling. Native pending cleanup retains the stopping display until tracked
-resources settle, and later ordinary work waits behind those resources. A
-stopped request's appended command does not start after incomplete cleanup.
+settling. Native pending cleanup keeps the stopping status visible without an
+App log widget, and later ordinary work waits behind those resources.
+A stopped request's appended command does not start after incomplete cleanup.
 Do not automatically restart stopped work. An interrupted pod install can
 leave generated files incomplete; rerun it before building.
 
@@ -380,6 +380,11 @@ Every `build` and `launch` first inspects the working tree with
 2. **A source file added to or removed from a pod**, including either side of
    a rename, forces `pod install --no-repo-update` first. The generated Pods
    project enumerates sources using the repo's own podspec `source_files` globs.
+   After an install in this session, changes to the parsed `source_files`
+   globs also trigger installation, even when all matching paths already exist.
+   Committing only already applied source-list changes in the same session does
+   not repeat `pod install`. A newly committed source-list change or an undo on
+   disk still regenerates the source list.
 3. **`Podfile.lock` out of step with `Pods/Manifest.lock`** also forces
    `pod install`. That mismatch fails every target's "[CP] Check Pods
    Manifest.lock" phase with an error the user cannot act on from a build log.

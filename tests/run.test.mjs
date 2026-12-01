@@ -498,6 +498,8 @@ test("pod source moves regenerate the selected workspace once per file-list chan
   await mkdir(join(s.repo, "Pods"));
   await mkdir(join(s.repo, "Classes"));
   await writeFile(join(s.repo, "Probe.podspec"), 's.name = "Probe"\ns.source_files = "Classes/**/*"\n');
+  await mkdir(join(s.repo, "Extras"));
+  await writeFile(join(s.repo, "Extras", "Existing.swift"), "// outside the original source_files\n");
   for (const name of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, name), "synced\n");
   s.git("config", "status.renames", "true");
   s.git("add", "-A");
@@ -511,6 +513,46 @@ test("pod source moves regenerate the selected workspace once per file-list chan
   s.git("mv", "Classes/A.swift", "A.swift");
   await s.ok({ action: "build", ...s.built });
   assert.equal(await s.count("pod-installs"), 2, "undoing the move restores the original generated source list");
+
+  s.git("mv", "A.swift", "Classes/A.swift");
+  await writeFile(join(s.repo, "Classes", "New.swift"), "// untracked source\n");
+  await s.ok({ action: "build", ...s.built });
+  assert.equal(await s.count("pod-installs"), 3);
+  s.git("commit", "-qm", "move pod source");
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.podInstallNeeded, false,
+    "committing part of the installed source-list changes must not reinstall Pods");
+  s.git("add", "Classes/New.swift");
+  s.git("commit", "-qm", "add pod source");
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.podInstallNeeded, false,
+    "committing the remaining installed source-list change must not reinstall Pods");
+  await s.ok({ action: "build", ...s.built });
+  assert.equal(await s.count("pod-installs"), 3);
+
+  await writeFile(join(s.repo, "Classes", "Installed.swift"), "// installed source\n");
+  await s.ok({ action: "build", ...s.built });
+  assert.equal(await s.count("pod-installs"), 4);
+  await writeFile(join(s.repo, "Classes", "Uninstalled.swift"), "// uninstalled source\n");
+  s.git("add", "Classes/Installed.swift", "Classes/Uninstalled.swift");
+  s.git("commit", "-qm", "commit mixed pod sources");
+  await s.ok({ action: "build", ...s.built });
+  assert.equal(await s.count("pod-installs"), 5,
+    "a new source committed with an already installed source must regenerate Pods");
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.buildState, "reusable");
+
+  await writeFile(join(s.repo, "Classes", "Applied.swift"), "// applied source\n");
+  await s.ok({ action: "build", ...s.built });
+  assert.equal(await s.count("pod-installs"), 6);
+  const expandedSpec = 's.name = "Probe"\ns.source_files = ["Classes/**/*", "Extras/**/*"]\n';
+  await writeFile(join(s.repo, "Probe.podspec"), expandedSpec);
+  s.git("add", "Probe.podspec", "Classes/Applied.swift");
+  s.git("commit", "-qm", "include existing source in the Pod");
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.podInstallNeeded, true,
+    "a source_files expansion can add a tracked source without a Git path addition");
+  await s.ok({ action: "build", ...s.built });
+  assert.equal(await s.count("pod-installs"), 7);
+  await writeFile(join(s.repo, "Probe.podspec"), `${expandedSpec}s.summary = "Updated summary"\n`);
+  await s.ok({ action: "build", ...s.built });
+  assert.equal(await s.count("pod-installs"), 7, "metadata edits do not change source_files");
 });
 
 test("stop cancels an executing command even when no capture exists", { timeout: 20_000 }, async t => {
@@ -930,7 +972,7 @@ for (const method of ["mkdir", "mkdtemp", "writeFile"]) {
       assert.match(stopped.content[0].text, /cleanup.*pending|cleanup incomplete/i);
       assert.doesNotMatch(stopped.content[0].text, /nothing to stop/);
       assert.match(s.uiState.status, /stopping|cleanup.*pending/i);
-      assert.ok(s.uiState.widget);
+      assert.equal(s.uiState.widget, undefined, "pending native cleanup belongs in the status line, not the app log widget");
       assert.equal((await s.ok({ action: "status" })).details.captures.find(capture => capture.id === runningId).running, false);
       assert.equal(await s.count("late-stop-command"), 0);
       let laterSettled = false;
@@ -979,7 +1021,7 @@ for (const method of ["mkdir", "mkdtemp", "writeFile"]) {
       assert.ok(s.notifications.some(({ message, level }) => level === "warning" && /shutdown cleanup incomplete/.test(message)));
       assert.ok(stderr.some(message => /shutdown cleanup incomplete/.test(message)));
       assert.match(s.uiState.status, /stopping|cleanup.*pending/i);
-      assert.ok(s.uiState.widget);
+      assert.equal(s.uiState.widget, undefined, "pending native cleanup belongs in the status line, not the app log widget");
       startup.release();
       assert.match((await launching).error?.message ?? "", /session is shutting down/);
       await queued;
