@@ -2,11 +2,8 @@
 
 ## Overview
 
-Install xcodebug for [pi/omp](README.md#piomp-extension),
-[Claude Code](README.md#claude-code), or [Codex](README.md#codex). Open a new
-session in your Xcode project and run `doctor` using that client's entry point.
-The [installation guide](README.md) covers setup and migration; the
-[reference](REFERENCE.md) has settings and action details.
+Follow the [installation guide](README.md) for your client. The
+[reference](REFERENCE.md) covers settings and actions.
 
 Examples below use pi/omp's `/xcodebug` syntax. Use the same action and arguments
 with the entry point for [pi/omp](#piomp-extension), [Claude Code](#claude-code),
@@ -268,15 +265,13 @@ turn or `push=off` to read logs. See [native push modes](README.md#pushing-logs-
 
 ## Claude Code
 
-With Marketplace, run `/xcodebug:xcodebug doctor`, then
-`/xcodebug:xcodebug launch scheme=MyApp`. The manual skill uses `/xcodebug`.
+Run `/xcodebug:xcodebug doctor`, then `/xcodebug:xcodebug launch scheme=MyApp`.
 The [live band](README.md#claude-code-live-display) shows work and recent lines;
 it is empty when the session has nothing to show.
 
 ## Codex
 
-Select `xcodebug:xcodebug` in the `$` picker, or select the `xcodebug` skill for
-a manual install. Ask it to run `doctor` or `launch scheme=MyApp`. The
-[optional live footer](README.md#codex-live-display-experimental) shows work and
-capture state. If `quiet` advances without a new line, use `status` and
+Select `xcodebug:xcodebug` in the `$` picker and ask it to run `doctor` or
+`launch scheme=MyApp`. The [optional live footer](README.md#codex-live-display-experimental)
+shows work and capture state. If `quiet` advances without a new line, use `status` and
 `logs captureId=<id>` in the same session to inspect that capture.

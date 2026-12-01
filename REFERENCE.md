@@ -60,7 +60,7 @@ not start a server.
 Set `XCODEBUG_DIR` to the absolute path of your checkout or to
 `"$(npm root -g)/xcodebug"`. Set `dest` for the client you are setting up:
 
-- Claude Code: `dest="$HOME/.claude/skills/xcodebug"`
+- Claude Code: `dest="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/xcodebug"`
 - Codex: `dest="$HOME/.agents/skills/xcodebug"`
 
 Run this in the same shell:

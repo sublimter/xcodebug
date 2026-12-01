@@ -25,22 +25,14 @@ the app. `syslog` attaches to an already-running process instead.
 | [Claude Code](#claude-code) | Marketplace plugin | `/xcodebug:xcodebug` |
 | [Codex](#codex) | Marketplace plugin | `xcodebug:xcodebug` in the `$` picker |
 
-Install using the section for your client. Claude Code and Codex need
-[Bun](https://bun.sh) on the client's `PATH` to run the TypeScript MCP server.
-After installing, open a new session in your project and run `doctor`. See the
-[practical guide](GUIDE.md) for examples or the [reference](REFERENCE.md) for
-configuration, actions, and log retention.
-
-### Migrate an existing manual installation
-
-Marketplace installation leaves the old setup in place. If you are switching
-from manual MCP, you must remove or disable the old setup **by hand** after
-verifying the new plugin. Save the settings you plan to change and stop any old
-captures in the session that started them. Live captures and custom commands,
-environment variables, and timeouts do not transfer to the plugin.
-
-Follow [Claude Code migration](#claude-code-migration) or [Codex migration](#codex-migration).
-Keep the npm package if pi/omp or another client still uses it.
+Follow the installation steps for your client. Claude Code and Codex fetch the
+plugin from GitHub through Marketplace. Put [Bun](https://bun.sh) on the client's
+`PATH` to run the bundled MCP server. No separate checkout or `npm install` is
+required for either Marketplace installation.
+Bun fetches uncached runtime dependencies from its configured package registry
+on first use.
+See the [practical guide](GUIDE.md) for examples or the [reference](REFERENCE.md)
+for configuration, actions, and log retention.
 
 ### Requirements
 
@@ -48,7 +40,7 @@ Keep the npm package if pi/omp or another client still uses it.
 |---|---|
 | macOS + Xcode (command-line tools) | only Xcode/device actions: `xcodebuild`, `xcrun devicectl` |
 | `idevicesyslog` from libimobiledevice | optional; only `syslog` and the dual-channel safety net |
-| git | change detection; without a repo every run rebuilds |
+| Git | Git-backed Marketplace downloads and project change detection |
 | CocoaPods | optional; only projects with a `Podfile` |
 | Bun | only for the MCP clients (Claude Code, Codex); pi runs the extension itself |
 | GitHub CLI (`gh`) | only for `feedback`; authenticate with `gh auth login --hostname github.com` |
@@ -63,47 +55,17 @@ client's OS. Commands require `/bin/sh`; Windows returns `unsupported_shell`.
 An explicit `stop` still completes cleanup before rejecting its appended command.
 See [host availability](REFERENCE.md#host-availability) for action coverage.
 
-For live development, use a native local installation for pi/omp or manual MCP
-pointing to the checkout for Claude Code/Codex. A Marketplace installation from
-a local checkout can still use a cached copy. Verify the path and digest with
-`doctor`, not the version alone. Restart the client after changing source files:
-already-loaded extensions and MCP servers do not hot-reload the checkout.
-
 ## pi/omp extension
 
 pi and omp load `index.ts` in-process. They do not need an MCP registration
 or the shared skill.
 
-```bash
-# from npm (writes to ~/.pi/agent/settings.json)
-pi install npm:xcodebug
-pi install npm:xcodebug -l      # project scope: .pi/settings.json
+| Client | Install command |
+|---|---|
+| pi | `pi install npm:xcodebug` |
+| omp | `omp plugin install npm:xcodebug` |
 
-# explicitly select the latest release, or install from a checkout
-pi install npm:xcodebug@latest
-pi install /path/to/xcodebug
-```
-
-For omp, use its native plugin manager:
-
-```bash
-omp plugin install npm:xcodebug
-```
-
-Upgrading from `xcodebug-extension` requires removing the old package first;
-both names register the same `xcodebug` tool.
-
-```bash
-pi remove npm:xcodebug-extension
-pi install npm:xcodebug
-```
-
-On omp, the removal command is `omp plugin uninstall npm:xcodebug-extension`.
-
-Alternatively, copy the extension directory to `<agentDir>/extensions/xcodebug/`.
-The host resolves `<agentDir>` (`~/.omp/agent`, `~/.pi/agent`, `~/.omo/agent`,
-or `~/.senpi/agent`). Use one installation method. Start a new session after
-installing or updating, then run `/xcodebug doctor`.
+Open a new project session and run `/xcodebug doctor`.
 
 ### Pushing logs into the conversation
 
@@ -137,9 +99,6 @@ loaded in the session; explicitly disabling it is not overridden.
 
 ### Claude Code Marketplace installation
 
-Already using manual MCP? Install the plugin, verify it, then
-[remove the old setup](#claude-code-migration).
-
 ```bash
 claude plugin marketplace add sublimter/xcodebug
 claude plugin install xcodebug@sublimter-xcodebug --scope user
@@ -148,132 +107,13 @@ claude plugin install xcodebug@sublimter-xcodebug --scope user
 Open a new Claude session in the project and run `/xcodebug:xcodebug doctor`.
 The plugin bundles the skill, MCP server, and live display Mod. Check `/plugin`
 for the enabled plugin. In `/mcp`, confirm `plugin:xcodebug:xcodebug` is
-connected. For a local checkout, pass its absolute path to `plugin marketplace
-add` instead of `sublimter/xcodebug`. Verified on Claude Code 2.1.331.
-
-### Claude Code manual MCP fallback
-
-Use the npm package or a local checkout. Set `XCODEBUG_DIR` to its root:
-
-```bash
-npm i -g xcodebug@latest
-XCODEBUG_DIR="$(npm root -g)/xcodebug"
-# For a checkout, skip npm and use XCODEBUG_DIR=/absolute/path/to/xcodebug.
-claude mcp add --scope user xcodebug -- bun "$XCODEBUG_DIR/mcp/server.ts"
-```
-
-Check the connection with `claude mcp list`. For `/xcodebug`,
-[link the shared skill](REFERENCE.md#install-the-manual-entry-point) and open a new session.
-To add a live band to this manual setup, install the
-[standalone Mod](#install-once-for-ordinary-claude-sessions).
-
-### Claude Code migration
-
-1. In a new session, run `/xcodebug:xcodebug doctor`. In `/mcp`, confirm
-   `plugin:xcodebug:xcodebug` is connected. Claude Code
-   [deduplicates endpoints](https://code.claude.com/docs/en/mcp.md#scope-hierarchy-and-precedence).
-   If a manual server points to the same command and file as the plugin and
-   hides the bundled server, install the plugin from a separate checkout for
-   this check. Do not remove the manual entry before the plugin works.
-2. Finish any captures in the old session. Use `claude mcp get xcodebug` to
-   identify the old server and its scope. Save the individual MCP entry as
-   private JSON so you can restore it. Run **only** the commands that apply:
-
-   ```bash
-   # The old standalone display is enabled in `claude plugin list`:
-   claude plugin disable xcodebug-live@skills-dir
-
-   # The old registration is user-scoped:
-   claude mcp remove --scope user xcodebug
-
-   # The old registration is local to this project; run from that project:
-   claude mcp remove --scope local xcodebug
-   ```
-
-   Check `claude mcp get xcodebug` again: removing a local entry can reveal an
-   older user entry. For a shared `.mcp.json`, review the change with the
-   project owner before removing its `xcodebug` entry.
-3. If no other project or client uses the manual Skill link, move the confirmed
-   symlink to an unused path outside the skills directory. For the default
-   Claude configuration directory:
-
-   ```bash
-   mv -n "$HOME/.claude/skills/xcodebug" "$HOME/.claude/xcodebug-skill.before-marketplace"
-   ```
-
-   Use your `CLAUDE_CONFIG_DIR` instead of `$HOME/.claude` if you set it.
-4. Reopen Claude Code. Verify `/xcodebug:xcodebug doctor` and confirm `/mcp`
-   shows the bundled server and no longer shows the retired manual entry.
-
-**Rollback:** Run `claude plugin disable xcodebug@sublimter-xcodebug --scope user`.
-Restore the saved registration with `claude mcp add-json --scope user xcodebug - < /path/to/saved-entry.json`.
-Use `--scope local` from its project if that was the original scope. Move back
-any saved Skill link and, if you disabled the standalone Mod, run
-`claude plugin enable xcodebug-live@skills-dir`. Open a new session.
+connected. Verified with Claude Code 2.1.333.
 
 ### Claude Code live display
 
-The [Marketplace plugin](#claude-code-marketplace-installation) includes the
-live band. It needs Claude Code 2.1.323 or later in an interactive terminal.
-If you use [manual MCP](#claude-code-manual-mcp-fallback), install the standalone
-`xcodebug-live` Mod separately. The steps below apply only to that setup.
-
-#### Standalone Mod prerequisites
-
-Use a checkout or package containing both the Mod and MCP adapter:
-
-```bash
-XCODEBUG_DIR=/path/to/xcodebug
-# For an npm package containing this feature:
-# XCODEBUG_DIR="$(npm root -g)/xcodebug"
-claude --version
-test -f "$XCODEBUG_DIR/claude/.claude-plugin/plugin.json"
-test -f "$XCODEBUG_DIR/mcp/server.ts"
-```
-
-If either file is missing, use a checkout that contains both. The standalone
-Mod uses the manual server named `xcodebug`. Check its path with
-`claude mcp get xcodebug` and keep both on the same release.
-
-#### Install once for ordinary Claude sessions
-
-Claude loads personal skills-directory plugins on startup. The display plugin
-uses its own path, separate from the `xcodebug` skill. Run this in your shell
-after setting `XCODEBUG_DIR` above:
-
-```bash
-(
-  source="$XCODEBUG_DIR/claude"
-  dest="$HOME/.claude/skills/xcodebug-live"
-  test -f "$source/.claude-plugin/plugin.json" || {
-    printf 'Missing Mod manifest: %s\n' "$source" >&2
-    exit 1
-  }
-  if test -e "$dest" || test -L "$dest"; then
-    test -L "$dest" && test "$dest" -ef "$source" || {
-      printf 'Existing plugin path: %s\n' "$dest" >&2
-      exit 1
-    }
-  else
-    mkdir -p "$(dirname "$dest")" && ln -s "$source" "$dest" || exit 1
-  fi
-)
-```
-
-This skips a correct existing link and refuses to overwrite another file,
-directory, wrong link or broken link. Keep the source directory in place.
-Check discovery, then start a new session normally:
-
-```bash
-claude plugin list     # xcodebug-live@skills-dir, enabled
-claude
-```
-
-If this plugin was previously disabled, enable it with
-`claude plugin enable xcodebug-live@skills-dir`. In the new session, `/plugin`
-should list it and `/mcp` should show `xcodebug` connected. The official
-[personal plugin loading rules](https://code.claude.com/docs/en/plugins/create#make-a-plugin-load-in-every-session)
-describe this installation mechanism.
+The Marketplace plugin includes the live band. It needs Claude Code 2.1.323 or
+later in an interactive terminal. For an existing manual setup, see
+[special installation cases](#special-installation-cases).
 
 #### Use and expected display
 
@@ -331,9 +171,6 @@ also disables its bundled skill and MCP server.
 
 ### Codex Marketplace installation
 
-Already using manual MCP? Install the plugin, verify it, then
-[remove the old setup](#codex-migration).
-
 ```bash
 codex plugin marketplace add sublimter/xcodebug
 codex plugin add xcodebug@sublimter-xcodebug --json
@@ -347,111 +184,76 @@ the project directory as `cwd`. Direct project-scoped calls need the absolute
 path of an existing directory. `restart` reuses the last launch directory.
 If a symlink and `..` make the path ambiguous, pass the resolved directory.
 
-Codex installs a copy of the plugin source in its cache. The installation JSON
-contains `installedPath`, the authoritative root of that copy. Keep this path
-from the installation you just verified. Do not use MCP `transport.cwd` to
-locate scripts: it is a server working directory and may be overridden.
-Marketplace does not run npm or put `xcodebug-setup-codex` on `PATH`. The
-[live footer](#codex-live-display-experimental) is optional.
+The [live footer](#codex-live-display-experimental) is optional. Verified with
+Codex CLI 0.172.0.
 
-For a local checkout, pass its absolute path to `plugin marketplace add`
-instead of `sublimter/xcodebug`. Verified on Codex CLI 0.172.0.
+## Special installation cases
 
-### Codex manual MCP fallback
+### Local development or manual MCP
 
-```bash
-npm i -g xcodebug@latest
-xcodebug-setup-codex
-# For a checkout, skip npm and run node bin/xcodebug-setup-codex.mjs from its root.
-```
+- **pi/omp**. Pi supports project scope with `-l` and an editable checkout with
+  `pi install /absolute/path/to/xcodebug`. For local development with omp, put
+  the extension under `<agentDir>/extensions/xcodebug/`. When upgrading from
+  `xcodebug-extension`, remove the old package first with
+  `pi remove npm:xcodebug-extension` or `omp plugin uninstall npm:xcodebug-extension`.
+- **Claude Code and Codex**. To test a local checkout as a Marketplace source,
+  pass its absolute path to `plugin marketplace add`. For changes that should
+  run directly from the working tree, use manual MCP with Bun and the absolute
+  path to `mcp/server.ts`. In Claude Code, use
+  `claude mcp add --scope user xcodebug -- bun /absolute/path/to/xcodebug/mcp/server.ts`.
+  In Codex, use Node.js 20 or later and run `node bin/xcodebug-setup-codex.mjs`
+  from the checkout. An existing npm installation provides `xcodebug-setup-codex`.
+  See the [manual entry point](REFERENCE.md#install-the-manual-entry-point) for
+  the optional skill link. For the standalone Claude display Mod, link the
+  checkout's `claude/` directory at
+  `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/xcodebug-live` if that path is free.
+  Keep the linked checkout in place, restart the client after edits, and use
+  `doctor` to confirm the source path and digest.
 
-Setup registers `xcodebug` with Bun if absent and adds a 5400-second tool
-timeout only if none is set. It preserves custom server commands and warns about
-project overrides. On CLI 0.171.0 or later, it enables the statusline feature
-and selects `xcodebug / xcodebug_ui` only when the user-level selection is
-missing or `default`. It checks the running app-server version but does not
-update or restart it. If Codex rejects a stale configuration write, rerun setup
-after the other edit has finished.
+### Migrating from manual MCP
 
-To configure the same manual server without the script, merge this table into
-`${CODEX_HOME:-$HOME/.codex}/config.toml`. Use the actual absolute path to
-`mcp/server.ts` in your npm installation or checkout. Keep any existing custom
-command, environment variables, and timeout that you still need.
+Install and verify the Marketplace plugin before retiring the old server. Stop
+old captures in the session that started them and save the old MCP entry,
+including custom arguments, environment variables, and timeouts. Marketplace
+installation leaves existing registrations in place.
 
-```toml
-[mcp_servers.xcodebug]
-command = "bun"
-args = ["/absolute/path/to/xcodebug/mcp/server.ts"]
-tool_timeout_sec = 5400
-```
+- **Claude Code**. Confirm `plugin:xcodebug:xcodebug` in `/mcp`. If Claude
+  deduplicates it against a manual server with the same command and file,
+  verify the plugin in a separate Claude configuration first. Use
+  `claude mcp get xcodebug` to identify the old registration and run
+  `claude mcp remove --scope user xcodebug` or
+  `claude mcp remove --scope local xcodebug` from the original project, as
+  applicable. Check again because a local entry can hide a user entry. If
+  enabled, disable the standalone Mod with
+  `claude plugin disable xcodebug-live@skills-dir`.
+- **Codex**. Confirm `doctor` reports the installed plugin. If the footer points
+  to the old manual `xcodebug` server, change the provider to `xcodebug_marketplace`
+  in the config that selects it. For the user config, you can also run
+  `node "/verified/installedPath/bin/xcodebug-setup-codex.mjs" --migrate-marketplace`
+  with Node.js 20 or later. Use `installedPath` from the verified installation
+  JSON. The MCP `transport.cwd` can be overridden independently of that path.
+  The script requires a user-enabled plugin and preserves default or custom
+  providers. Use `codex mcp get xcodebug` to confirm the old user-level entry,
+  then remove it with `codex mcp remove xcodebug`.
 
-For the optional manual footer, use the [footer settings below](#codex-live-display-experimental)
-with `server = "xcodebug"`. Check `codex mcp get xcodebug`. For the `$` picker,
-[link the shared skill](REFERENCE.md#install-the-manual-entry-point) before opening a new session.
-The MCP timeout covers the whole request, including an appended `command`.
-Increase it if the combined stages need more time. Existing manual timeout
-settings, including the previous 4200-second default, are preserved by setup.
+Review shared project settings with their owner before removing entries. Move
+an unused manual skill symlink outside the skills directory only after checking
+that no other client uses it. Open a new session and verify `doctor` again.
 
-### Codex migration
+For rollback, disable the Claude Marketplace plugin with
+`claude plugin disable xcodebug@sublimter-xcodebug --scope user` or remove the
+Codex plugin with `codex plugin remove xcodebug@sublimter-xcodebug`. Restore the
+saved MCP entry, skill link, and footer selection as applicable. In Claude Code,
+use `claude mcp add-json --scope user xcodebug - < /path/to/saved-entry.json`
+for a user entry or `--scope local` from the original project for a local entry.
+Re-enable the standalone Claude Mod if you disabled it.
 
-1. In a new session, run `doctor` through `xcodebug:xcodebug`. Verify that
-   `source:` points to the installed plugin. Finish any old captures in the
-   session that started them.
-2. If your footer uses `{ server = "xcodebug", tool = "xcodebug_ui" }`, change
-   only `server` to `xcodebug_marketplace` in the config that sets it. For the
-   base user config, you can make the same change with the verified plugin's script:
+## Codex live display (experimental)
 
-   ```bash
-   # Use installedPath from the successful `codex plugin add ... --json` result.
-   node "/verified/installedPath/bin/xcodebug-setup-codex.mjs" --migrate-marketplace
-   ```
-
-   Use Node.js 20 or later. If you did not retain or cannot verify the current
-   installation root, use the [TOML alternative](#codex-live-display-experimental)
-   instead of executing a script found through MCP `cwd`. Do not reinstall
-   merely to discover a path, because installation changes plugin settings.
-
-   The script requires the plugin to be enabled in the user/global configuration.
-   A project-only enable does not authorize changing the user-wide footer.
-   Preflight runs after the user configuration version is captured, so a plugin
-   uninstall or other user edit during migration rejects the write. The script
-   does not enable the footer, change a default or custom provider, or remove MCP
-   registrations. Project/profile provider settings and explicit overrides of
-   `xcodebug_marketplace` must be reviewed separately before migration.
-3. Run `codex mcp get xcodebug`. If it is the old manual server, save its
-   `[mcp_servers.xcodebug]` entry, including any environment variables and
-   timeout. Remove the confirmed **user-level** registration:
-
-   ```bash
-   codex mcp remove xcodebug
-   ```
-
-   Review any `xcodebug` entry in a project `.codex/config.toml` with its owner.
-   Do not replace the whole file or remove entries used by other clients.
-4. If no other client uses your manual Skill symlink, move it to an unused
-   path outside the skills directory:
-
-   ```bash
-   mv -n "$HOME/.agents/skills/xcodebug" "$HOME/.agents/xcodebug-skill.before-marketplace"
-   ```
-
-   Reopen Codex. Verify `doctor` and, if enabled, the new footer provider.
-
-**Rollback:** Run `codex plugin remove xcodebug@sublimter-xcodebug`. Restore the
-saved MCP entry and the old provider selection in their original files. Move
-the saved Skill link back if you moved it, then open a new session.
-After the migration works, you may remove an unused global npm package with
-`npm uninstall -g xcodebug`. Do not do this if pi/omp or another client uses
-that package, or while you still need it for rollback.
-
-
-### Codex live display (experimental)
-
-Marketplace installation makes the MCP tool available, but does not select a
-status-line provider. The optional footer requires Codex CLI and app server
-0.171.0 or later. Enable `features.tui_extensions_statusline` in your Codex
-configuration, or pass `--enable tui_extensions_statusline` for one session.
-`xcodebug-setup-codex` enables the feature only on the manual setup path.
+The optional footer requires Codex CLI and app server 0.171.0 or later. Enable
+`features.tui_extensions_statusline` in your Codex configuration, or pass
+`--enable tui_extensions_statusline` for one session. Marketplace leaves the
+provider selection unchanged.
 
 If your running app server is too old, finish active tasks and captures before
 running `codex app-server daemon update --from-cli --yes`, then
