@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import xcodebug from "../index.ts";
+import { mockPlatform } from "./platform-host.mjs";
+
+async function session(t, script) {
+  mockPlatform(t, "darwin");
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-native-push-"));
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+  const device = { identifier: "test-device", properties: {
+    hardware: { udid: "test-udid", reality: "physical" },
+    connection: { state: "connected", transportType: "wired" }, state: { name: "Test" },
+  } };
+  await writeFile(join(bin, "xcrun"), `#!/bin/sh\nprintf '%s\\n' ${quote(JSON.stringify({ result: { devices: [device] } }))}\n`, { mode: 0o755 });
+  await writeFile(join(bin, "idevicesyslog"), `#!/bin/sh\nexec ${quote(process.execPath)} -e ${quote(script(root))}\n`, { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath}`;
+  let tool;
+  const hooks = new Map();
+  const messages = [];
+  let closed = false;
+  xcodebug({ cwd: root, registerTool(value) { tool = value; }, registerCommand() {},
+    on(name, handler) { hooks.set(name, handler); }, sendMessage(message, options) { messages.push({ ...message, options }); } });
+  const ctx = { cwd: root, agentDir: root, hasUI: true, ui: { setStatus() {}, setWidget() {}, notify() {} } };
+  const call = async args => {
+    const result = await tool.execute("fixture", args, undefined, undefined, ctx);
+    assert.ok(!result.isError, result.content[0]?.text);
+    return result;
+  };
+  const shutdown = async () => { closed = true; await hooks.get("session_shutdown")(); };
+  t.after(async () => {
+    try { if (!closed) { await call({ action: "stop" }); await shutdown(); } }
+    finally { process.env.PATH = previousPath; await rm(root, { recursive: true, force: true }); }
+  });
+  return { call, messages, shutdown };
+}
+
+async function eventually(predicate, timeoutMs = 6_000) {
+  const until = Date.now() + timeoutMs;
+  while (!await predicate()) {
+    assert.ok(Date.now() < until, "expected pushed evidence before the deadline");
+    await delay(20);
+  }
+}
+
+test("native stop sends the final drained stdout once, even before the first push tick", { timeout: 10_000 }, async t => {
+  const s = await session(t, () => `
+    process.stdout.write('[connected:test-udid]\\nREADY_TO_STOP\\nFINAL_DRAIN_FAILURE');
+    setInterval(()=>{},1000);
+  `);
+  const id = (await s.call({ action: "syslog", device: "test-device", processName: "Review", push: "context" })).details.capture.id;
+  await s.call({ action: "wait", captureId: id, match: "READY_TO_STOP", timeoutSeconds: 3 });
+  await s.call({ action: "stop", captureId: id });
+  assert.match((await s.call({ action: "logs", captureId: id })).content[0].text, /FINAL_DRAIN_FAILURE/);
+  assert.equal(s.messages.filter(message => message.content.includes("FINAL_DRAIN_FAILURE")).length, 1);
+  await s.call({ action: "stop", captureId: id });
+  assert.equal(s.messages.filter(message => message.content.includes("FINAL_DRAIN_FAILURE")).length, 1);
+});
+
+test("native reconnect preserves unsent evidence without replaying an already sent failure", { timeout: 10_000 }, async t => {
+  const s = await session(t, root => `
+    const fs = require('node:fs');
+    const marker = ${JSON.stringify(join(root, "started"))};
+    console.log('[connected:test-udid]');
+    if (!fs.existsSync(marker)) {
+      fs.writeFileSync(marker,'');
+      console.log('IMPORTANT_FINAL_FAILURE');
+    } else {
+      console.log('REATTACHED_READY');
+      setInterval(()=>{},1000);
+    }
+  `);
+  const id = (await s.call({ action: "syslog", device: "test-device", processName: "Review", push: "context" })).details.capture.id;
+  await eventually(async () => (await s.call({ action: "logs", captureId: id, grep: "REATTACHED_READY" })).details.total > 0);
+  await eventually(() => s.messages.some(message => message.content.includes("REATTACHED_READY")));
+  assert.equal(s.messages.filter(message => message.content.includes("IMPORTANT_FINAL_FAILURE")).length, 1);
+  await s.call({ action: "stop", captureId: id });
+  assert.equal(s.messages.filter(message => message.content.includes("IMPORTANT_FINAL_FAILURE")).length, 1);
+});
+
+test("session shutdown retains the drained tail on disk without queuing another turn", { timeout: 10_000 }, async t => {
+  const s = await session(t, () => `
+    process.stdout.write('[connected:test-udid]\\nREADY_TO_STOP\\nFINAL_SHUTDOWN_FAILURE');
+    setInterval(()=>{},1000);
+  `);
+  const started = await s.call({ action: "syslog", device: "test-device", processName: "Review", push: "wake" });
+  await s.call({ action: "wait", captureId: started.details.capture.id, match: "READY_TO_STOP", timeoutSeconds: 3 });
+  await s.shutdown();
+  assert.equal(s.messages.length, 0);
+  assert.match(await readFile(started.details.capture.logFile, "utf8"), /FINAL_SHUTDOWN_FAILURE/);
+});
+
+for (const match of [undefined, "DOES_NOT_MATCH"]) {
+  test(`native push reports evicted evidence${match ? " even when no retained line matches" : " in its omitted count"}`, { timeout: 10_000 }, async t => {
+    const s = await session(t, () => `
+      console.log('[connected:test-udid]');
+      for(let i=1;i<=25000;i++) console.log('ROW_'+i);
+      setInterval(()=>{},1000);
+    `);
+    const id = (await s.call({ action: "syslog", device: "test-device", processName: "Review", push: "context", match })).details.capture.id;
+    await s.call({ action: "wait", captureId: id, match: "ROW_25000", timeoutSeconds: 3 });
+    await eventually(() => s.messages.some(message => message.details?.cursor === 25_001));
+    const message = s.messages.find(message => message.details?.cursor === 25_001);
+    assert.match(message.content, /5001 line\(s\).*not searched/);
+    assert.match(message.content, /retained log files:/);
+    assert.equal(message.details.evicted, 5_001);
+    if (match) {
+      assert.match(message.content, /matching output.*unknown/);
+      assert.equal(message.details.shown, 0);
+      assert.equal(message.details.omitted, 0);
+    } else {
+      assert.match(message.content, /24921 older dropped/);
+      assert.equal(message.details.shown, 80);
+      assert.equal(message.details.omitted, 24_921);
+    }
+  });
+}

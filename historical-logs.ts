@@ -23,6 +23,7 @@ export async function readHistoricalLogs(logDir: string, options: {
     throw new Error(`Unknown capture "${options.captureId}" in saved run history.`);
   }
   const evidence = run.evidence;
+  const recoverTail = evidence !== undefined && run.state !== "ended";
   const coverageGaps = evidence?.coverageGaps?.filter(gap => gap.resumesAfter === undefined || options.since < gap.resumesAfter);
   const coverageUnknown = coverageGaps === undefined || coverageGaps.length > 0 || run.state !== "ended";
   if (!evidence && options.since !== 0) {
@@ -34,7 +35,8 @@ export async function readHistoricalLogs(logDir: string, options: {
     throw new Error("Saved capture log is outside the owned log directory.");
   }
   const paths = evidence ? [...new Set(evidence.segments.filter((_, position) =>
-    (evidence.segments[position + 1]?.index ?? (evidence.cursor + 1)) - 1 > options.since).map(segment => segment.path))]
+    (evidence.segments[position + 1]?.index ?? (evidence.cursor + 1)) - 1 > options.since ||
+    (recoverTail && position === evidence.segments.length - 1)).map(segment => segment.path))]
     : run.logFiles.length ? run.logFiles : [run.logFile];
   const files = new Map<string, SavedFile>();
   let bytes = 0;
@@ -78,7 +80,9 @@ export async function readHistoricalLogs(logDir: string, options: {
       ? "note: legacy saved logs use retained-file indices; coverage is unknown"
       : coverageGaps?.length ? `note: ${coverageGaps.length} recorded bridge interruption(s); device output may be missing without a line index`
       : coverageUnknown ? "note: continuous capture coverage is unknown" : "note: reading retained files from saved run history";
-    const notice = `\n${note}${unavailableFiles ? `\nnote: ${unavailableFiles} saved segment(s) unavailable` : ""}`;
+    const recovered = evidence && formatted.cursor > evidence.cursor
+      ? `\nnote: recovered complete disk rows through cursor ${formatted.cursor} beyond saved cursor ${evidence.cursor}` : "";
+    const notice = `\n${note}${recovered}${unavailableFiles ? `\nnote: ${unavailableFiles} saved segment(s) unavailable` : ""}`;
     if (!options.jsonl) formatted.text = appendEvidenceNote(formatted.text, notice);
     return { ...formatted, run, historical: true, coverageUnknown, coverageGaps, unavailableFiles, logFiles: source.retainedLogFiles,
       indexOrigin: evidence ? "capture" as const : "retained" as const };
@@ -92,8 +96,10 @@ async function searchSaved(files: ReadonlyMap<string, SavedFile>, run: RunRecord
   signal?.throwIfAborted();
   const since = Math.max(0, options.since ?? 0);
   const limit = Math.trunc(Math.min(MAX_READ_LINES, Math.max(1, options.limit ?? 200)));
-  const until = Math.min(options.until ?? Number.MAX_SAFE_INTEGER, run.evidence?.cursor ?? Number.MAX_SAFE_INTEGER);
-  if (since >= until) return { lines: [], cursor: until, total: 0, evicted: 0, missing: 0 };
+  const recoverTail = run.evidence !== undefined && run.state !== "ended";
+  const until = Math.min(options.until ?? Number.MAX_SAFE_INTEGER,
+    recoverTail ? Number.MAX_SAFE_INTEGER : run.evidence?.cursor ?? Number.MAX_SAFE_INTEGER);
+  if (since >= until && !recoverTail) return { lines: [], cursor: until, total: 0, evicted: 0, missing: 0 };
   const ranges = options.ranges ?? [{ first: since + 1, last: until }];
   const segments = run.evidence?.segments ?? [...files.keys()].map(path => ({ path, index: 0, offset: 0 }));
   let lines: FoundLine[] = [];
@@ -109,7 +115,7 @@ async function searchSaved(files: ReadonlyMap<string, SavedFile>, run: RunRecord
     let index = run.evidence ? segment.index : retainedIndex + 1;
     const last = Math.min(until, run.evidence && next ? next.index - 1 : until);
     if (index > last) break;
-    if (last <= since) continue;
+    if (last <= since && !(recoverTail && !next)) continue;
     const decoder = new StringDecoder("utf8");
     let pending = "";
     for (let offset = segment.offset; offset < end && index <= last;) {

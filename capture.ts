@@ -393,6 +393,7 @@ export class Capture {
         if (size < file.size) omitted.push("capture segment has incomplete writes");
         file.size = Math.min(file.size, size);
       }
+      files.sort((a, b) => candidates.findIndex(file => file.path === a.path) - candidates.findIndex(file => file.path === b.path));
       return { cursor, segments, coverageGaps, files, omitted, close };
     } catch (error) {
       await close();
@@ -587,6 +588,10 @@ export class Capture {
       child = spawn(this.command, args, { stdio: ["ignore", "pipe", "pipe"] });
       this.coverageStart = this.cursor;
       this.child = child;
+      if (this.mode === "syslog" && this.bridgeGaps.length === 0) {
+        this.bridgeGaps = [{ after: this.cursor, startedAt: Date.now() }];
+        this.changedSegments();
+      }
     } catch (error) {
       await collectResult();
       throw error;
@@ -769,7 +774,15 @@ export class Capture {
     const parts = pending.split("\n");
     this.buffered[stream] = parts.pop() ?? "";
     for (const part of parts) this.pushLine(stream, part);
-    if (this.buffered[stream].length > 64_000) this.flush(stream);
+    if (this.buffered[stream].length * 2 > MAX_FILE_BYTES) {
+      this.error = `unterminated log line exceeded ${MAX_FILE_BYTES} UTF-16 bytes; capture stopped; incomplete line discarded`;
+      this.buffered[stream] = "";
+      this.bridgeGaps = [...this.bridgeGaps.slice(-63), { after: this.cursor, startedAt: Date.now() }];
+      this.pushDiagnostic(this.error);
+      this.changedSegments();
+      (stream === "out" ? this.child?.stdout : this.child?.stderr)?.destroy();
+      this.stop(false);
+    }
   }
 
   private flush(stream: "out" | "err"): void {

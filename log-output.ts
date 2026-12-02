@@ -7,7 +7,7 @@ const MAX_CONTEXT = 20;
 const LINE_TRUNCATED = " … [line truncated]";
 const CLIPPED_LINE_BYTES = MAX_LINE_BYTES - Buffer.byteLength(LINE_TRUNCATED);
 
-export type LogSource = Pick<Capture, "mode" | "logFile" | "search"> & Partial<Pick<Capture, "read" | "retainedLogFiles">>;
+export type LogSource = Pick<Capture, "mode" | "logFile" | "search"> & Partial<Pick<Capture, "read" | "retainedLogFiles" | "coverageGaps">>;
 
 export function clock(at: number): string {
   const date = new Date(at);
@@ -136,19 +136,24 @@ async function withContext(capture: LogSource, matches: FoundLine[], radius: num
 
 export async function formatLogLines(capture: LogSource, options: {
   since: number; limit: number; grep?: string | RegExp; context?: number; times?: boolean; signal?: AbortSignal; jsonl?: boolean;
-}): Promise<{ text: string; cursor: number; total: number; shown: number; missing: number; truncated: boolean }> {
+}): Promise<{ text: string; cursor: number; total: number; shown: number; missing: number; truncated: boolean;
+  coverageGaps?: Capture["coverageGaps"]; coverageUnknown?: boolean }> {
   const { since, limit, grep, signal, jsonl } = options;
   signal?.throwIfAborted();
+  const gaps = capture.coverageGaps;
   const memory = grep ? undefined : capture.read?.({ since, limit });
   const read = memory ?? await capture.search({ since, limit, grep, signal });
+  const coverageGaps = gaps?.filter(gap => gap.after <= read.cursor && (gap.resumesAfter === undefined || since < gap.resumesAfter));
+  const coverage = { coverageGaps, coverageUnknown: coverageGaps === undefined ? undefined : coverageGaps.length > 0 };
   const total = read.total + (memory?.evicted ?? 0);
   const missing = "missing" in read && typeof read.missing === "number" ? read.missing : read.evicted;
   let note = capture.read ? evictedNote(read, capture.logFile)
     : missing ? `\nnote: ${missing} indexed line(s) are unavailable in the saved logs` : "";
+  if (coverageGaps?.length) note += `\nnote: ${coverageGaps.length} recorded bridge interruption(s); device output may be missing without a line index`;
   if (total === 0) {
     const what = grep ? `no line matching ${describeFilter(grep)}` : "no new lines";
     return { text: jsonl ? "" : `(${what} since ${since}; capture cursor is ${read.cursor})${note}`, cursor: read.cursor, total,
-      shown: 0, missing, truncated: false };
+      shown: 0, missing, truncated: false, ...coverage };
   }
   const radius = Math.trunc(Math.min(MAX_CONTEXT, options.context ?? 0));
   const context = grep && radius > 0 ? await withContext(capture, read.lines, radius, since, read.cursor, signal) : undefined;
@@ -163,5 +168,5 @@ export async function formatLogLines(capture: LogSource, options: {
   else if (body.truncated) note += `\nnote: output truncated by byte budget; ${evidenceLocation(capture)}`;
   return { text: jsonl ? body.text : appendEvidenceNote(`${header}${body.text ? `\n${body.text}` : ""}`, note), cursor: read.cursor, total,
     shown: body.shown, missing: Math.max(missing, context?.missing ?? 0),
-    truncated: body.truncated || context?.omitted === true || read.lines.length < total };
+    truncated: body.truncated || context?.omitted === true || read.lines.length < total, ...coverage };
 }

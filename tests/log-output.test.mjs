@@ -10,6 +10,29 @@ import { formatLogLines, formatEvidenceLines, MAX_REPLY_BYTES } from "../log-out
 
 const capture = () => new Capture({ mode: "syslog", deviceId: "d", deviceLabel: "Test", bundleId: "test.app", command: "unused", args: [], logDir: tmpdir() });
 
+test("live log reads report connection gaps even with no matches or JSONL rows", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "xcodebug-log-coverage-"));
+  const c = new Capture({ mode: "syslog", deviceId: "d", deviceLabel: "Test", bundleId: "test.app", command: process.execPath, args: ["-e", "setInterval(()=>{},1000)"], logDir: dir });
+  t.after(async () => { c.stop(false); await c.waitForExit(3000); await rm(dir, { recursive: true, force: true }); });
+  await c.start();
+  c.pushLine("out", "[connected:d]");
+  const since = c.status().cursor;
+  c.pushLine("out", "[disconnected:d]");
+  c.pushLine("out", "[connected:d]");
+  for (const jsonl of [false, true]) {
+    const result = await formatLogLines(c, { since, limit: 20, grep: "AUTH_FAILED", jsonl });
+    assert.equal(result.total, 0);
+    assert.equal(result.missing, 0);
+    assert.equal(result.coverageUnknown, true);
+    assert.equal(result.coverageGaps.length, 1);
+    if (jsonl) assert.equal(result.text, "");
+    else assert.match(result.text, /bridge interruption.*without a line index/);
+  }
+  const fresh = await formatLogLines(c, { since: c.status().cursor, limit: 20, grep: "AUTH_FAILED" });
+  assert.equal(fresh.coverageUnknown, false);
+  assert.deepEqual(fresh.coverageGaps, []);
+});
+
 test("log output bounds UTF-8 bytes and explicitly identifies truncated evidence", async () => {
   const c = capture();
   for (let i = 0; i < 200; i++) c.pushLine("out", `marker ${i} ` + "汉😀".repeat(5000));

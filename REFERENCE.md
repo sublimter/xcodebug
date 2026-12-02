@@ -180,18 +180,22 @@ with either output format.
 `logFiles` lists the relevant retained files in order. `logFile` is the stable
 capture base path. A clipped line can reside in a rotated file.
 
-Saved reads also return `historical`, `indexOrigin`, and `coverageUnknown`.
-Indexed runs preserve capture indices and report unavailable indexed lines in
+Live and saved reads return `coverageUnknown` and `coverageGaps`, including empty
+filtered replies and JSONL metadata. Saved reads also return `historical` and
+`indexOrigin`. Indexed runs preserve capture indices and report unavailable indexed lines in
 `missing`. `coverageGaps` describes observed bridge interruptions, where device
 output could be missed without ever receiving a line index. A reconnect gap
 remains open until the bridge reports a successful connection or, for a console
 capture, the app instance is verified again. An older index without interruption
-metadata has unknown continuity.
+metadata has unknown continuity. A syslog capture also has unknown coverage until
+its first connection is confirmed; a live bridge process alone cannot prove absence.
 `since` is exclusive: a query starting at the recovery cursor does not include
 the preceding gap.
 Older runs without an index use retained-file numbering (`indexOrigin=retained`)
-and require `since=0`. An interrupted or in-progress saved run may have output
-after its last saved cursor. Disk logs carry timestamps and text, so `stream`
+and require `since=0`. An interrupted or in-progress indexed run recovers complete
+tail rows from the last trusted segment through a fixed file-size snapshot. Its
+returned cursor can exceed the last saved cursor; capture continuity remains unknown.
+Disk logs carry timestamps and text, so `stream`
 may be absent. Check `missing`, `coverageUnknown`, and `truncated` before
 interpreting an empty or partial reply.
 
@@ -773,6 +777,10 @@ session.
 - Native pushed log batches are **hidden from the transcript** (`display: false`)
   but delivered to the model, subject to the per-batch limit. MCP does not push
   batches; neither MCP live display adds logs to model context.
+  Stop and bridge exit send the remaining batch after the pipes drain; reconnect
+  retains the last delivered cursor. Batches report memory eviction separately
+  from known matching omissions and name the retained files for omitted evidence.
+  Session shutdown keeps final logs on disk without starting another model turn.
 - Bare `/xcodebug stop` (or `action=stop`) cancels executing and queued work and
   closes every running capture, including during a build or command with no
   capture yet. `captureId` scopes the stop to that capture and its companion.
@@ -829,7 +837,8 @@ xcodebug action=await command="cd /repo && npm run test:weather"
 ### Reading logs from a cursor
 
 Every live `logs` read returns the latest absolute line index as its cursor.
-Indexed saved reads return the last saved cursor. Pass it as `since` to exclude
+Ended indexed reads return the saved cursor; other indexed reads include any
+recovered complete tail rows. Pass the returned cursor as `since` to exclude
 lines at or before that index. Reads
 return the newest matching lines up to `limit`; if the response says older
 lines were omitted, advancing to its cursor skips those lines too.
@@ -851,6 +860,11 @@ is written to disk and delivered to live subscribers but not retained for
 `logs`. The session keeps the most recent 10 ended captures; active captures
 and captures reconnecting after a bridge failure are kept. Evicted capture IDs
 remain readable with `logs captureId=<id>` while their run record is retained.
+
+Application lines remain intact across stdout/stderr chunks. An unfinished line
+over 50 MiB of UTF-16 text stops capture with an explicit error and coverage gap;
+its incomplete fragment is discarded. Other already-received stream tails are
+preserved, and the app keeps running. Reply byte limits may still clip the display.
 
 A busy app fills that buffer in seconds, so a filtered read does not stop at it.
 `logs grep=...` and `wait` also search for lines missing from memory, including

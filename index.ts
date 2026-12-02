@@ -599,6 +599,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
 
   /** Release live bookkeeping and retain only the most recent ended captures. */
   const releaseCapture = (capture: Capture): void => {
+    flushPush(capture);
     if (state.focusedCapture === capture) state.focusedCapture = undefined;
     stopPush(capture.id);
     stopWatchdog(capture.id);
@@ -669,7 +670,6 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     state.recentLines.delete(capture.id);
     state.lastLineAt.delete(capture.id);
     state.silenceNotified.delete(capture.id);
-    state.pushCursors.delete(capture.id);
     if (!state.runPhase && ![...state.captures.values()].some((c) => c !== capture && c.running)) stopStatusTicker();
     refreshStatus();
     history.stop(capture, terminateApp ? "terminated" : "capture stopped");
@@ -695,6 +695,48 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
    * console is a firehose, so a push carries at most PUSH_MAX_LINES lines and
    * reports how many were dropped instead of flooding the context.
    */
+  const flushPush = (capture: Capture): boolean => {
+    const mode = capture.pushMode;
+    const since = state.pushCursors.get(capture.id);
+    if (!mode || since === undefined || shuttingDown) return false;
+    const match = capture.pushMatch;
+    const read = capture.read({ since, limit: PUSH_MAX_LINES, grep: match });
+    if (read.lines.length === 0 && read.evicted === 0) {
+      state.pushCursors.set(capture.id, read.cursor);
+      return false;
+    }
+    if (read.lines.length > 0) {
+      state.lastLineAt.set(capture.id, Date.now());
+      state.silenceNotified.delete(capture.id);
+      const recent = state.recentLines.get(capture.id) ?? [];
+      recent.push(...read.lines);
+      state.recentLines.set(capture.id, recent.slice(-5));
+    }
+    refreshStatus();
+    const body = formatEvidenceLines(read.lines, false, capture.mode === "console");
+    const omitted = read.total - body.shown + (match ? 0 : read.evicted);
+    const header = `[xcodebug ${capture.mode}] ${capture.deviceLabel} · ${capture.bundleId} · ${body.shown} new line(s)${omitted > 0 ? ` (+${omitted} older dropped)` : ""} · cursor ${read.cursor}`;
+    const note = [
+      read.evicted > 0 ? `\nnote: ${read.evicted} line(s) no longer in memory were not searched${match ? "; matching output in those lines is unknown" : ""}` : "",
+      omitted > 0 || body.truncated || read.evicted > 0 ? `\nnote: ${body.truncated ? "output truncated; " : ""}${evidenceLocation(capture)}` : "",
+    ].join("");
+    try {
+      pi.sendMessage(
+        {
+          customType: CAPTURE_PREFIX,
+          content: appendEvidenceNote(`${clipBytes(header, 1024)}\n${body.text}`, note),
+          display: false,
+          details: { captureId: capture.id, cursor: read.cursor, shown: body.shown, omitted, evicted: read.evicted },
+        },
+        mode === "wake" ? { deliverAs: "steer", triggerTurn: true } : { deliverAs: "nextTurn" },
+      );
+      state.pushCursors.set(capture.id, read.cursor);
+    } catch {
+      // Keep the cursor so the next live push can retry failed delivery.
+    }
+    return true;
+  };
+
   const startPush = (
     capture: Capture,
     mode: "context" | "wake",
@@ -706,14 +748,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     capture.pushMode = mode;
     capture.pushMatch = match;
     // A resume keeps the cursor: restarting from 0 would re-push the whole log.
-    if (!options.resume) state.pushCursors.set(capture.id, 0);
-    else state.pushCursors.set(capture.id, capture.status().cursor);
+    if (!options.resume || !state.pushCursors.has(capture.id)) state.pushCursors.set(capture.id, 0);
     state.lastLineAt.set(capture.id, Date.now());
     state.silenceNotified.delete(capture.id);
     const timer = setInterval(() => {
-      const since = state.pushCursors.get(capture.id) ?? 0;
-      const read = capture.read({ since, limit: PUSH_MAX_LINES, grep: match });
-      if (read.lines.length === 0) {
+      if (!flushPush(capture)) {
         // A verification run is driven by the user tapping the phone; silence
         // means either the task is done or they walked away. Ask once, never
         // stop the capture on our own.
@@ -742,36 +781,6 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           }
         }
         refreshStatus();
-        return;
-      }
-      state.lastLineAt.set(capture.id, Date.now());
-      state.silenceNotified.delete(capture.id);
-      const recent = state.recentLines.get(capture.id) ?? [];
-      recent.push(...read.lines);
-      state.recentLines.set(capture.id, recent.slice(-5));
-      refreshStatus();
-      state.pushCursors.set(capture.id, read.cursor);
-      const body = formatEvidenceLines(read.lines, false, capture.mode === "console");
-      const omitted = read.total - body.shown;
-      const header = `[xcodebug ${capture.mode}] ${capture.deviceLabel} · ${capture.bundleId} · ${body.shown} new line(s)${omitted > 0 ? ` (+${omitted} older dropped)` : ""} · cursor ${read.cursor}`;
-      const note = body.truncated ? `\nnote: output truncated; ${evidenceLocation(capture)}` : "";
-      try {
-        pi.sendMessage(
-          {
-            customType: CAPTURE_PREFIX,
-            content: appendEvidenceNote(`${clipBytes(header, 1024)}\n${body.text}`, note),
-            // The model needs every line to analyse the run; the reader does not
-            // need the firehose on screen. display:false keeps the content in
-            // context and out of the transcript.
-            display: false,
-            details: { captureId: capture.id, cursor: read.cursor },
-          },
-          mode === "wake"
-            ? { deliverAs: "steer", triggerTurn: true }
-            : { deliverAs: "nextTurn" },
-        );
-      } catch {
-        // The session may be shutting down; the file log still has everything.
       }
     }, PUSH_INTERVAL_MS);
     timer.unref?.();
@@ -1093,6 +1102,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       stopPush(capture.id);
       const reason = signal ? `signal ${signal}` : `exit ${code ?? "?"}`;
       capture.pushDiagnostic(`bridge ended (${reason})`);
+      flushPush(capture);
 
       // A user stop is the only reason not to reconnect. Both channels are
       // reconnected: the syslog bridge can drop while the app is perfectly
@@ -2197,6 +2207,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         content: [{ type: "text", text: formatted.text }],
         details: { captureId: capture.id, cursor: formatted.cursor, total: formatted.total, running: capture.running,
           format: params.format, shown: formatted.shown, missing: formatted.missing, truncated: formatted.truncated,
+          coverageGaps: formatted.coverageGaps, coverageUnknown: formatted.coverageUnknown,
           logFile: capture.logFile, logFiles: capture.retainedLogFiles, terminationReason: capture.terminationReason,
           crashReport: capture.crashReport, notes: notes || undefined },
       };

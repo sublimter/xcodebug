@@ -125,6 +125,9 @@ Both explicit invocation and a matching natural-language request can use this sk
 - Use `history` to find a previous run, then `logs captureId=<saved-id>` to read
   its retained logs. Check `missing`, `truncated`, and `coverageUnknown` before
   drawing conclusions. Retained-file numbering on legacy runs requires `since=0`.
+- Live `logs` also reports connection gaps, even with no matches or empty JSONL.
+  `missing=0` does not prove complete device coverage. Interrupted indexed runs can
+  recover complete disk tails beyond the saved cursor; use the returned cursor.
 - A filtered read (`logs grep=...`, `wait`) also searches the log files for lines
   memory has dropped, and a `note:` line in the reply says what it covered. If
   the note says some lines were not searched, say so instead of "not logged".

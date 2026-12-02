@@ -34,6 +34,37 @@ function holdSearch(t, capture) {
   return { entered: entered.promise, release: gate.resolve };
 }
 
+test("syslog cannot prove absence before its first connection is confirmed", async t => {
+  const c = await bridge(t);
+  c.pushLine("out", "Waiting for device with UDID d to become available...");
+  c.pushLine("out", "[connected:another-device]");
+  const pending = await wait(c, { absent: true, timeoutMs: 20 });
+  assert.equal(pending.isError, true);
+  assert.match(pending.text, /inconclusive/);
+  assert.equal(c.coverageSince, Infinity);
+  c.pushLine("out", "[connected:d]");
+  const connected = await wait(c, { since: c.status().cursor, absent: true, timeoutMs: 20 });
+  assert.equal(connected.isError, false);
+  assert.match(connected.text, /no matching line observed/);
+});
+
+test("an unterminated line above the file budget ends capture with incomplete evidence", async t => {
+  const c = await bridge(t);
+  c.pushLine("out", "[connected:d]");
+  const waiting = wait(c, { since: c.status().cursor, absent: true });
+  c.consume("out", "x".repeat(25 * 1024 * 1024 + 1));
+  const result = await waiting;
+  assert.equal(result.isError, true);
+  assert.match(result.text, /inconclusive/);
+  assert.match(c.status().error, /unterminated log line exceeded 52428800 UTF-16 bytes/);
+  assert.equal(c.stoppedByUser, true);
+  assert.equal(c.coverageSince, Infinity);
+  assert.deepEqual(c.buffered, { out: "", err: "" });
+  assert.equal(await c.waitForExit(3000), true);
+  assert.equal(c.status().cursor, 2);
+  assert.match(c.read({ limit: 1 }).lines[0].text, /incomplete line discarded/);
+});
+
 test("historical and live matches form disjoint intervals even when a delayed scan takes a later snapshot", async t => {
   const c = await bridge(t);
   for (let i = 1; i <= 600; i++) c.pushLine("out", `MATCH old ${i}`);

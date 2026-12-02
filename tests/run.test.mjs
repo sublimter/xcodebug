@@ -220,6 +220,7 @@ esac`);
 esac`);
   await script("idevicesyslog", `case " $* " in
   *" --version "*) echo "fake idevicesyslog"; exit 0 ;;
+  *" CoverageGap "*) printf '[connected:test-udid]\n[disconnected:test-udid]\n[connected:test-udid]\n' ;;
   *" Burst "*)
     printf 'EARLY_MARKER the line the check waits for\\n'
     /usr/bin/awk 'BEGIN { for (i = 0; i < 30000; i++) print "filler line " i }' ;;
@@ -906,6 +907,26 @@ async function until(check, what, timeoutMs = 10_000) {
   }
 }
 
+test("logs action preserves coverage warnings and metadata for empty filtered reads", async t => {
+  const s = await session(t);
+  const id = (await s.ok({ action: "syslog", device: "test-device", processName: "CoverageGap" })).details.capture.id;
+  const result = await until(async () => {
+    const read = await s.ok({ action: "logs", captureId: id, grep: "AUTH_FAILED" });
+    return read.details.cursor >= 3 && read;
+  }, "connection markers");
+  assert.equal(result.details.missing, 0);
+  assert.equal(result.details.coverageUnknown, true);
+  assert.ok(result.details.coverageGaps.length > 0);
+  assert.match(result.content[0].text, /bridge interruption.*without a line index/);
+  const jsonl = await s.ok({ action: "logs", captureId: id, grep: "AUTH_FAILED", format: "jsonl" });
+  assert.equal(jsonl.content[0].text, "");
+  assert.equal(jsonl.details.coverageUnknown, true);
+  assert.deepEqual(jsonl.details.coverageGaps, result.details.coverageGaps);
+  const fresh = await s.ok({ action: "logs", captureId: id, since: result.details.cursor, grep: "AUTH_FAILED" });
+  assert.equal(fresh.details.coverageUnknown, false);
+  assert.deepEqual(fresh.details.coverageGaps, []);
+});
+
 function holdLaunchResult(root) {
   const originalReadFile = fs.promises.readFile;
   let entered = false;
@@ -1460,7 +1481,7 @@ test("a line the buffer has dropped is still found, and the reply says where it 
   const s = await session(t);
   const captureId = (await s.ok({ action: "syslog", device: "test-device", processName: "Burst" })).details.capture.id;
   await until(async () => (await s.capture()).lineCount === 30_001, "the burst to be captured");
-  const searched = /\nnote: 10001 line\(s\) no longer in memory were searched in \S+\.log$/;
+  const searched = /\nnote: 10001 line\(s\) no longer in memory were searched in \S+\.log$/m;
 
   const waited = await s.text({ action: "wait", captureId, match: "EARLY_MARKER", timeoutSeconds: 5 });
   assert.match(waited, /^matched 1 line\(s\) · cursor 30001\n +1 EARLY_MARKER /);
@@ -1473,8 +1494,11 @@ test("a line the buffer has dropped is still found, and the reply says where it 
 
   const tail = await s.text({ action: "logs", captureId, limit: 3 });
   assert.match(tail, /^3 line\(s\) \(29998 older omitted\) · cursor 30001\n/);
-  assert.match(tail, /\nnote: 10001 older line\(s\) are no longer in memory; read them from \S+\.log$/);
-  assert.doesNotMatch(await s.text({ action: "logs", captureId, since: 29_990 }), /note:/);
+  assert.match(tail, /\nnote: 10001 older line\(s\) are no longer in memory; read them from \S+\.log$/m);
+  const recent = await s.ok({ action: "logs", captureId, since: 29_990 });
+  assert.equal(recent.details.missing, 0);
+  assert.doesNotMatch(recent.content[0].text, /no longer in memory/);
+  assert.equal(recent.details.coverageUnknown, true, "the fixture has not confirmed its syslog connection");
 
   // Replay the original interval to compare regex and substring matching.
   assert.match(await s.text({ action: "wait", captureId, since: 0, match: "^EARLY_(MARKER|FAILURE) ", regex: true, timeoutSeconds: 5 }), /^matched 1 line/);

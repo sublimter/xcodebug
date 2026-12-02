@@ -117,6 +117,37 @@ test("long lines cannot make the retained text exceed 4 MiB", () => {
   assert.equal(c.status().cursor, 1_002);
 });
 
+test("a long application line stays searchable across stdout chunks", { timeout: 10_000 }, async t => {
+  const dir = await directory(t);
+  const c = capture({ logDir: dir, args: ["-e", `process.stdout.write('x'.repeat(64001) + 'AUTH_'); setTimeout(() => process.stdout.write('FAILED\\n'), 100);`] });
+  t.after(async () => { c.stop(false); await c.waitForExit(5_000); });
+  await c.start();
+  assert.equal(await c.waitForExit(5_000), true);
+  const found = await c.search({ since: 0, grep: "AUTH_FAILED", limit: 10 });
+  assert.equal(found.total, 1);
+  assert.equal(found.missing, 0);
+  assert.equal(c.status().cursor, 1);
+  assert.equal(found.lines[0].text, "x".repeat(64001) + "AUTH_FAILED");
+  assert.match(await fs.promises.readFile(c.logFile, "utf8"), /AUTH_FAILED\n$/);
+});
+
+test("an oversized stdout line preserves stderr's pending final evidence", async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  c.consume("err", "FATAL on the other stream");
+  const stderr = c.child.stderr;
+  stderr.pause();
+  stderr.unshift(" and queued bytes\n");
+  c.consume("out", "x".repeat(25 * 1024 * 1024 + 1));
+  stderr.resume();
+  assert.equal(await c.waitForExit(5_000), true);
+  const found = await c.search({ since: 0, grep: "FATAL on the other stream and queued bytes", limit: 10 });
+  assert.equal(found.total, 1);
+  assert.equal(found.missing, 0);
+  assert.match(c.status().error, /incomplete line discarded/);
+  assert.equal(c.coverageSince, Infinity);
+});
+
 test("a search cannot advance past a pending write, including when started by a line listener", { timeout: 10_000 }, async t => {
   const dir = await directory(t);
   const path = join(dir, "pending.log");
@@ -966,6 +997,26 @@ test("overwriting a snapshot segment retries the disk search with current indice
   assert.deepEqual([found.cursor, found.total, found.evicted, found.missing], [20_004, 0, 4, 4]);
 });
 
+test("snapshot segment order is stable when the first writer identity arrives last", async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  c.pushLine("out", "base");
+  for (const text of ["segment one", "segment two"]) {
+    c.fileBytes = 50 * 1024 * 1024;
+    c.pushLine("out", text);
+  }
+  await (await c.snapshotLogFiles()).close();
+  const paths = [...new Set(c.logSegments.map(segment => segment.path))];
+  const identity = c.fileIdentities.get(paths[0]);
+  c.fileIdentities.delete(paths[0]);
+  const pending = c.snapshotLogFiles();
+  c.fileIdentities.set(paths[0], identity);
+  c.changedSegments();
+  const snapshot = await pending;
+  try { assert.deepEqual(snapshot.files.map(file => file.path), paths); }
+  finally { await snapshot.close(); }
+});
+
 test("active export keeps every pinned segment when capture rotates during the copy", { timeout: 10_000 }, async t => {
   const dir = await directory(t);
   const c = await idleCapture(t, dir);
@@ -1082,7 +1133,8 @@ test("export after rotation accounts for overwritten and unavailable files", { t
   const empty = await readHistoricalLogs(dir, { captureId: c.id, since: 4, limit: 5, jsonl: true });
   assert.equal(empty.text, "");
   assert.equal(empty.cursor, 4);
-  assert.deepEqual(filesOpened, []);
+  // An active saved cursor can lag, so reading probes the retained tail.
+  assert.deepEqual(filesOpened, [c.logFile]);
 });
 
 test("a blocked log sink pauses the producer and drains without losing the final lines", { timeout: 30_000 }, async t => {
