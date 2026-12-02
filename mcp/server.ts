@@ -36,7 +36,7 @@ interface ExtensionContextLike {
   agentDir: string;
   /** The status ticker in index.ts only runs when this is set. */
   hasUI?: boolean;
-  ui: { notify(): void; setStatus(key: string, text?: string): void; setWidget(key: string, rows?: string[]): void };
+  ui: { notify(text: string, level?: string): void; setStatus(key: string, text?: string): void; setWidget(key: string, rows?: string[]): void };
 }
 
 interface ToolResult {
@@ -238,7 +238,7 @@ function makeCtx(cwd: string, progressToken: unknown): { ctx: ExtensionContextLi
       agentDir: AGENT_DIR,
       hasUI: true,
       ui: {
-        notify() {},
+        notify: report,
         setStatus(_key, text) {
           uiSnapshot.status = text;
           report(text);
@@ -455,12 +455,14 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
       const availability = details?.code === "unsupported_platform" || details?.code === "unsupported_shell" ? details
         : command?.code === "unsupported_platform" || command?.code === "unsupported_shell" ? command : undefined;
       const { action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
-        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing,
-        running, truncated, terminationReason, crashReport, buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = details;
+        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, runs,
+        historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
+        buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = details;
       replyTool(id, result, availability ?? {
         action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
-        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing,
-        running, truncated, terminationReason, crashReport, buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded,
+        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, runs,
+        historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
+        buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded,
       });
     } catch (error) {
       reply(id, { content: [{ type: "text", text: (error as Error).message }], isError: true });

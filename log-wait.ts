@@ -1,5 +1,5 @@
 import { matchesFilter, type Capture, type EvidenceSearch, type FoundLine } from "./capture.ts";
-import { describeFilter, evidencePath, evictedNote, formatEvidenceLines } from "./log-output.ts";
+import { appendEvidenceNote, describeFilter, evidenceLocation, evictedNote, formatEvidenceLines } from "./log-output.ts";
 
 export interface WaitOptions {
   since: number;
@@ -107,7 +107,7 @@ export async function waitForEvidence(capture: Capture, options: WaitOptions): P
     const body = formatEvidenceLines(rows, times);
     text = `${absent ? "forbidden pattern appeared: " : ""}matched ${matched} line(s) · cursor ${cursor}\n${body.text}`;
     if (historical) note += `\nnote: matching backlog predates this wait (${historical} historical, ${liveMatched} new; since=${since})`;
-    if (body.truncated || matched > body.shown) note += `\nnote: output truncated; full evidence in log: ${evidencePath(capture.logFile)}`;
+    if (body.truncated || matched > body.shown) note += `\nnote: output truncated; ${evidenceLocation(capture)}`;
   } else {
     const shown = describeFilter(match);
     if (absent) text = complete
@@ -119,7 +119,7 @@ export async function waitForEvidence(capture: Capture, options: WaitOptions): P
   }
   if (backlog) note += evictedNote(backlog, capture.logFile);
   else if (missing) note += `\nnote: backlog search incomplete; ${missing} line(s) unchecked`;
-  return { cursor, cancelled, timedOut, ended, text: text + note, matched, missing,
+  return { cursor, cancelled, timedOut, ended, text: appendEvidenceNote(text, note), matched, missing,
     isError: cancelled || (absent ? !complete || matched > 0 : matched === 0) };
 }
 

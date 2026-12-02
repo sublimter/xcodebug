@@ -214,6 +214,7 @@ xcodebug action=wait match="DataPacket" timeoutSeconds=30
 xcodebug action=wait match="sync (done|failed)" regex=true   # either outcome, one wait
 xcodebug action=wait match="unexpected error" absent=true timeoutSeconds=30
 xcodebug action=history limit=5
+xcodebug action=logs captureId=<saved-id> grep=MySDK
 
 # wrap up
 xcodebug action=status
@@ -224,9 +225,9 @@ xcodebug action=terminate
 xcodebug action=await command="cd /repo && npm run test:weather"
 ```
 
-`timeoutSeconds` sets per-stage budgets, not a total launch deadline. For larger
-workspaces, request a longer budget explicitly rather than repeatedly rerunning
-a timed-out build. See [Xcode stage timeouts](REFERENCE.md#xcode-stage-timeouts).
+Builds continue by default and display a reminder after one hour.
+`timeoutSeconds` sets explicit per-stage limits. Bare `stop` cancels a build.
+See [Xcode stage timeouts](REFERENCE.md#xcode-stage-timeouts).
 
 ### Where files land
 

@@ -10,6 +10,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import xcodebug from "../index.ts";
 import { pullCrashReport } from "../devices.ts";
+import { readHistoricalLogs } from "../historical-logs.ts";
 import { mockPlatform } from "./platform-host.mjs";
 
 const DEVICE = { identifier: "test-device", properties: {
@@ -162,7 +163,9 @@ async function session(t) {
         printf '{"info":{"commandType":"devicectl.device.process.launch","outcome":"success"},"result":{"process":{"processIdentifier":%s,"executable":"/private/X/Probe.app/Probe"}}}\\n' "$launch_pid" > "$result_file"
       fi
     }
-    printf 'Launched application with test.probe bundle identifier.\\n'
+    if [ "$n" = 1 ] || [ ! -f "$root/no-reattach-ack" ]; then
+      printf 'Launched application with test.probe bundle identifier.\\n'
+    fi
     if [ -f "$root/hold-app-log" ]; then
       printf 'Waiting for the application to terminate…\\n'
     else
@@ -1161,7 +1164,7 @@ test("run records survive a new server session and bind command, build and captu
   assert.ok(first.details.runs[0].fingerprint);
   assert.equal(first.details.runs[0].build.source, "built");
   assert.match(first.details.runs[0].build.logFile, /build-.*\.log$/);
-  assert.match(await readFile(first.details.runs[0].build.logFile, "utf8"), /build timeout budget: 3600s/);
+  assert.match(await readFile(first.details.runs[0].build.logFile, "utf8"), /build timeout budget: none \(one-hour reminder\)/);
   assert.equal(first.details.runs[0].command.label, "exit");
   assert.equal(first.details.runs[0].command.verdict, "command_failed");
   const jsonl = await s.ok({ action: "logs", captureId: id, grep: "instance 1 logging", format: "jsonl" });
@@ -1196,6 +1199,27 @@ test("run records survive a new server session and bind command, build and captu
     assert.equal(result.details.runs[0].command.exitCode, 7);
     assert.equal(result.details.runs[0].command.verdict, "command_failed");
     assert.equal(result.details.runs[0].logFile, started.details.capture.logFile);
+    assert.deepEqual(result.details.runs[0].logFiles, [started.details.capture.logFile]);
+    const read = (options = {}) => tool.execute("logs", { action: "logs", captureId: id, ...options }, undefined, undefined, context);
+    const archived = await read({ format: "jsonl", grep: "instance 1 logging", since: rows[0].index - 1 });
+    assert.ok(!archived.isError, archived.content[0].text);
+    const [saved] = archived.content[0].text.split("\n").map(JSON.parse);
+    assert.deepEqual(saved, { index: rows[0].index, at: rows[0].at, text: rows[0].text });
+    assert.equal(archived.details.historical, true);
+    assert.equal(archived.details.coverageUnknown, false);
+    assert.equal(archived.details.missing, 0);
+    assert.equal((await read({ format: "jsonl", grep: "instance 1 logging", since: saved.index })).content[0].text, "");
+    assert.equal((await read({ device: "another device" })).isError, true);
+
+    await rm(join(s.logs, "runs", `${id}.evidence.json`));
+    const legacy = await read({ grep: "instance 1 logging" });
+    assert.ok(!legacy.isError, legacy.content[0].text);
+    assert.equal(legacy.details.indexOrigin, "retained");
+    assert.equal(legacy.details.coverageUnknown, true);
+    assert.match(legacy.content[0].text, /instance 1 logging/);
+    const legacySince = await read({ since: 1 });
+    assert.equal(legacySince.isError, true);
+    assert.match(legacySince.content[0].text, /no original line index/);
   } finally { await hooks.get("session_shutdown")(); }
 });
 
@@ -1824,6 +1848,7 @@ test("crash metadata uses the report PID and supports standalone and Apple JSON"
 test("a console reattach is reported as the relaunch it is", { timeout: 60_000 }, async t => {
   const s = await session(t);
   const captureId = (await s.ok({ action: "launch", ...s.prebuilt })).details.capture.id;
+  await s.flag("no-reattach-ack");
   // The bridge drops while the app keeps running, and the command outlasts the reattach.
   const ran = await s.ok({ action: "await", captureId, command: `: > '${join(s.root, "drop")}'; sleep 4` });
   assert.match(ran.content[0].text, new RegExp(`\\nstopped ${captureId} · `));
@@ -1835,6 +1860,18 @@ test("a console reattach is reported as the relaunch it is", { timeout: 60_000 }
   assert.match(await s.text({ action: "status" }), / · app relaunched 1× · /);
   assert.match(await s.text({ action: "logs", captureId, grep: "relaunched the app" }),
     /\[xcodebug\] console bridge reattached - this relaunched the app \(relaunch 1\), so the state it had is gone/);
+  await s.shutdown();
+  const saved = await readHistoricalLogs(s.logs, { captureId, since: 0, limit: 10, grep: "no such device message" });
+  assert.equal(saved.missing, 0);
+  assert.equal(saved.total, 0);
+  assert.equal(saved.coverageUnknown, true);
+  assert.match(saved.text, /recorded bridge interruption/);
+  const [gap] = saved.coverageGaps;
+  assert.ok(gap.resumedAt >= gap.startedAt);
+  assert.ok(gap.resumesAfter > gap.after);
+  const after = await readHistoricalLogs(s.logs, { captureId, since: gap.resumesAfter, limit: 10 });
+  assert.equal(after.coverageUnknown, false);
+  assert.deepEqual(after.coverageGaps, []);
 });
 
 test("a capture whose app someone else relaunched ends, and leaves that instance alone", { timeout: 60_000 }, async t => {

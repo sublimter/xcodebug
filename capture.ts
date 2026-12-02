@@ -5,8 +5,8 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, createReadStream, createWriteStream, statSync, type WriteStream } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rmdir, unlink, writeFile } from "node:fs/promises";
+import { appendFileSync, closeSync, constants, createReadStream, createWriteStream, fstatSync, openSync, statSync, unlinkSync, type WriteStream } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, rmdir, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { finished } from "node:stream/promises";
 import { timestamp } from "./exec.ts";
@@ -44,6 +44,30 @@ export interface EvidenceSearch {
   total: number;
   evicted: number;
   missing: number;
+}
+
+export interface LogSegment {
+  path: string;
+  offset: number;
+  index: number;
+  dev: number;
+  ino: number;
+}
+
+export interface CaptureGap {
+  after: number;
+  startedAt: number;
+  resumedAt?: number;
+  resumesAfter?: number;
+}
+
+export interface CaptureFileSnapshot {
+  cursor: number;
+  segments: Array<Pick<LogSegment, "path" | "offset" | "index">>;
+  coverageGaps: readonly CaptureGap[];
+  omitted: string[];
+  files: Array<{ path: string; size: number; fd: number }>;
+  close(): Promise<void>;
 }
 
 export interface CaptureInit {
@@ -219,6 +243,7 @@ export class Capture {
   private droppedLines = 0;
   private cursor = 0;
   private coverageStart = 0;
+  private bridgeGaps: CaptureGap[] = [];
   private buffered: { out: string; err: string } = { out: "", err: "" };
   private exitCode: number | undefined;
   private exitSignal: string | undefined;
@@ -227,6 +252,8 @@ export class Capture {
   private fileNumber = 0;
   private fileOrder = 0;
   private readonly logFiles = new Map<string, number>();
+  private readonly fileIdentities = new Map<string, { dev: number; ino: number }>();
+  private readonly segmentBytes = new Map<string, number>();
   /** Only overwriting an existing segment invalidates an in-flight disk scan. */
   private readonly fileVersions = new Map<string, number>();
   /**
@@ -246,6 +273,7 @@ export class Capture {
   private readonly exitListeners = new Set<(code: number | undefined, signal: string | undefined) => void>();
   private readonly processExitListeners = new Set<(code: number | undefined, signal: string | undefined) => void>();
   private readonly lineListeners = new Set<(line: LogLine) => void>();
+  private readonly segmentListeners = new Set<() => void>();
 
   constructor(init: CaptureInit) {
     this.id = `${init.mode}-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
@@ -266,14 +294,162 @@ export class Capture {
       init.logFile ?? `${init.logDir}/${init.mode}-${init.bundleId}-${timestamp()}-${this.id.slice(-8)}.log`;
   }
 
+  get logSegments(): LogSegment[] {
+    return this.runs.flatMap(segment => {
+      const identity = this.fileIdentities.get(segment.path);
+      return identity ? [{ ...segment, ...identity }] : [];
+    });
+  }
+
+  get retainedLogFiles(): string[] {
+    return [...this.logFiles].sort((a, b) => a[1] - b[1]).map(([path]) => path);
+  }
+
+  get coverageGaps(): readonly CaptureGap[] {
+    return this.bridgeGaps;
+  }
+
+  onLogSegments(listener: () => void): () => void {
+    this.segmentListeners.add(listener);
+    return () => { this.segmentListeners.delete(listener); };
+  }
+
+  private changedSegments(): void {
+    for (const listener of this.segmentListeners) {
+      try { listener(); } catch { /* Recording metadata must not interrupt capture. */ }
+    }
+  }
+
+  /** Pin complete queued log lines; appending or rotating later cannot change this snapshot. */
+  async snapshotLogFiles(signal?: AbortSignal): Promise<CaptureFileSnapshot> {
+    signal?.throwIfAborted();
+    const { cursor, coverageGaps } = this;
+    const segments = this.runs.slice();
+    const paths = new Set(segments.map(run => run.path));
+    if (this.segment && (this.file || this.logFiles.has(this.segment))) paths.add(this.segment);
+    const candidates = [...paths].map(path => ({ path, version: this.fileVersions.get(path),
+      size: this.segmentBytes.get(path) ?? 0 }));
+    const files: CaptureFileSnapshot["files"] = [];
+    const omitted: string[] = [];
+    const close = async () => {
+      for (const { fd } of files.splice(0)) closeSync(fd);
+    };
+    const pending = new Set(candidates);
+    const pin = (final = false): void => {
+      for (const candidate of pending) {
+        const { path, version, size } = candidate;
+        const expected = version === this.fileVersions.get(path) ? this.fileIdentities.get(path) : undefined;
+        if (!expected && !final && version === this.fileVersions.get(path)) continue;
+        pending.delete(candidate);
+        if (!expected) {
+          omitted.push("capture segment changed before it could be pinned");
+          continue;
+        }
+        let fd: number | undefined;
+        try {
+          fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          const info = fstatSync(fd);
+          if (!info.isFile() || (process.getuid && info.uid !== process.getuid())) {
+            omitted.push("capture segment is not a regular owned file");
+            continue;
+          }
+          if (expected.dev !== info.dev || expected.ino !== info.ino) {
+            omitted.push("capture segment changed before it could be pinned");
+            continue;
+          }
+          files.push({ path, fd, size });
+          fd = undefined;
+        } catch (error) {
+          if (!["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "EPERM", "EIO"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+          omitted.push("capture segment unavailable");
+        } finally {
+          if (fd !== undefined) closeSync(fd);
+        }
+      }
+    };
+    let pinError: unknown;
+    // A writer still opening can be pinned as soon as its identity is published.
+    const unsubscribe = this.onLogSegments(() => {
+      try { pin(); } catch (error) { pinError = error; }
+    });
+    try {
+      pin();
+      const deadline = new AbortController();
+      const timer = setTimeout(() => deadline.abort(), MAX_DRAIN_MS);
+      try {
+        await this.flushLogWrites(signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (!deadline.signal.aborted) throw error;
+        omitted.push("capture writes did not drain before the snapshot deadline");
+      } finally {
+        clearTimeout(timer);
+      }
+      signal?.throwIfAborted();
+      if (pinError) throw pinError;
+      pin(true);
+      for (const file of files) {
+        const { size } = fstatSync(file.fd);
+        if (size < file.size) omitted.push("capture segment has incomplete writes");
+        file.size = Math.min(file.size, size);
+      }
+      return { cursor, segments, coverageGaps, files, omitted, close };
+    } catch (error) {
+      await close();
+      throw error;
+    } finally {
+      unsubscribe();
+    }
+  }
+
+  private async flushLogWrites(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const clearBarriers: Array<() => void> = [];
+    const writes = [...this.files].map(file => {
+      if (file.destroyed || file.writableFinished) return Promise.resolve();
+      if (file.writableEnded) return finished(file, { cleanup: true, signal }).catch(() => {});
+      return new Promise<void>(resolve => {
+        const done = (): void => { file.off("close", done); resolve(); };
+        file.once("close", done);
+        clearBarriers.push(() => { file.off("close", done); });
+        file.write("", done);
+      });
+    });
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        Promise.all(writes),
+        new Promise<never>((_, reject) => {
+          if (!signal) return;
+          onAbort = () => reject(signal.reason);
+          signal.addEventListener("abort", onAbort, { once: true });
+          if (signal.aborted) onAbort();
+        }),
+      ]);
+      signal?.throwIfAborted();
+    } finally {
+      if (onAbort) signal!.removeEventListener("abort", onAbort);
+      for (const clear of clearBarriers) clear();
+    }
+  }
+
   /** Remain live until the pipes and file writes drain, or their deadline expires. */
   get running(): boolean {
     return this.child !== undefined;
   }
 
+  confirmCoverage(at = Date.now(), after = this.cursor): boolean {
+    const gap = this.bridgeGaps.at(-1);
+    if (!gap || gap.resumedAt !== undefined || !this.running || this.stoppedByUser) return false;
+    this.coverageStart = after;
+    this.bridgeGaps = [...this.bridgeGaps.slice(0, -1), { ...gap, resumedAt: at, resumesAfter: after }];
+    return true;
+  }
+
   /** A continuous bridge interval cannot start before this exclusive cursor. */
   get coverageSince(): number {
-    return this.coverageStart;
+    const gap = this.bridgeGaps.at(-1);
+    return gap && gap.resumedAt === undefined ? Infinity : this.coverageStart;
   }
 
   get starting(): boolean {
@@ -424,6 +600,10 @@ export class Capture {
       this.exitCode = code;
       this.exitSignal = signal;
       this.child = undefined;
+      if ((this.naturalExitAt !== undefined || !this.stoppedByUser) &&
+          (this.bridgeGaps.at(-1)?.resumedAt !== undefined || this.bridgeGaps.length === 0)) {
+        this.bridgeGaps = [...this.bridgeGaps.slice(-63), { after: this.cursor, startedAt: this.naturalExitAt ?? Date.now() }];
+      }
       for (const listener of this.exitListeners) {
         try {
           listener(code, signal);
@@ -496,22 +676,71 @@ export class Capture {
     });
   }
 
+  private forgetFileRuns(path: string, through = this.cursor): void {
+    this.runs = this.runs.filter(run => run.path !== path || run.index > through);
+    this.fileVersions.set(path, (this.fileVersions.get(path) ?? 0) + 1);
+    this.fileIdentities.delete(path);
+    this.logFiles.delete(path);
+  }
+
+  private reconcileAppend(path: string, size: number, through: number, replaced: boolean): void {
+    if (replaced) {
+      this.forgetFileRuns(path, through);
+      return;
+    }
+    // Queued bytes can exceed EOF after a write failure. Keep the readable prefix.
+    this.runs = this.runs.filter(run => run.path !== path || run.index > through || run.offset < size);
+    this.fileVersions.set(path, (this.fileVersions.get(path) ?? 0) + 1);
+  }
+
   private openFile(append: boolean): void {
     const path = this.fileNumber === 0 ? this.logFile : `${this.logFile}.${this.fileNumber}`;
-    if (!append && this.runs.some((run) => run.path === path)) {
-      this.runs = this.runs.filter((run) => run.path !== path);
-      this.fileVersions.set(path, (this.fileVersions.get(path) ?? 0) + 1);
+    const replacing = !append && this.runs.some(run => run.path === path);
+    if (replacing) {
+      // Unlink instead of truncating so pinned readers retain the original inode.
+      try { unlinkSync(path); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      this.forgetFileRuns(path);
     }
     this.segment = path;
-    this.opened = { path, offset: append ? sizeOnDisk(path) : 0 };
+    const previousSize = this.segmentBytes.get(path) ?? 0;
+    const offset = append ? sizeOnDisk(path) : 0;
+    this.opened = { path, offset };
+    this.fileBytes = offset;
+    this.segmentBytes.set(path, offset);
     this.appending = false;
-    const file = createWriteStream(path, { flags: append ? "a" : "w" });
+    const file = createWriteStream(path, { flags: append ? "a" : replacing ? "wx" : "w", mode: 0o600 });
     this.file = file;
     this.files.add(file);
     const order = ++this.fileOrder;
-    file.once("open", () => {
-      if (!this.files.has(file) || file.destroyed) return;
-      if (order > (this.logFiles.get(path) ?? -1)) this.logFiles.set(path, order);
+    const version = this.fileVersions.get(path);
+    const beforeOpen = this.cursor;
+    file.once("open", (fd: number) => {
+      if (!this.files.has(file) || file.destroyed || this.fileVersions.get(path) !== version) return;
+      if (order > (this.logFiles.get(path) ?? -1)) {
+        try {
+          const { dev, ino, size } = fstatSync(fd);
+          const previous = this.fileIdentities.get(path);
+          if (append && previous && (previous.dev !== dev || previous.ino !== ino || size < previousSize)) {
+            this.reconcileAppend(path, size, beforeOpen, previous.dev !== dev || previous.ino !== ino);
+          }
+          // An append may open a different file than the one used for its provisional offset.
+          if (append && size !== offset) {
+            const delta = size - offset;
+            if (this.file === file && this.opened) this.opened.offset += delta;
+            this.runs = this.runs.map(run => run.path === path && run.index > beforeOpen ? { ...run, offset: run.offset + delta } : run);
+            if (this.file === file) this.fileBytes += delta;
+            this.segmentBytes.set(path, this.segmentBytes.get(path)! + delta);
+            if (this.fileVersions.get(path) === version) this.fileVersions.set(path, (version ?? 0) + 1);
+          }
+          this.fileIdentities.set(path, { dev, ino });
+          this.logFiles.set(path, order);
+          this.changedSegments();
+        } catch (error) {
+          file.destroy(error as Error);
+        }
+      }
     });
     file.on("error", (error: Error) => {
       if (!this.files.has(file)) return;
@@ -550,14 +779,28 @@ export class Capture {
   }
 
   pushDiagnostic(message: string): void {
-    this.pushLine("err", `[xcodebug] ${message}`, true);
+    this.pushLine("err", `[xcodebug] ${message.replace(/\r\n?|\n/g, "\\n")}`, true);
   }
 
   pushLine(stream: "out" | "err", raw: string, diagnostic = false): void {
     const text = clean(raw);
     if (text.trim().length === 0) return;
     const line: LogLine = { index: ++this.cursor, at: Date.now(), stream, text };
+    let segmentsChanged = false;
     if (diagnostic) line[DIAGNOSTIC_LINE] = true;
+    const gap = this.bridgeGaps.at(-1);
+    if (this.child && !diagnostic && stream === "out") {
+      if (this.mode === "syslog" && text === `[disconnected:${this.udid ?? this.deviceId}]`) {
+        if (!gap || gap.resumedAt !== undefined) {
+          this.bridgeGaps = [...this.bridgeGaps.slice(-63), { after: line.index, startedAt: line.at }];
+          segmentsChanged = true;
+        }
+      } else if (gap && gap.resumedAt === undefined &&
+          (this.mode === "syslog" ? text === `[connected:${this.udid ?? this.deviceId}]`
+            : text === `Launched application with ${this.bundleId} bundle identifier.`)) {
+        segmentsChanged = this.confirmCoverage(line.at, line.index);
+      }
+    }
     // Every line proves the bridge is alive, whether or not it is being pushed.
     this.lastLineAt = line.at;
     // UTF-16 size is a conservative text bound even on engines storing Latin-1.
@@ -585,33 +828,62 @@ export class Capture {
         this.file.end();
         this.fileNumber = (this.fileNumber + 1) % MAX_LOG_FILES;
         this.fileBytes = 0;
-        this.openFile(false);
+        try { this.openFile(false); } catch (error) {
+          this.error = `log write failed: ${(error as Error).message}`;
+          this.file = undefined;
+          this.opened = undefined;
+        }
       }
-      if (this.opened) {
-        this.runs.push({ ...this.opened, index: line.index });
-        this.opened = undefined;
-      }
-      this.fileBytes += size;
       const file = this.file;
-      if (!file.write(encoded)) {
-        this.blockedFiles.add(file);
-        this.child?.stdout?.pause();
-        this.child?.stderr?.pause();
+      if (file) {
+        if (this.opened) {
+          this.runs.push({ ...this.opened, index: line.index });
+          segmentsChanged = true;
+          this.opened = undefined;
+        }
+        this.fileBytes += size;
+        this.segmentBytes.set(this.segment, this.fileBytes);
+        if (!file.write(encoded)) {
+          this.blockedFiles.add(file);
+          this.child?.stdout?.pause();
+          this.child?.stderr?.pause();
+        }
       }
     } else if (!this.child && this.segment) {
       // The bridge is down and its file is closed. What is said meanwhile - why
       // it ended, each reattach - is what explains the rest of the log, so it
       // goes to disk too. Only a few lines arrive in this state.
       try {
-        const offset = this.appending ? undefined : sizeOnDisk(this.segment);
-        appendFileSync(this.segment, encoded);
-        if (offset !== undefined) this.runs.push({ path: this.segment, offset, index: line.index });
-        this.appending = true;
-      } catch {
-        // The log could not be written before either; the line is still in memory.
+        const fd = openSync(this.segment, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+        try {
+          const info = fstatSync(fd);
+          if (!info.isFile()) throw new Error("log is not a regular file");
+          const { dev, ino, size } = info;
+          const previous = this.fileIdentities.get(this.segment);
+          const priorSize = this.segmentBytes.get(this.segment);
+          const replaced = previous && (previous.dev !== dev || previous.ino !== ino);
+          if (replaced || (priorSize !== undefined && size < priorSize)) {
+            this.reconcileAppend(this.segment, size, this.cursor, replaced === true);
+            segmentsChanged = true;
+          }
+          appendFileSync(fd, encoded);
+          if (!this.appending || replaced || size !== this.segmentBytes.get(this.segment)) {
+            this.runs.push({ path: this.segment, offset: size, index: line.index });
+            this.fileIdentities.set(this.segment, { dev, ino });
+            this.logFiles.set(this.segment, ++this.fileOrder);
+            segmentsChanged = true;
+          }
+          this.segmentBytes.set(this.segment, size + Buffer.byteLength(encoded));
+          this.appending = true;
+        } finally {
+          closeSync(fd);
+        }
+      } catch (error) {
+        this.error = `log write failed: ${(error as Error).message}`;
         this.appending = false;
       }
     }
+    if (segmentsChanged) this.changedSegments();
     for (const listener of this.lineListeners) {
       try {
         listener(line);
@@ -801,32 +1073,7 @@ export class Capture {
     // A reader reaching EOF before queued writes finish must not advance the
     // cursor past those matches. Flush a barrier after this snapshot's writes;
     // later producer output does not extend the snapshot or delay the barrier.
-    const clearBarriers: Array<() => void> = [];
-    const writes = [...this.files].map((file) => {
-      if (file.destroyed || file.writableFinished) return Promise.resolve();
-      if (file.writableEnded) return finished(file, { cleanup: true, signal }).catch(() => {});
-      return new Promise<void>((resolve) => {
-        const done = (): void => { file.off("close", done); resolve(); };
-        file.once("close", done);
-        clearBarriers.push(() => { file.off("close", done); });
-        file.write("", done);
-      });
-    });
-    let onAbort: (() => void) | undefined;
-    try {
-      await Promise.race([
-        Promise.all(writes),
-        new Promise<never>((_, reject) => {
-          if (!signal) return;
-          onAbort = () => reject(signal.reason);
-          signal.addEventListener("abort", onAbort, { once: true });
-          if (signal.aborted) onAbort();
-        }),
-      ]);
-    } finally {
-      if (onAbort) signal!.removeEventListener("abort", onAbort);
-      for (const clear of clearBarriers) clear();
-    }
+    await this.flushLogWrites(signal);
     let hole = 0;
     for (const [position, run] of runs.entries()) {
       signal?.throwIfAborted();
@@ -837,11 +1084,22 @@ export class Capture {
       const end = Math.min(holes.at(-1)!.last, next ? next.index - 1 : cursor);
       let index = run.index;
       let pending = "";
+      let handle: FileHandle | undefined;
       try {
+        const expected = this.fileIdentities.get(run.path);
+        if (!expected || (this.fileVersions.get(run.path) ?? 0) !== versions.get(run.path)) continue;
+        handle = await open(run.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const info = await handle.stat();
+        if (!info.isFile() || info.dev !== expected.dev || info.ino !== expected.ino ||
+            (process.getuid && info.uid !== process.getuid())) continue;
+        const endOffset = next?.path === run.path ? Math.min(info.size, next.offset) : info.size;
+        if (run.offset >= endOffset) continue;
+        signal?.throwIfAborted();
         const stream = createReadStream(run.path, {
+          fd: handle,
           encoding: "utf8",
           start: run.offset,
-          ...(next?.path === run.path ? { end: next.offset - 1 } : {}),
+          end: endOffset - 1,
           signal,
         });
         for await (const chunk of stream) {
@@ -868,6 +1126,8 @@ export class Capture {
       } catch {
         signal?.throwIfAborted();
         // A run that cannot be read back stays counted in `missing`.
+      } finally {
+        await handle?.close();
       }
     }
     signal?.throwIfAborted();
@@ -904,7 +1164,7 @@ export class Capture {
       droppedLines: this.droppedLines,
       cursor: this.cursor,
       logFile: this.logFile,
-      logFiles: [...this.logFiles].sort((a, b) => a[1] - b[1]).map(([path]) => path),
+      logFiles: this.retainedLogFiles,
       commandLine: [this.command, ...this.spawnedArgs].join(" "),
       error: this.error,
       relaunches: this.relaunches,

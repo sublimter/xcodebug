@@ -187,6 +187,20 @@ If a symlink and `..` make the path ambiguous, pass the resolved directory.
 The [live footer](#codex-live-display-experimental) is optional. Verified with
 Codex CLI 0.172.0.
 
+### Long builds in Codex
+
+The Marketplace server's 5400-second tool timeout covers the entire request,
+including build, install, and launch. It applies independently of xcodebug's
+one-hour build reminder and optional per-stage `timeoutSeconds`.
+
+To raise it, run `codex mcp get xcodebug_marketplace` and copy the effective
+transport into a `[mcp_servers.xcodebug_marketplace]` override in your Codex
+`config.toml`. Keep the command, arguments, working directory, and environment
+from the installed server. Set `tool_timeout_sec = 10800`, or choose a budget
+for your project. The override requires the complete transport because Codex
+replaces the server entry. Verify with `codex mcp get xcodebug_marketplace --json`
+before opening a new session.
+
 ## Special installation cases
 
 ### Local development or manual MCP

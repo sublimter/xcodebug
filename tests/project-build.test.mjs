@@ -85,7 +85,7 @@ test("build resolves the installable iOS app among a scheme's frameworks, extens
   await s.setSettings([...others, ...s.settings]);
   const built = await s.ok("build", options);
   assert.equal(built.details.appPath, join(s.root, "products/Host.app"));
-  assert.match(await readFile(built.details.logFile, "utf8"), /build timeout budget: 3600s/);
+  assert.match(await readFile(built.details.logFile, "utf8"), /build timeout budget: none \(one-hour reminder\)/);
   for (const [rows, error] of [[others, /no installable iOS app/i],
     [[...s.settings, row("Other", "Other.app", {})], /several.*(Host.*Other|Other.*Host)/is]]) {
     await s.setSettings(rows);

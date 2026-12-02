@@ -7,12 +7,14 @@ import {
 import { join } from "node:path";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
-import type { Capture } from "./capture.ts";
+import type { Capture, CaptureGap, LogSegment } from "./capture.ts";
 
 const MAX_ENDED_RUNS = 100;
 const RECORD_NAME = /^((?:console|syslog)-[a-z\d]+-[a-f\d]{8})\.json$/;
 const TEMP_NAME = /^\.(?:console|syslog)-[a-z\d]+-[a-f\d]{8}\.[a-f\d-]{36}\.tmp$/;
 const VERDICT_NAME = /^((?:console|syslog)-[a-z\d]+-[a-f\d]{8})\.verdict\.json$/;
+const EVIDENCE_NAME = /^((?:console|syslog)-[a-z\d]+-[a-f\d]{8})\.evidence\.json$/;
+const MAX_SAVED_SEGMENTS = 512;
 const text = Type.String();
 const number = Type.Integer();
 const optionalText = Type.Optional(text);
@@ -43,7 +45,11 @@ const RecordSchema = Type.Object({
   terminationReason: optionalText, crashReport: optionalText, command: Type.Optional(Command),
 }, strict);
 
-type RunRecord = Static<typeof RecordSchema>;
+const Segment = Type.Object({ path: text, offset: number, index: number, dev: number, ino: number }, strict);
+const Gap = Type.Object({ after: number, startedAt: number, resumedAt: optionalNumber, resumesAfter: optionalNumber }, strict);
+const Evidence = Type.Object({ updatedAt: number, cursor: number, segments: Type.Array(Segment, { maxItems: MAX_SAVED_SEGMENTS }),
+  coverageGaps: Type.Optional(Type.Array(Gap, { maxItems: 64 })) }, strict);
+export type RunRecord = Static<typeof RecordSchema> & { evidence?: { cursor: number; segments: LogSegment[]; coverageGaps?: readonly CaptureGap[] } };
 type RunCommand = Static<typeof Command>;
 const VerdictRecord = Type.Object({
   sha256: text, startedAt: number, endedAt: number, verdict,
@@ -104,13 +110,14 @@ function writePrivateJSON(dir: string, captureId: string, filename: string, valu
 /** Keep the v1 record readable by old clients with strict field validation. */
 function writeRecord(logDir: string, record: RunRecord, previous?: RunRecord): void {
   const dir = runDirectory(logDir, true)!;
-  const { command, ...fields } = record;
+  const { command, evidence, ...fields } = record;
   const { verdict, ...legacyCommand } = command ?? {};
   if (verdict && command?.endedAt !== undefined && command !== previous?.command) {
     const { sha256, startedAt, endedAt } = command;
     writePrivateJSON(dir, record.captureId, `${record.captureId}.verdict.json`, { sha256, startedAt, endedAt, verdict });
   }
   writePrivateJSON(dir, record.captureId, `${record.captureId}.json`, { ...fields, command: command && legacyCommand });
+  if (evidence) writePrivateJSON(dir, record.captureId, `${record.captureId}.evidence.json`, { ...evidence, updatedAt: record.updatedAt });
 }
 
 function readPrivateJSON(path: string): { value: unknown; info: Stats } | undefined {
@@ -143,7 +150,24 @@ function readRecord(dir: string, id: string): { run: RunRecord; info: Stats } | 
       // An unreadable verdict must not hide a valid v1 record.
     }
   }
-  return { run, info: entry.info };
+  return { run: { ...run, evidence: savedEvidence(dir, id, run.updatedAt) }, info: entry.info };
+}
+
+function savedEvidence(dir: string, id: string, updatedAt: number): RunRecord["evidence"] {
+  try {
+    const value = readPrivateJSON(join(dir, `${id}.evidence.json`))?.value;
+    if (!Check(Evidence, value) || value.updatedAt !== updatedAt || !Number.isSafeInteger(value.cursor) || value.cursor < 0) return;
+    let index = 0;
+    for (const segment of value.segments) {
+      if (segment.index <= index || segment.index > value.cursor || segment.offset < 0 ||
+          !Number.isSafeInteger(segment.offset)) return;
+      index = segment.index;
+    }
+    return { cursor: value.cursor, segments: value.segments, coverageGaps: value.coverageGaps };
+  } catch {
+    // An unreadable index cannot hide the v1 record or its retained logs.
+    return undefined;
+  }
 }
 
 function observedState(run: RunRecord): RunRecord {
@@ -192,10 +216,10 @@ export function pruneRunHistory(logDir: string, maxAgeMs: number): void {
   }
   for (const file of readdirSync(dir, { withFileTypes: true })) {
     if (!file.isFile()) continue;
-    const verdict = VERDICT_NAME.exec(file.name);
-    if (!verdict && !TEMP_NAME.test(file.name)) continue;
+    const sidecar = VERDICT_NAME.exec(file.name) ?? EVIDENCE_NAME.exec(file.name);
+    if (!sidecar && !TEMP_NAME.test(file.name)) continue;
     const path = join(dir, file.name);
-    if (verdict && lstatSync(join(dir, `${verdict[1]}.json`), { throwIfNoEntry: false })) continue;
+    if (sidecar && lstatSync(join(dir, `${sidecar[1]}.json`), { throwIfNoEntry: false })) continue;
     const info = lstatSync(path, { throwIfNoEntry: false });
     if (info?.isFile() && privateToUser(info) && info.mtimeMs < cutoff) removeIfPresent(path);
   }
@@ -221,7 +245,11 @@ export function runHistoryResult(logDir: string, query: HistoryQuery): { text: s
     run.gitHead && `HEAD ${run.gitHead}`, run.fingerprint && `fingerprint ${run.fingerprint}`,
     run.build?.logFile && `build log ${run.build.logFile}`,
     run.command && `command ${run.command.label} [sha256 ${run.command.sha256}] ${run.command.exitCode === undefined ? "outcome pending" : `exit ${run.command.exitCode}`}${run.command.timedOut ? " (timed out)" : run.command.cancelled ? " (cancelled)" : ""}`,
-    run.endReason, run.terminationReason, run.crashReport && `crash report ${run.crashReport}`, `log ${run.logFile}`,
+    run.endReason, run.terminationReason, run.crashReport && `crash report ${run.crashReport}`,
+    `logs ${(run.logFiles.length ? run.logFiles : [run.logFile]).join(", ")}`,
+    run.evidence && `saved cursor ${run.evidence.cursor}`,
+    !run.evidence?.coverageGaps || run.state !== "ended" ? "coverage unknown" : undefined,
+    run.evidence?.coverageGaps?.length ? `${run.evidence.coverageGaps.length} recorded bridge interruption(s)` : undefined,
   ].filter(Boolean).join(" · ")).join("\n");
   return { runs, text: text || `No matching run records. Older captures with only a .log file can be read by path in ${logDir}.` };
 }
@@ -247,6 +275,7 @@ export class RunHistory {
       return;
     }
     this.records.set(capture, { logDir, run });
+    capture.onLogSegments(() => this.update(capture));
     capture.onProcessExit(() => { if (!capture.stoppedByUser) this.update(capture, { state: "reconnecting" }); });
     capture.onExit(() => this.update(capture, { state: capture.stoppedByUser ? "ended" : "reconnecting" }));
   }
@@ -262,10 +291,11 @@ export class RunHistory {
     const next: RunRecord = { ...run, ...patch, state, running: state === "running", endReason,
       endedAt: run.endedAt ?? (state === "ended" ? Date.now() : undefined), appPid: status.appPid,
       exitCode: status.exitCode, signal: status.signal, logFiles: status.logFiles, relaunches: status.relaunches,
+      evidence: { cursor: status.cursor, segments: capture.logSegments.slice(-MAX_SAVED_SEGMENTS), coverageGaps: capture.coverageGaps },
       naturalExitAt: capture.naturalExitAt, crashReport: status.crashReport, terminationReason: status.terminationReason,
     };
     if (JSON.stringify(run) === JSON.stringify(next)) return;
-    const updated = { ...next, updatedAt: Date.now() };
+    const updated = { ...next, updatedAt: Math.max(Date.now(), run.updatedAt + 1) };
     try {
       writeRecord(logDir, updated, run);
       this.records.set(capture, { logDir, run: updated });

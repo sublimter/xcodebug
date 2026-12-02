@@ -16,12 +16,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 // the loader maps to the same module, so a fork-only name would tie this file to
 // one distribution of the engine.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_BUILD_TIMEOUT_SECONDS, parameters, parseCommandArgs, validateParameters, type ToolParams } from "./parameters.ts";
+import { parameters, parseCommandArgs, validateParameters, type ToolParams } from "./parameters.ts";
 import { Capture, DIAGNOSTIC_LINE, type LogLine } from "./capture.ts";
-import { clipBytes, formatEvidenceLines, formatLogLines, MAX_REPLY_BYTES } from "./log-output.ts";
+import { appendEvidenceNote, clipBytes, evidenceLocation, formatEvidenceLines, formatLogLines } from "./log-output.ts";
 import { checkRunEvidence, waitForEvidence } from "./log-wait.ts";
 import { runtimeVersion } from "./version.ts";
 import { commandIdentity, pruneRunHistory, RunHistory, runHistoryResult, type RunIdentity } from "./history.ts";
+import { readHistoricalLogs } from "./historical-logs.ts";
 import { describeDevices, diagnoseDevices, installedAppPath, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
 import { asRecord, asString, lastLines, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
 import { buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
@@ -305,14 +306,6 @@ function endedNote(capture: Capture): string {
 function whyEnded(capture: Capture): string {
   const last = capture.endReason ? undefined : lastWords(capture);
   return `${last ? ` · last line: "${last}"` : ""}${endedNote(capture)}`;
-}
-
-function appendEvidenceNote(text: string, note: string): string {
-  const remaining = MAX_REPLY_BYTES - Buffer.byteLength(text);
-  if (Buffer.byteLength(note) <= remaining) return text + note;
-  const marker = "\n[note truncated]";
-  if (remaining < Buffer.byteLength(marker)) return text;
-  return text + clipBytes(note, remaining - Buffer.byteLength(marker)) + marker;
 }
 
 function replyText(text: string, action?: string): string {
@@ -761,12 +754,12 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       const body = formatEvidenceLines(read.lines, false, capture.mode === "console");
       const omitted = read.total - body.shown;
       const header = `[xcodebug ${capture.mode}] ${capture.deviceLabel} · ${capture.bundleId} · ${body.shown} new line(s)${omitted > 0 ? ` (+${omitted} older dropped)` : ""} · cursor ${read.cursor}`;
-      const note = body.truncated ? `\nnote: output truncated; full evidence in log: ${capture.logFile}` : "";
+      const note = body.truncated ? `\nnote: output truncated; ${evidenceLocation(capture)}` : "";
       try {
         pi.sendMessage(
           {
             customType: CAPTURE_PREFIX,
-            content: `${clipBytes(header, 1024)}\n${body.text}${note}`,
+            content: appendEvidenceNote(`${clipBytes(header, 1024)}\n${body.text}`, note),
             // The model needs every line to analyse the run; the reader does not
             // need the firehose on screen. display:false keeps the content in
             // context and out of the transcript.
@@ -821,6 +814,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         if (capture.processExited || capture.naturalExitAt !== undefined || !isCurrentBridge(capture, launch, result)) return;
         if (pid !== undefined && pid !== replaced) {
           capture.appPid = pid;
+          capture.confirmCoverage();
           history.update(capture);
           return;
         }
@@ -1448,7 +1442,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       exitCode: result.code, timedOut: result.timedOut, cancelled: signal?.aborted === true };
     const elapsedS = Math.round(commandResult.durationMs / 1000);
     const continuous = target !== undefined && after?.running === true && !after.error && !target.processExited &&
-      !target.stoppedByUser && target.coverageSince === coverage && after.relaunches === relaunchesAtStart && after.pid === before?.pid;
+      !target.stoppedByUser && coverage !== Infinity && target.coverageSince === coverage &&
+      after.relaunches === relaunchesAtStart && after.pid === before?.pid;
 
     // Stopping is scoped to the targeted capture: a second app under debug
     // keeps streaming. Completion leaves the app running unless a concurrent
@@ -1711,7 +1706,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         cwd: projectRoot,
         // Several frames a second: repaint one line instead of emitting messages.
         onProgress: (text) => setRunPhase(text),
-        timeoutMs: (params.timeoutSeconds ?? DEFAULT_BUILD_TIMEOUT_SECONDS) * 1000,
+        onReminder: text => ctx.ui.notify(text, "warning"),
+        timeoutMs: (params.timeoutSeconds ?? 0) * 1000,
         signal,
       });
       Object.assign(resolved, { appPath: outcome.appPath, bundleId: outcome.bundleId });
@@ -1859,7 +1855,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           logDir: logDir(ctx),
           cwd: projectRoot,
           onProgress: (text) => setRunPhase(text),
-          timeoutMs: (params.timeoutSeconds ?? DEFAULT_BUILD_TIMEOUT_SECONDS) * 1000,
+          onReminder: text => ctx.ui.notify(text, "warning"),
+          timeoutMs: (params.timeoutSeconds ?? 0) * 1000,
           signal,
         });
         if (!build.ok) {
@@ -2167,20 +2164,27 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     }
 
     if (action === "logs") {
+      const options = {
+        since: params.since ?? 0, limit: params.limit ?? 200, grep: toFilter(params.grep, params.regex),
+        context: params.context, times: params.times, signal, jsonl: params.format === "jsonl",
+      };
+      if (params.captureId !== undefined && !state.captures.has(params.captureId)) {
+        const { run, text, historical, coverageUnknown, unavailableFiles, indexOrigin, ...formatted } =
+          await readHistoricalLogs(logDir(ctx), { ...options, captureId: params.captureId, device: params.device });
+        Object.assign(resolved, { captureId: run.captureId, device: run.device, deviceId: run.deviceId, udid: run.udid, bundleId: run.bundleId });
+        return {
+          content: [{ type: "text", text }],
+          details: { ...formatted, captureId: run.captureId, running: run.running, historical, coverageUnknown,
+            unavailableFiles, indexOrigin, logFile: run.logFile, format: params.format,
+            terminationReason: run.terminationReason, crashReport: run.crashReport },
+        };
+      }
       const capture = requireCapture(params.captureId, params.device);
       Object.assign(resolved, { captureId: capture.id, device: capture.deviceLabel, deviceId: capture.deviceId, bundleId: capture.bundleId });
-      const since = params.since ?? 0;
-      const jsonl = params.format === "jsonl";
-      const formatted = await formatLogLines(capture, {
-        since,
-        limit: params.limit ?? 200,
-        grep: toFilter(params.grep, params.regex),
-        context: params.context,
-        times: params.times,
-        signal,
-        jsonl,
-      });
+      const { jsonl } = options;
+      const formatted = await formatLogLines(capture, options);
       rememberCursor(capture, formatted.cursor);
+      history.update(capture);
       const companionId = state.companions.get(capture.id);
       const notes = [
         !capture.running && companionId ? `[this channel has ended; system-level logs continue in ${companionId} - pass captureId=${companionId}]` : "",
@@ -2192,8 +2196,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       return {
         content: [{ type: "text", text: formatted.text }],
         details: { captureId: capture.id, cursor: formatted.cursor, total: formatted.total, running: capture.running,
-          ...(jsonl ? { format: "jsonl", shown: formatted.shown, missing: formatted.missing, truncated: formatted.truncated,
-            logFile: capture.logFile, terminationReason: capture.terminationReason, crashReport: capture.crashReport, notes: notes || undefined } : {}) },
+          format: params.format, shown: formatted.shown, missing: formatted.missing, truncated: formatted.truncated,
+          logFile: capture.logFile, logFiles: capture.retainedLogFiles, terminationReason: capture.terminationReason,
+          crashReport: capture.crashReport, notes: notes || undefined },
       };
     }
 
@@ -2213,24 +2218,29 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         text = signal?.aborted ? `cancelled while waiting (cursor ${result.cursor})` : appendEvidenceNote(text, whyEnded(capture));
       }
       if (!result.cancelled && !signal?.aborted && result.missing === 0) rememberCursor(capture, result.cursor);
+      history.update(capture);
       return {
         content: [{ type: "text", text }],
         details: { captureId: capture.id, since, cursor: result.cursor, matched: result.matched, missing: result.missing,
           timedOut: result.timedOut, cancelled: result.cancelled || signal?.aborted === true,
-          assertion: params.absent ? "absent" : "present", terminationReason: capture.terminationReason, crashReport: capture.crashReport },
+          assertion: params.absent ? "absent" : "present", logFile: capture.logFile, logFiles: capture.retainedLogFiles,
+          terminationReason: capture.terminationReason, crashReport: capture.crashReport },
         isError: result.isError || signal?.aborted === true,
       };
     }
 
     if (action === "history") {
       const { text, runs } = runHistoryResult(logDir(ctx), params);
-      return { content: [{ type: "text", text }], details: { runs } };
+      return { content: [{ type: "text", text }], details: { runs: runs.map(({ evidence, ...run }) => ({
+        ...run, cursor: evidence?.cursor, coverageGaps: evidence?.coverageGaps,
+        coverageUnknown: !evidence?.coverageGaps || evidence.coverageGaps.length > 0 || run.state !== "ended",
+      })) } };
     }
 
     if (action === "export") {
       execution.phase = "export";
       const captureId = params.captureId!;
-      const exported = await exportDiagnostics(logDir(ctx), captureId, params.includeLogs === true, signal);
+      const exported = await exportDiagnostics(logDir(ctx), captureId, params.includeLogs === true, signal, state.captures);
       return { content: [{ type: "text", text: `Diagnostic bundle: ${exported.artifactPath} · ${exported.files.length} file(s)${exported.omitted.length ? ` · ${exported.omitted.length} omitted` : ""}` }],
         details: { ...exported, target: { captureId } } };
     }
@@ -2508,7 +2518,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     const scoped = params.captureId !== undefined || params.device !== undefined;
     let targets: Capture[] = [];
     try {
-      if (params.action === "logs" || params.action === "wait") requireCapture(params.captureId, params.device);
+      if (params.action === "wait" || (params.action === "logs" && (params.captureId === undefined || state.captures.has(params.captureId)))) {
+        requireCapture(params.captureId, params.device);
+      }
       if (params.action === "stop") {
         targets = params.captureId !== undefined ? [requireCapture(params.captureId, params.device)]
           : [...new Set([...state.captures.values(), ...captureStarts.values(), ...(activeOperation?.captures ?? [])])]
@@ -2580,6 +2592,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       "Use xcodebug instead of raw xcodebuild/devicectl when debugging on a physical iOS device; it keeps a cursor so xcodebug action=logs returns only new output.",
       "xcodebug action=launch restarts the app; use action=syslog when the app must keep running.",
       "Use xcodebug action=wait to block on an expected log line when verifying a feature end to end. With regex=true, match is a pattern, so one wait covers both outcomes: match=\"sync (done|failed)\".",
+      "Use history to find a saved captureId, then logs with that exact ID to read its retained files without starting a capture. Check missing, truncated and coverageUnknown before drawing conclusions.",
       "xcodebug action=changes reports whether a rebuild or pod install is pending without running either.",
       "After editing code mid-run, use xcodebug action=restart instead of a full launch: it replays the last launch's app, device, scheme, goal and command, and forces the rebuild.",
       "For an automated run, pass command=\"cd /repo && npm run test:xxx\" to launch: it builds, installs, launches, runs the command to completion, then stops the capture and returns the exit code plus the app-side cursor. Never poll the log for silence to decide a run is done.",
@@ -2653,11 +2666,13 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         const primary = asRecord(resultDetails.primary ?? resultDetails);
         goal = parsed.goal ?? (parsed.action === "restart" ? asString(asRecord(primary.previous).goal) : undefined);
         const { phase, target, requestedTarget, exitCode, timedOut, retryable, logFile, summary, diagnostics, code,
-          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing,
-          running, truncated, terminationReason, crashReport, buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = resultDetails;
+          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, runs,
+          historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
+          buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = resultDetails;
         details = { phase, target, requestedTarget, exitCode, timedOut, retryable, logFile, summary, diagnostics, code,
-          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing,
-          running, truncated, terminationReason, crashReport, buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded };
+          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, runs,
+          historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
+          buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded };
         cleanupPending = asRecord(result.details)?.cleanupPending === true || asRecord(asRecord(result.details)?.primary)?.cleanupPending === true;
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);

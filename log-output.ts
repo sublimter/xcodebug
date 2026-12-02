@@ -7,6 +7,8 @@ const MAX_CONTEXT = 20;
 const LINE_TRUNCATED = " … [line truncated]";
 const CLIPPED_LINE_BYTES = MAX_LINE_BYTES - Buffer.byteLength(LINE_TRUNCATED);
 
+export type LogSource = Pick<Capture, "mode" | "logFile" | "search"> & Partial<Pick<Capture, "read" | "retainedLogFiles">>;
+
 export function clock(at: number): string {
   const date = new Date(at);
   const pad = (n: number, width = 2): string => String(n).padStart(width, "0");
@@ -38,6 +40,19 @@ export function evidencePath(path: string): string {
   return `${clipBytes(path, 509)}…${suffix.subarray(start).toString("utf8")}`;
 }
 
+export function evidenceLocation(source: Pick<LogSource, "logFile" | "retainedLogFiles">): string {
+  const files = source.retainedLogFiles;
+  return files?.length ? `retained log files: ${files.map(evidencePath).join(", ")}` : `capture log base: ${evidencePath(source.logFile)}`;
+}
+
+export function appendEvidenceNote(text: string, note: string): string {
+  const remaining = MAX_REPLY_BYTES - Buffer.byteLength(text);
+  if (Buffer.byteLength(note) <= remaining) return text + note;
+  const marker = "\n[note truncated]";
+  if (remaining < Buffer.byteLength(marker)) return text;
+  return text + clipBytes(note, remaining - Buffer.byteLength(marker)) + marker;
+}
+
 export function formatEvidenceLines(lines: FoundLine[], times = false, consoleMode = false, required = new Set<number>(), jsonl = false): { text: string; truncated: boolean; shown: number } {
   const selected: FoundLine[] = [];
   const seen = new Set<number>();
@@ -65,8 +80,12 @@ export function formatEvidenceLines(lines: FoundLine[], times = false, consoleMo
     } else {
       const tag = consoleMode && line.stream === "out" ? "[devicectl] " : "";
       const raw = `${String(line.index).padStart(6, " ")} ${times ? clock(line.at) : ""}${tag}${line.text}`;
-      row = raw.length > MAX_LINE_BYTES || Buffer.byteLength(raw) > MAX_LINE_BYTES
-        ? `${clipBytes(raw, CLIPPED_LINE_BYTES)}${LINE_TRUNCATED}` : raw;
+      if (Buffer.byteLength(raw) > MAX_LINE_BYTES) {
+        row = `${clipBytes(raw, CLIPPED_LINE_BYTES)}${LINE_TRUNCATED}`;
+        truncated = true;
+      } else {
+        row = raw;
+      }
     }
     const size = Buffer.byteLength(row) + (kept.length > 0 ? 1 : 0);
     if (bytes + size > BODY_BYTES) {
@@ -91,7 +110,7 @@ export function evictedNote(read: { evicted: number; missing?: number }, logFile
   return `\nnote: ${parts.filter(Boolean).join("; ")}`;
 }
 
-async function withContext(capture: Capture, matches: FoundLine[], radius: number, since: number, cursor: number, signal?: AbortSignal) {
+async function withContext(capture: LogSource, matches: FoundLine[], radius: number, since: number, cursor: number, signal?: AbortSignal) {
   const ranges: Array<{ first: number; last: number }> = [];
   const add = (first: number, last: number): void => {
     if (first > last) return;
@@ -115,15 +134,17 @@ async function withContext(capture: Capture, matches: FoundLine[], radius: numbe
   };
 }
 
-export async function formatLogLines(capture: Capture, options: {
+export async function formatLogLines(capture: LogSource, options: {
   since: number; limit: number; grep?: string | RegExp; context?: number; times?: boolean; signal?: AbortSignal; jsonl?: boolean;
 }): Promise<{ text: string; cursor: number; total: number; shown: number; missing: number; truncated: boolean }> {
   const { since, limit, grep, signal, jsonl } = options;
   signal?.throwIfAborted();
-  const read = grep ? await capture.search({ since, limit, grep, signal }) : capture.read({ since, limit });
-  const total = grep ? read.total : read.total + read.evicted;
+  const memory = grep ? undefined : capture.read?.({ since, limit });
+  const read = memory ?? await capture.search({ since, limit, grep, signal });
+  const total = read.total + (memory?.evicted ?? 0);
   const missing = "missing" in read && typeof read.missing === "number" ? read.missing : read.evicted;
-  let note = evictedNote(read, capture.logFile);
+  let note = capture.read ? evictedNote(read, capture.logFile)
+    : missing ? `\nnote: ${missing} indexed line(s) are unavailable in the saved logs` : "";
   if (total === 0) {
     const what = grep ? `no line matching ${describeFilter(grep)}` : "no new lines";
     return { text: jsonl ? "" : `(${what} since ${since}; capture cursor is ${read.cursor})${note}`, cursor: read.cursor, total,
@@ -138,9 +159,9 @@ export async function formatLogLines(capture: Capture, options: {
   const header = context
     ? `${total} match(es) · ${body.shown} line(s) with context · cursor ${read.cursor}`
     : `${body.shown} line(s)${omitted > 0 ? ` (${omitted} older omitted)` : ""} · cursor ${read.cursor}`;
-  if (context?.omitted) note += `\nnote: older context omitted; full evidence in log: ${evidencePath(capture.logFile)}`;
-  else if (body.truncated) note += `\nnote: output truncated by byte budget; full evidence in log: ${evidencePath(capture.logFile)}`;
-  return { text: jsonl ? body.text : `${header}${body.text ? `\n${body.text}` : ""}${note}`, cursor: read.cursor, total,
+  if (context?.omitted) note += `\nnote: older context omitted; ${evidenceLocation(capture)}`;
+  else if (body.truncated) note += `\nnote: output truncated by byte budget; ${evidenceLocation(capture)}`;
+  return { text: jsonl ? body.text : appendEvidenceNote(`${header}${body.text ? `\n${body.text}` : ""}`, note), cursor: read.cursor, total,
     shown: body.shown, missing: Math.max(missing, context?.missing ?? 0),
     truncated: body.truncated || context?.omitted === true || read.lines.length < total };
 }

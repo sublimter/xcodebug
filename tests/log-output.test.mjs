@@ -16,9 +16,19 @@ test("log output bounds UTF-8 bytes and explicitly identifies truncated evidence
   const result = await formatLogLines(c, { since: 0, limit: 200 });
   assert.ok(Buffer.byteLength(result.text) <= MAX_REPLY_BYTES, Buffer.byteLength(result.text));
   assert.match(result.text, /truncated/);
-  assert.match(result.text, /log: /);
+  assert.match(result.text, /capture log base: /);
   assert.equal(result.cursor, 200);
   assert.doesNotMatch(result.text, /�/);
+});
+
+test("a single clipped text line marks the reply truncated and names the original log", async () => {
+  const c = capture();
+  c.pushLine("out", "汉😀".repeat(700));
+  const result = await formatLogLines(c, { since: 0, limit: 1 });
+  assert.equal(result.shown, 1);
+  assert.equal(result.truncated, true);
+  assert.match(result.text, /\[line truncated\]/);
+  assert.ok(result.text.includes(`capture log base: ${c.logFile}`));
 });
 
 test("context includes neighboring lines once, without relabeling them as matches", async () => {

@@ -192,3 +192,69 @@ test("a build timeout reports the effective budget instead of treating normal pr
   assert.match(outcome.summary, /build timed out \(budget 0\.05s; elapsed /);
   assert.match(await readFile(outcome.logFile, "utf8"), /build timeout budget: 0\.05s/);
 });
+
+test("an explicit one-hour build timeout emits no still-running reminder", { timeout: 5_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-build-deadline-"));
+  const oldPath = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = oldPath;
+    await rm(root, { recursive: true, force: true });
+  });
+  await writeFile(join(root, "xcodebuild"), "#!/bin/sh\nexec /bin/sleep 2\n", { mode: 0o755 });
+  process.env.PATH = `${root}:${oldPath}`;
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
+    schedule(callback, ms === 3_600_000 ? 30 : ms, ...args));
+  const reminders = [];
+  const outcome = await buildForDevice(
+    { scheme: "Probe", configuration: "Debug" },
+    { id: "test-device", name: "Test", state: "connected", physical: true },
+    { logDir: join(root, "logs"), cwd: root, timeoutMs: 3_600_000, onReminder: text => reminders.push(text) },
+  );
+  assert.equal(outcome.timedOut, true);
+  assert.match(outcome.summary, /build timed out \(budget 3600s/);
+  assert.deepEqual(reminders, []);
+  assert.doesNotMatch(await readFile(outcome.logFile, "utf8"), /reminder|still running/);
+});
+
+test("the one-hour reminder lets a default build finish", { timeout: 5_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-build-reminder-"));
+  const release = join(root, "continue");
+  const oldPath = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = oldPath;
+    await rm(root, { recursive: true, force: true });
+  });
+  await mkdir(join(root, "Probe.app"));
+  const settings = JSON.stringify([{ target: "Probe", buildSettings: {
+    PRODUCT_TYPE: "com.apple.product-type.application", PLATFORM_NAME: "iphoneos",
+    TARGET_BUILD_DIR: root, WRAPPER_NAME: "Probe.app", PRODUCT_BUNDLE_IDENTIFIER: "test.probe",
+  } }]);
+  await writeFile(join(root, "settings.json"), settings);
+  await writeFile(join(root, "xcodebuild"), `#!/bin/sh
+case " $* " in
+  *" -showBuildSettings "*) exec /bin/cat '${join(root, "settings.json")}' ;;
+esac
+while [ ! -f '${release}' ]; do /bin/sleep 0.01; done
+echo 'compiled after reminder'
+`, { mode: 0o755 });
+  process.env.PATH = `${root}:${oldPath}`;
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
+    schedule(callback, ms === 3_600_000 ? 25 : ms, ...args));
+  const reminders = [];
+  const outcome = await buildForDevice(
+    { scheme: "Probe", configuration: "Debug", project: join(root, "Probe.xcodeproj") },
+    { id: "test-device", udid: "test-udid", name: "Test", state: "connected", physical: true },
+    { logDir: join(root, "logs"), cwd: root, timeoutMs: 0, onReminder(text) {
+      reminders.push(text);
+      void writeFile(release, "");
+    } },
+  );
+  assert.equal(reminders.length, 1);
+  assert.match(reminders[0], /one hour.*still running/);
+  assert.equal(outcome.ok, true, outcome.summary);
+  assert.match(outcome.summary, /one hour/);
+  assert.match(await readFile(outcome.logFile, "utf8"), /one hour[\s\S]*compiled after reminder/);
+  assert.doesNotMatch(outcome.summary, /still running/);
+});

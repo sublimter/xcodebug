@@ -10,6 +10,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { asString, lastLines, runCommand, timestamp } from "./exec.ts";
 import { appBuildSettings } from "./project.ts";
 import { BuildProgressTracker, formatProgress } from "./progress.ts";
+import { BUILD_REMINDER_SECONDS } from "./parameters.ts";
 import type { DeviceInfo } from "./devices.ts";
 
 export interface BuildTarget {
@@ -134,6 +135,7 @@ export async function buildForDevice(
     signal?: AbortSignal;
     /** Called at most a few times a second while the build runs. */
     onProgress?: (text: string) => void;
+    onReminder?: (text: string) => void;
   },
 ): Promise<BuildOutcome> {
   const started = Date.now();
@@ -146,7 +148,10 @@ export async function buildForDevice(
   const diagnostics = { stdout: new BuildDiagnostics(), stderr: new BuildDiagnostics() };
   const onProgress = options.onProgress;
   let progressTimer: ReturnType<typeof setTimeout> | undefined;
-  const result = await runCommand("xcodebuild", args, {
+  const reminder = "Build has run for one hour and is still running. Use xcodebug stop to cancel it.";
+  let reminded = false;
+  const showProgress = () => onProgress?.(`${formatProgress(tracker.snapshot())}${reminded ? " · over one hour" : ""}`);
+  const building = runCommand("xcodebuild", args, {
     cwd: options.cwd,
     timeoutMs: options.timeoutMs,
     maxBytes: 12_000_000,
@@ -157,16 +162,30 @@ export async function buildForDevice(
       tracker.update(stream, chunk);
       progressTimer ??= setTimeout(() => {
         progressTimer = undefined;
-        onProgress(formatProgress(tracker.snapshot()));
+        showProgress();
       }, 500);
     },
-  }).finally(() => clearTimeout(progressTimer));
+  });
+  const reminderMs = BUILD_REMINDER_SECONDS * 1000;
+  const reminderTimer = options.timeoutMs > 0 && options.timeoutMs <= reminderMs ? undefined : setTimeout(() => {
+    if (options.signal?.aborted) return;
+    reminded = true;
+    showProgress();
+    options.onReminder?.(reminder);
+  }, reminderMs);
+  reminderTimer?.unref();
+  const result = await building.finally(() => {
+    clearTimeout(progressTimer);
+    clearTimeout(reminderTimer);
+  });
   // Say so when the cap cut the head: a log that silently starts mid-build reads
   // like a truncated file the user has to explain away.
   const dropped = result.truncated
     ? "[xcodebug] output exceeded the size cap; the beginning was dropped and this log keeps the tail.\n\n"
     : "";
-  await writeFile(logFile, `$ xcodebuild ${args.join(" ")}\n[xcodebug] build timeout budget: ${options.timeoutMs / 1000}s\n\n${dropped}${result.stdout}\n${result.stderr}`);
+  const budget = options.timeoutMs > 0 ? `${options.timeoutMs / 1000}s` : "none (one-hour reminder)";
+  const reminderNote = reminded ? "\nnote: a reminder was issued after one hour of building" : "";
+  await writeFile(logFile, `$ xcodebuild ${args.join(" ")}\n[xcodebug] build timeout budget: ${budget}${reminderNote}\n\n${dropped}${result.stdout}\n${result.stderr}`);
 
   const durationMs = Date.now() - started;
   if (result.code !== 0) {
@@ -193,7 +212,7 @@ export async function buildForDevice(
       exitCode: result.code,
       timedOut: result.timedOut,
       durationMs,
-      summary: `${reason}\n${detail}`,
+      summary: `${reason}\n${detail}${reminderNote}`,
     };
   }
   onProgress?.("build · locating App product");
@@ -231,12 +250,12 @@ export async function buildForDevice(
       ok: true, appPath, executable: executable ?? asString(values.EXECUTABLE_NAME),
       exitCode: result.code, timedOut: false,
       bundleId: bundleId ?? asString(values.PRODUCT_BUNDLE_IDENTIFIER), logFile, durationMs,
-      summary: `build succeeded in ${(durationMs / 1000).toFixed(1)}s\napp: ${appPath}`,
+      summary: `build succeeded in ${(durationMs / 1000).toFixed(1)}s\napp: ${appPath}${reminderNote}`,
     };
   } catch (error) {
     options.onProgress?.(formatProgress(tracker.finish("failed")));
     return { ok: false, logFile, durationMs, exitCode: settings.code, timedOut: settings.timedOut,
-      summary: `Cannot resolve the built iOS app: ${(error as Error).message}` };
+      summary: `Cannot resolve the built iOS app: ${(error as Error).message}${reminderNote}` };
   }
 }
 

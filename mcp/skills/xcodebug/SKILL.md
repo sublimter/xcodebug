@@ -122,8 +122,9 @@ Both explicit invocation and a matching natural-language request can use this sk
   `since=0` only to replay; an older match is not evidence of a new event.
   `absent=true` asserts absence only over complete coverage. An incomplete
   interval is inconclusive, not a pass. `logs grep=... context=2` includes neighbors.
-- Use `history` to find a previous capture's log paths and run identity; it
-  cannot restore that capture in the current session.
+- Use `history` to find a previous run, then `logs captureId=<saved-id>` to read
+  its retained logs. Check `missing`, `truncated`, and `coverageUnknown` before
+  drawing conclusions. Retained-file numbering on legacy runs requires `since=0`.
 - A filtered read (`logs grep=...`, `wait`) also searches the log files for lines
   memory has dropped, and a `note:` line in the reply says what it covered. If
   the note says some lines were not searched, say so instead of "not logged".
@@ -152,6 +153,9 @@ Both explicit invocation and a matching natural-language request can use this sk
   or restart cancelled work after incomplete cleanup. Cancellation does not roll
   back pod install; later ordinary work waits for owned resources to settle.
   Do not restart stopped or cancelled work unless the user requests it.
+- A build continues by default after its one-hour reminder. An explicit
+  `timeoutSeconds` bounds the build stage. The MCP client's whole-request
+  timeout can also cancel a build.
 - Report the operation's result, relevant log evidence, capture ID/cursor or log
   path when returned, and whether capture remains active. Do not invent device
   activity, successful builds, or test outcomes.

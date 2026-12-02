@@ -62,10 +62,10 @@ exec /bin/sleep 60
   assert.equal(captures.filter(capture => ended.includes(capture.id)).length, 10);
   assert.ok(captures.some(capture => capture.id === running && capture.running));
   assert.ok(captures.some(capture => capture.id === reconnecting));
-  const evicted = await call({ action: "logs", captureId: ended[0] });
-  assert.equal(evicted.isError, true);
-  assert.equal(evicted.details.phase, "logs");
-  assert.match(evicted.content[0].text, /Unknown capture/);
+  const evicted = await ok({ action: "logs", captureId: ended[0], format: "jsonl", grep: "ready" });
+  assert.equal(evicted.details.historical, true);
+  assert.equal(evicted.details.indexOrigin, "capture");
+  assert.equal(JSON.parse(evicted.content[0].text).text, "ready");
   assert.match((await ok({ action: "logs", captureId: ended.at(-1) })).content[0].text, /ready/);
   await writeFile(marker, "");
   const deadline = Date.now() + 6_000;
@@ -144,8 +144,6 @@ esac
           else pendingWrites.push(callback);
         },
       });
-      // Capture tracks successfully opened writers; this controlled sink has no fd.
-      queueMicrotask(() => writer.emit("open", 123));
       return writer;
     };
     syncBuiltinESMExports();

@@ -143,10 +143,10 @@ new session. For manual setup, check the skill link and MCP registration
 separately. A `Called xcodebug.xcodebug` line records a tool call; it is not a
 command to type.
 
-Live captures, cursors and the last launch belong to one server process. Stay
-in the same client session for `launch` → `logs`/`wait` → `restart`/`stop`.
-`history` can look up earlier runs stored under the same log directory, but it
-does not restore a live capture or cursor in another client.
+Live captures and the last launch belong to one server process. Stay in the same
+client session for `wait`, `restart`, and `stop`. To read an earlier run from
+the same log directory, find its ID with `history`, then pass it to
+`logs captureId=<id>`.
 
 ## Structured action results
 
@@ -177,13 +177,38 @@ Use `logs format=jsonl` to receive one JSON object per captured line with
 empty result has no rows. `cursor`, `shown`, `missing`, and `truncated` are
 returned in the result metadata. `grep`, `context`, `limit`, and `since` work
 with either output format.
+`logFiles` lists the relevant retained files in order. `logFile` is the stable
+capture base path. A clipped line can reside in a rotated file.
+
+Saved reads also return `historical`, `indexOrigin`, and `coverageUnknown`.
+Indexed runs preserve capture indices and report unavailable indexed lines in
+`missing`. `coverageGaps` describes observed bridge interruptions, where device
+output could be missed without ever receiving a line index. A reconnect gap
+remains open until the bridge reports a successful connection or, for a console
+capture, the app instance is verified again. An older index without interruption
+metadata has unknown continuity.
+`since` is exclusive: a query starting at the recovery cursor does not include
+the preceding gap.
+Older runs without an index use retained-file numbering (`indexOrigin=retained`)
+and require `since=0`. An interrupted or in-progress saved run may have output
+after its last saved cursor. Disk logs carry timestamps and text, so `stream`
+may be absent. Check `missing`, `coverageUnknown`, and `truncated` before
+interpreting an empty or partial reply.
 
 Use `export captureId=<id>` to create a private local `.tar.gz` from the
-recorded run and its companion channel. The default contains a manifest with
-run states, timings, and verdicts. `includeLogs=true` adds available raw capture,
-build, and crash files referenced by the run, subject to the 160 MiB cap. The
-manifest records files omitted from the export. Raw files can contain sensitive
-data. The bundle stays on the execution host and is never attached to feedback.
+recorded run and its companion channel. The default contains a manifest with run states, timings,
+and verdicts. `includeLogs=true` adds available raw capture, build, and crash
+files subject to the 160 MiB cap. A live capture owned by this server pins its
+retained file handles before waiting for queued writes, so rotation during the
+wait cannot replace the evidence selected by the snapshot. The manifest still
+reports any unavailable or incomplete ranges. Capture continues while the files
+are copied and compressed. Each indexed channel's manifest entry lists the
+copied files, their actual line ranges and byte offsets, and missing ranges
+through the cursor. Export waits up to two seconds for queued capture writes.
+If writes remain pending or a source cannot be read, the manifest reports the
+omission and the bundle retains other readable evidence.
+Raw files can contain sensitive data.
+The bundle stays on the execution host and is never attached to feedback.
 Completed bundles follow the 30-day log retention policy.
 
 ## MCP logs and display
@@ -317,15 +342,18 @@ tell you to restart the client even when the package version did not change.
 |---|---|
 | Automatic scheme list and iOS app probing | 120 seconds per Xcode query |
 | CocoaPods installation | 900 seconds |
-| Build | 3600 seconds |
+| Build | One-hour reminder, no default deadline |
 
-`timeoutSeconds` overrides these budgets per invocation, not for the whole launch.
+`xcodebuild` continues after the reminder. Pass `timeoutSeconds` to set a hard
+per-stage deadline, or use bare `stop` to cancel an in-progress build.
+An explicit build deadline of one hour or less suppresses the reminder.
 The maximum is `2147483.647` seconds, matching Node's timer limit.
 Pod install runs before compilation with a separate clock. Other stages, including
 post-build product lookup and automatic app installation, have independent limits.
 MCP client timeouts and promotion of long calls to background tasks are separate
 from these backend deadlines. A background launch is pending until its original
 task returns a capture ID; it is not evidence that log capture has started.
+For the Codex Marketplace client limit, see [long builds in Codex](README.md#long-builds-in-codex).
 
 A build-timeout reply reports the effective budget and elapsed build time; its log
 header also records the build budget. Build logs store stdout followed by stderr,
@@ -800,8 +828,9 @@ xcodebug action=await command="cd /repo && npm run test:weather"
 
 ### Reading logs from a cursor
 
-Every `logs` read returns a cursor: the latest absolute line index in that
-capture. Pass it as `since` to exclude lines at or before that index. Reads
+Every live `logs` read returns the latest absolute line index as its cursor.
+Indexed saved reads return the last saved cursor. Pass it as `since` to exclude
+lines at or before that index. Reads
 return the newest matching lines up to `limit`; if the response says older
 lines were omitted, advancing to its cursor skips those lines too.
 
@@ -820,8 +849,8 @@ Each capture retains at most 20k lines and 4 MiB of text in memory (counted as
 UTF-16 bytes, excluding object overhead). A line larger than that text budget
 is written to disk and delivered to live subscribers but not retained for
 `logs`. The session keeps the most recent 10 ended captures; active captures
-and captures reconnecting after a bridge failure are not evicted. Older capture
-IDs leave `logs`/`status`, while their retained disk segments remain available.
+and captures reconnecting after a bridge failure are kept. Evicted capture IDs
+remain readable with `logs captureId=<id>` while their run record is retained.
 
 A busy app fills that buffer in seconds, so a filtered read does not stop at it.
 `logs grep=...` and `wait` also search for lines missing from memory, including
@@ -852,8 +881,8 @@ cancellation, a disconnected bridge or an ended capture cannot prove absence.
 
 `history` reads private JSON records under `<agentDir>/logs/xcodebug/runs/`.
 Filter by exact `captureId`, `device` (name or ID), or `bundleId`; default limit
-is 20, maximum 100. Records link primary and companion captures to the log
-paths, device, Git HEAD, build fingerprint and build provenance when known.
+is 20, maximum 100. Records link primary and companion captures to ordered log
+paths, saved cursors, device, Git HEAD, build fingerprint and provenance when known.
 A bound command contributes a short label, SHA-256 and exit outcome. New clients
 also read its verdict from a companion file. When that file is unreadable, the
 v1 run record remains available to `history` and `export`. Finished records are

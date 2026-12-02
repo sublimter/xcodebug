@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createReadStream } from "node:fs";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { addAbortSignal, PassThrough, Writable } from "node:stream";
-import { mkdtemp, open, readdir, rm, stat } from "node:fs/promises";
+import { mkdtemp, open, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Capture } from "../capture.ts";
+import { exportDiagnostics } from "../diagnostic-export.ts";
+import { readHistoricalLogs } from "../historical-logs.ts";
+import { formatLogLines } from "../log-output.ts";
+import { RunHistory } from "../history.ts";
 
 function capture(options = {}) {
   return new Capture({
@@ -55,32 +59,24 @@ function holdLaunchResultRead(t, dir) {
   return { reading, release };
 }
 
-function holdLogWrites(t, path) {
-  fs.writeFileSync(path, "");
-  let held = true;
-  let release;
-  const sink = new Writable({
-    write(chunk, _encoding, callback) {
-      const append = () => {
-        try {
-          fs.appendFileSync(path, chunk);
-          callback();
-        } catch (error) {
-          callback(error);
-        }
-      };
-      if (held) release = () => { held = false; append(); };
-      else append();
-    },
-  });
-  t.mock.method(fs, "createWriteStream", () => sink);
+function interceptLogWrites(t, path, write) {
+  const createWriter = fs.createWriteStream;
+  t.mock.method(fs, "createWriteStream", (file, options) => createWriter(file, file === path
+    ? { ...options, fs: { open: fs.open, close: fs.close, write } } : options));
   syncBuiltinESMExports();
-  t.after(() => {
-    sink.destroy();
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+}
+
+function holdLogWrites(t, path, after = 0) {
+  let release;
+  let held = true;
+  const resume = () => { held = false; release?.(); release = undefined; };
+  interceptLogWrites(t, path, (...args) => {
+    if (held && args[3] > 0 && after-- <= 0) release = () => fs.write(...args);
+    else fs.write(...args);
   });
-  return () => release();
+  t.after(resume);
+  return resume;
 }
 
 const producer = String.raw`
@@ -224,6 +220,154 @@ test("an already-aborted search rejects even when all lines are in memory", asyn
   c.pushLine("out", "MATCH");
   const reason = new Error("already cancelled");
   await assert.rejects(c.search({ grep: "MATCH", signal: AbortSignal.abort(reason) }), error => error === reason);
+});
+
+test("diagnostic messages stay one indexed disk row", { timeout: 10_000 }, async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  c.pushDiagnostic("first line\nsecond line");
+  const snapshot = await c.snapshotLogFiles();
+  await snapshot.close();
+  assert.equal(c.status().cursor, 1);
+  const text = await fs.promises.readFile(c.logFile, "utf8");
+  assert.equal(text.trim().split("\n").length, 1);
+  assert.match(text, /first line\\nsecond line/);
+});
+
+test("a replaced reconnect file cannot satisfy old indexed evidence", { timeout: 30_000 }, async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  c.pushLine("out", "OLD_MARKER");
+  const first = await c.snapshotLogFiles();
+  await first.close();
+  c.restartBridge();
+  assert.equal(await c.waitForExit(5_000), true);
+  await fs.promises.rename(c.logFile, join(dir, "old.log"));
+  await writeFile(c.logFile, "2026-01-01T00:00:00.000Z FOREIGN_MARKER\n");
+  c.resetForReconnect();
+  await c.start();
+  for (let i = 0; i < 20_000; i++) c.pushLine("out", `new ${i}`);
+  const found = await c.search({ grep: /OLD_MARKER|FOREIGN_MARKER/ });
+  assert.deepEqual(found.lines, []);
+  assert.equal(found.missing, 1);
+});
+
+test("live disk search rejects a replaced file before reconnect", async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  c.pushLine("out", "OLD_MARKER");
+  for (let i = 0; i < 20_000; i++) c.pushLine("out", `new ${i}`);
+  await (await c.snapshotLogFiles()).close();
+  await fs.promises.rename(c.logFile, join(dir, "old.log"));
+  await writeFile(c.logFile, "2026-01-01T00:00:00.000Z FOREIGN_MARKER\n");
+  const found = await c.search({ grep: /OLD_MARKER|FOREIGN_MARKER/ });
+  assert.deepEqual(found.lines, []);
+  assert.equal(found.missing, 1);
+});
+
+for (const appendDiagnostic of [false, true]) {
+  test(`reconnect preserves a written prefix after a partial write (diagnostic=${appendDiagnostic})`, async t => {
+    const dir = await directory(t);
+    const c = capture({ logDir: dir, args: ["-e", "setInterval(() => {}, 1000)"] });
+    t.after(async () => { c.stop(false); await c.waitForExit(5_000); });
+    const history = new RunHistory(86_400_000);
+    history.begin(c, dir, { projectRoot: dir });
+    interceptLogWrites(t, c.logFile, (fd, buffer, offset, length, position, callback) => {
+      if (!buffer.includes("LOST")) return fs.write(fd, buffer, offset, length, position, callback);
+      fs.write(fd, buffer, offset, 12, position, error => callback(error ?? new Error("partial write")));
+    });
+    await c.start();
+    c.pushLine("out", "KEPT");
+    await (await c.snapshotLogFiles()).close();
+    c.pushLine("out", "LOST");
+    c.restartBridge();
+    assert.equal(await c.waitForExit(5_000), true);
+    if (appendDiagnostic) c.pushDiagnostic("between bridges");
+    c.resetForReconnect();
+    await c.start();
+    c.pushLine("out", "FRESH");
+    c.stop(false);
+    assert.equal(await c.waitForExit(5_000), true);
+    const saved = await readHistoricalLogs(dir, { captureId: c.id, since: 0, limit: 10, jsonl: true });
+    const rows = saved.text.split("\n").map(JSON.parse);
+    assert.equal(saved.missing, 1);
+    assert.deepEqual(rows.filter(row => /KEPT|FRESH/.test(row.text)).map(row => [row.index, row.text]),
+      [[1, "KEPT"], [appendDiagnostic ? 4 : 3, "FRESH"]]);
+    const result = await exportDiagnostics(dir, c.id, true);
+    const manifest = JSON.parse(execFileSync("tar", ["-xOzf", result.artifactPath, "manifest.json"], { encoding: "utf8" }));
+    assert.deepEqual(manifest.runs[0].missingRanges, [{ first: 2, last: 2 }]);
+  });
+}
+
+test("an unobserved reconnect remains outside continuous coverage", { timeout: 10_000 }, async t => {
+  const dir = await directory(t);
+  const c = capture({ mode: "syslog", logDir: dir, args: ["-e", "setInterval(() => {}, 1000)"] });
+  t.after(async () => { c.stop(false); await c.waitForExit(5_000); });
+  await c.start();
+  c.restartBridge();
+  assert.equal(await c.waitForExit(5_000), true);
+  c.resetForReconnect();
+  await c.start();
+  assert.equal(c.coverageSince, Infinity);
+  assert.equal(c.coverageGaps.at(-1).resumedAt, undefined);
+  c.pushLine("out", "[connected:test]");
+  assert.notEqual(c.coverageSince, Infinity);
+  assert.ok(c.coverageGaps.at(-1).resumedAt !== undefined);
+});
+
+test("an active snapshot gives up on a blocked log writer", { timeout: 10_000 }, async t => {
+  const dir = await directory(t);
+  const path = join(dir, "blocked.log");
+  const release = holdLogWrites(t, path, 1);
+  const c = capture({ logDir: dir, logFile: path, args: ["-e", "setInterval(() => {}, 1000)"] });
+  t.after(async () => { c.stop(false); await c.waitForExit(5_000); });
+  await c.start();
+  c.pushLine("out", "written prefix");
+  await (await c.snapshotLogFiles()).close();
+  c.pushLine("out", "blocked row");
+  const started = Date.now();
+  const snapshot = await c.snapshotLogFiles();
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 3_500, `snapshot took ${elapsed}ms`);
+  assert.ok(snapshot.omitted.some(reason => reason.includes("did not drain")));
+  assert.equal(snapshot.files.length, 1);
+  assert.match(fs.readFileSync(snapshot.files[0].fd, "utf8"), /written prefix\n$/);
+  assert.equal(snapshot.files[0].size, Buffer.byteLength(await fs.promises.readFile(path)));
+  await snapshot.close();
+  release();
+});
+
+test("archive keeps build evidence when a capture source has a read error", { timeout: 10_000 }, async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  const build = join(dir, "build-fixture.log");
+  await writeFile(build, "build evidence\n");
+  const history = new RunHistory(86_400_000);
+  history.begin(c, dir, { projectRoot: dir, build: { source: "built", appPath: "/Probe.app", logFile: build } });
+  c.pushLine("out", "lost row");
+  c.stop(false);
+  assert.equal(await c.waitForExit(5_000), true);
+  history.stop(c, "capture stopped");
+  const openFile = fs.promises.open;
+  t.mock.method(fs.promises, "open", async (path, ...args) => {
+    const handle = await openFile(path, ...args);
+    if (String(path) === c.logFile) {
+      handle.createReadStream = () => {
+        const reader = new PassThrough();
+        setImmediate(() => reader.destroy(Object.assign(new Error("read failed"), { code: "EIO" })));
+        return reader;
+      };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const result = await exportDiagnostics(dir, c.id, true);
+  const extract = name => execFileSync("tar", ["-xOzf", result.artifactPath, name], { encoding: "utf8" });
+  const manifest = JSON.parse(extract("manifest.json"));
+  assert.deepEqual(manifest.runs[0].missingRanges, [{ first: 1, last: 1 }]);
+  assert.ok(manifest.omitted.some(file => file.reason === "source log could not be read"));
+  assert.equal(extract(manifest.files.find(file => file.startsWith("build-"))), "build evidence\n");
 });
 
 test("a stop during start's mkdir prevents opening a writer or spawning a bridge", { timeout: 10_000 }, async t => {
@@ -820,6 +964,125 @@ test("overwriting a snapshot segment retries the disk search with current indice
   const found = await c.search({ grep: "MARKER" });
   assert.deepEqual(found.lines, []);
   assert.deepEqual([found.cursor, found.total, found.evicted, found.missing], [20_004, 0, 4, 4]);
+});
+
+test("active export keeps every pinned segment when capture rotates during the copy", { timeout: 10_000 }, async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  const history = new RunHistory(86_400_000);
+  history.begin(c, dir, { projectRoot: dir });
+  c.pushLine("out", "base before rotation");
+  for (const text of ["segment one", "segment two"]) {
+    c.fileBytes = 50 * 1024 * 1024;
+    c.pushLine("out", text);
+  }
+  const createWriter = fs.createWriteStream;
+  let wrapped = false;
+  t.mock.method(fs, "createWriteStream", (path, options) => {
+    if (!wrapped && String(path).includes("/files/")) {
+      wrapped = true;
+      c.fileBytes = 50 * 1024 * 1024;
+      c.pushLine("out", "base after snapshot");
+    }
+    return createWriter(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const result = await exportDiagnostics(dir, c.id, true, undefined, new Map([[c.id, c]]));
+  const extract = name => execFileSync("tar", ["-xOzf", result.artifactPath, name], { encoding: "utf8" });
+  const manifest = JSON.parse(extract("manifest.json"));
+  assert.deepEqual(manifest.omitted, []);
+  assert.equal(manifest.runs[0].cursor, 3);
+  assert.deepEqual(manifest.runs[0].missingRanges, []);
+  assert.deepEqual(manifest.runs[0].logFiles.flatMap(file => file.ranges.map(range => [range.first, range.last])), [[1, 1], [2, 2], [3, 3]]);
+  const logs = manifest.files.filter(name => name.startsWith("console-")).map(extract).join("");
+  assert.match(logs, /base before rotation[\s\S]*segment one[\s\S]*segment two/);
+  assert.doesNotMatch(logs, /base after snapshot/);
+  assert.equal((await c.search({ since: 3 })).lines[0].text, "base after snapshot");
+});
+
+test("active export keeps a segment rotated while its writer drains", { timeout: 10_000 }, async t => {
+  const dir = await directory(t);
+  const path = join(dir, "console-rotate-during-snapshot.log");
+  const release = holdLogWrites(t, path, 1);
+  const c = capture({ logDir: dir, logFile: path, args: ["-e", "setInterval(() => {}, 1000)"] });
+  t.after(async () => { release(); c.stop(false); await c.waitForExit(5_000); });
+  const history = new RunHistory(86_400_000);
+  history.begin(c, dir, { projectRoot: dir });
+  await c.start();
+  c.pushLine("out", "written prefix");
+  await (await c.snapshotLogFiles()).close();
+  c.pushLine("out", "blocked row");
+  const snapshot = c.snapshotLogFiles.bind(c);
+  t.mock.method(c, "snapshotLogFiles", signal => {
+    const draining = snapshot(signal);
+    for (let i = 0; i < 3; i++) {
+      c.fileBytes = 50 * 1024 * 1024;
+      c.pushLine("out", `after snapshot ${i}`);
+    }
+    release();
+    return draining;
+  });
+  const result = await exportDiagnostics(dir, c.id, true, undefined, new Map([[c.id, c]]));
+  const extract = name => execFileSync("tar", ["-xOzf", result.artifactPath, name], { encoding: "utf8" });
+  const manifest = JSON.parse(extract("manifest.json"));
+  assert.deepEqual(manifest.runs[0].missingRanges, []);
+  const log = extract(manifest.files.find(file => file.startsWith("console-")));
+  assert.match(log, /written prefix\n.*blocked row\n$/);
+});
+
+test("export after rotation accounts for overwritten and unavailable files", { timeout: 10_000 }, async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  const build = join(dir, "build-fixture.log");
+  await writeFile(build, "build retained\n");
+  const history = new RunHistory(86_400_000);
+  history.begin(c, dir, { projectRoot: dir, build: { source: "built", appPath: "/Probe.app", logFile: build } });
+  c.pushLine("out", "overwritten");
+  await (await c.snapshotLogFiles()).close();
+  for (const text of ["removed", "long " + "x".repeat(5_000), "kept"]) {
+    c.fileBytes = 50 * 1024 * 1024;
+    c.pushLine("out", text);
+  }
+  await (await c.snapshotLogFiles()).close();
+  const clipped = await formatLogLines(c, { since: 0, limit: 1, grep: "long" });
+  assert.equal(clipped.truncated, true);
+  assert.ok(clipped.text.includes(`${c.logFile}.2`));
+  await rm(`${c.logFile}.1`);
+
+  for (const captures of [new Map([[c.id, c]]), undefined]) {
+    const result = await exportDiagnostics(dir, c.id, true, undefined, captures);
+    const extract = file => execFileSync("tar", ["-xOzf", result.artifactPath, file], { encoding: "utf8" });
+    const manifest = JSON.parse(extract("manifest.json"));
+    const [run] = manifest.runs;
+    assert.equal(run.cursor, 4);
+    assert.deepEqual(run.missingRanges, [{ first: 1, last: 2 }]);
+    assert.deepEqual(run.logFiles.flatMap(file => file.ranges), [
+      { first: 3, last: 3, offset: 0 }, { first: 4, last: 4, offset: 0 },
+    ]);
+    assert.equal(run.logFiles[0].unindexedBytes, 0);
+    assert.ok(manifest.omitted.some(file => file.reason.includes("unavailable")));
+    assert.match(extract(run.logFiles[0].file), /long x/);
+    assert.match(extract(run.logFiles[1].file), /kept/);
+    assert.match(extract(manifest.files.find(file => file.startsWith("build-"))), /build retained/);
+  }
+
+  const filesOpened = [];
+  const openFile = fs.promises.open;
+  t.mock.method(fs.promises, "open", (path, ...args) => {
+    filesOpened.push(String(path));
+    return openFile(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const last = await readHistoricalLogs(dir, { captureId: c.id, since: 3, limit: 5 });
+  assert.match(last.text, /kept/);
+  assert.deepEqual(filesOpened, [c.logFile]);
+  filesOpened.length = 0;
+  const empty = await readHistoricalLogs(dir, { captureId: c.id, since: 4, limit: 5, jsonl: true });
+  assert.equal(empty.text, "");
+  assert.equal(empty.cursor, 4);
+  assert.deepEqual(filesOpened, []);
 });
 
 test("a blocked log sink pauses the producer and drains without losing the final lines", { timeout: 30_000 }, async t => {

@@ -180,8 +180,8 @@ test("a syslog disconnect stays visible after reattachment, and a new interval c
   assert.equal(await c.waitForExit(3000), true);
   c.resetForReconnect();
   await c.start();
+  c.pushLine("out", "[connected:d]");
   const boundary = c.status().cursor;
-  c.pushLine("out", "after gap");
   gate.release();
   const interrupted = await waiting;
   assert.equal(interrupted.isError, true);
@@ -192,6 +192,19 @@ test("a syslog disconnect stays visible after reattachment, and a new interval c
   const fresh = await wait(c, { since: boundary, absent: true, timeoutMs: 20 });
   assert.equal(fresh.isError, false);
   assert.match(fresh.text, /no matching line observed/);
+});
+
+test("syslog disconnect invalidates absence without a bridge exit", async t => {
+  const c = await bridge(t);
+  const waiting = wait(c, { absent: true, timeoutMs: 30 });
+  c.pushLine("out", "[disconnected:d]");
+  const disconnected = c.status().cursor;
+  assert.equal(c.running, true);
+  assert.match((await waiting).text, /inconclusive/);
+  assert.equal((await wait(c, { since: disconnected, absent: true, timeoutMs: 20 })).isError, true);
+  c.pushLine("out", "[connected:d]");
+  assert.equal((await wait(c, { since: disconnected, absent: true, timeoutMs: 20 })).isError, true);
+  assert.equal((await wait(c, { since: c.status().cursor, absent: true, timeoutMs: 20 })).isError, false);
 });
 
 test("a positive wait reads the final matching output while an exited bridge is draining", async t => {
