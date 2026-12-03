@@ -1,10 +1,33 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { runCommand, withCommandSignal } from "../exec.ts";
+import { prepareLogDirectory, runCommand, withCommandSignal } from "../exec.ts";
+
+test("log preparation protects an existing directory without changing its parent or retained files", async t => {
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-log-permissions-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await chmod(root, 0o755);
+  const logs = join(root, "logs");
+  await mkdir(logs, { mode: 0o755 });
+  await chmod(logs, 0o755);
+  const oldLog = join(logs, "build-previous.log");
+  await writeFile(oldLog, "retained evidence", { mode: 0o644 });
+
+  await prepareLogDirectory(logs);
+  assert.equal((await stat(logs)).mode & 0o777, 0o700);
+  assert.equal((await stat(root)).mode & 0o777, 0o755);
+  assert.equal(await readFile(oldLog, "utf8"), "retained evidence");
+  await prepareLogDirectory(join(root, "new-logs"));
+  assert.equal((await stat(join(root, "new-logs"))).mode & 0o777, 0o700);
+
+  const link = join(root, "linked-logs");
+  await symlink(root, link);
+  await assert.rejects(prepareLogDirectory(link), /ELOOP|ENOTDIR/);
+  assert.equal((await stat(root)).mode & 0o777, 0o755);
+});
 
 const CHILD = `const fs = require("node:fs");
 process.on("SIGINT", () => { fs.writeFileSync(process.argv[2], "interrupted"); process.exit(0); });

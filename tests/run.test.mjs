@@ -328,10 +328,18 @@ test("standalone CLI builds from cwd and installs the resulting app on the same 
   assert.equal(await s.count("installs"), 1);
   assert.equal(await s.count("launches"), 0);
 
+  await rm(join(s.root, "fail-build"));
+  await s.flag("fail-install");
+  const refused = cli("--device", "test-device");
+  assert.equal(refused.status, 1, refused.error?.message ?? refused.stdout);
+  assert.match(refused.stderr, /fixture install refused/);
+  assert.equal(await s.count("installs"), 2);
+  assert.equal(await s.count("launches"), 0);
+
   const invalid = cli("--workspace", "One.xcworkspace", "--project", "Two.xcodeproj");
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /Choose either --workspace or --project/);
-  assert.equal(await s.count("builds"), 2);
+  assert.equal(await s.count("builds"), 3);
 });
 
 test("native command results retain failures without waking an unsolicited model turn", { timeout: 30_000 }, async t => {

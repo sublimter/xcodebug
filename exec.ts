@@ -6,7 +6,22 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
+import { constants } from "node:fs";
+import { mkdir, open } from "node:fs/promises";
 export const MAX_COMMAND_TIMEOUT_MS = 2_147_483_647;
+
+/** Restrict the log directory, including one created by an earlier version. */
+export async function prepareLogDirectory(path: string): Promise<void> {
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  const directory = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const info = await directory.stat();
+    if (process.getuid && info.uid !== process.getuid()) throw new Error(`Log directory is not owned by the current user: ${path}`);
+    await directory.chmod(0o700);
+  } finally {
+    await directory.close();
+  }
+}
 
 export interface CommandResult {
   stdout: string;

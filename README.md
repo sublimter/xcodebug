@@ -73,6 +73,9 @@ Use `xcodebug --scheme MyApp --device "My iPhone"` to select a target explicitly
 `xcodebug --help` lists the available options. The command prints the build and
 install results and saves build logs under `~/.xcodebug/cli/logs/xcodebug/`.
 Set `XCODEBUG_AGENT_DIR` to use `<directory>/logs/xcodebug/` instead.
+Build and pod-install logs use owner-only file permissions. Preparing a run
+also restricts an existing log directory to its owner. The final `logs/xcodebug`
+directory must be owned by the current user and must be a directory without a symbolic link.
 
 ## pi/omp extension
 

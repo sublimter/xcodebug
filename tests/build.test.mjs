@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { BuildDiagnostics, buildForDevice } from "../xcode.ts";
 
@@ -169,6 +169,38 @@ test("a failed build reports its errors, not the build commands its output ends 
   assert.ok(lines.includes("\tSwiftCompile normal arm64 (in target 'Probe-product' from project 'Probe')"));
   assert.doesNotMatch(outcome.summary, /filler|CompileC/);
   assert.match(await readFile(outcome.logFile, "utf8"), /filler 199/, "the log still holds the whole build");
+  assert.equal((await stat(dirname(outcome.logFile))).mode & 0o777, 0o700);
+  assert.equal((await stat(outcome.logFile)).mode & 0o777, 0o600);
+});
+
+test("scheme separators cannot move build logs or permission changes outside the log directory", async t => {
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-build-log-path-"));
+  const bin = join(root, "bin");
+  const logs = join(root, "logs");
+  const outside = join(root, "outside");
+  await mkdir(bin);
+  await mkdir(outside);
+  await chmod(outside, 0o755);
+  await writeFile(join(bin, "xcodebuild"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${root}/argv'\nexit 65\n`, { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath}`;
+  t.after(async () => {
+    process.env.PATH = previousPath;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const scheme = "../../../outside/Probe\\Name";
+  const result = await buildForDevice(
+    { scheme, configuration: "Debug" },
+    { id: "test-device", name: "Test", state: "connected", physical: true },
+    { logDir: logs, cwd: root, timeoutMs: 5_000 },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(dirname(result.logFile), logs);
+  assert.equal((await stat(outside)).mode & 0o777, 0o755);
+  assert.equal((await stat(logs)).mode & 0o777, 0o700);
+  assert.equal((await stat(result.logFile)).mode & 0o777, 0o600);
+  assert.ok((await readFile(join(root, "argv"), "utf8")).split("\n").includes(scheme));
 });
 
 test("a build timeout reports the effective budget instead of treating normal progress as a compiler error", { timeout: 5_000 }, async t => {

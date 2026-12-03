@@ -8,9 +8,9 @@
  * Pod membership is derived from the repo's own podspecs (`source_files`
  * globs), so it follows whatever layout the podspec declares.
  */
-import { lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
-import { runCommand } from "./exec.ts";
+import { prepareLogDirectory, runCommand } from "./exec.ts";
 import { swiftPMInputs } from "./project.ts";
 
 const SOURCE_EXTENSIONS = new Set([
@@ -501,6 +501,7 @@ export async function runPodInstall(
   options: { timeoutMs: number; signal?: AbortSignal; logFile: string },
 ): Promise<PodInstallOutcome> {
   const started = Date.now();
+  await prepareLogDirectory(dirname(options.logFile));
   const result = await runCommand("pod", ["install", "--no-repo-update"], {
     cwd: podfileDir,
     timeoutMs: options.timeoutMs,
@@ -512,10 +513,7 @@ export async function runPodInstall(
     ? "[xcodebug] output exceeded the size cap; the beginning was dropped and this log keeps the tail.\n\n"
     : "";
   const output = `$ pod install --no-repo-update (cwd ${podfileDir})\n\n${dropped}${result.stdout}\n${result.stderr}`;
-  // The log directory is created lazily by whatever wrote a log first; pod
-  // install can be the very first thing a run does, so ensure it here.
-  await mkdir(dirname(options.logFile), { recursive: true });
-  await writeFile(options.logFile, output);
+  await writeFile(options.logFile, output, { mode: 0o600 });
   const ok = result.code === 0;
   return {
     ok,

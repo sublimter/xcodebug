@@ -1,10 +1,31 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { detectChanges, directorySignature } from "../changes.ts";
+import { detectChanges, directorySignature, runPodInstall } from "../changes.ts";
+
+test("a failed pod install preserves diagnostics in a private log before any build", async t => {
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-pod-log-"));
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  await writeFile(join(bin, "pod"), "#!/bin/sh\nprintf 'pod diagnostic\\n'\nexit 19\n", { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath}`;
+  t.after(async () => {
+    process.env.PATH = previousPath;
+    await rm(root, { recursive: true, force: true });
+  });
+  const logs = join(root, "logs");
+  const logFile = join(logs, "pod-install.log");
+  const result = await runPodInstall(root, { logFile, timeoutMs: 5_000 });
+  assert.equal(result.ok, false);
+  assert.equal(result.exitCode, 19);
+  assert.match(await readFile(logFile, "utf8"), /pod diagnostic/);
+  assert.equal((await stat(logs)).mode & 0o777, 0o700);
+  assert.equal((await stat(logFile)).mode & 0o777, 0o600);
+});
 
 // A fingerprint is path, time and size, so every rewrite here changes the size.
 async function repository(t) {

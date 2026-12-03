@@ -5,9 +5,9 @@
  * bridges the app's stdout/stderr and, with OS_ACTIVITY_DT_MODE=YES, its
  * os_log output as well. No jailbreak and no debugger attach are involved.
  */
-import { mkdir, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { asString, lastLines, runCommand, timestamp } from "./exec.ts";
+import { asString, lastLines, prepareLogDirectory, runCommand, timestamp } from "./exec.ts";
 import { appBuildSettings } from "./project.ts";
 import { BuildProgressTracker, formatProgress } from "./progress.ts";
 import { BUILD_REMINDER_SECONDS } from "./parameters.ts";
@@ -139,8 +139,8 @@ export async function buildForDevice(
   },
 ): Promise<BuildOutcome> {
   const started = Date.now();
-  const logFile = join(options.logDir, `build-${target.scheme}-${timestamp()}.log`);
-  await mkdir(dirname(logFile), { recursive: true });
+  const logFile = join(options.logDir, `build-${target.scheme.replace(/[\\/]/g, "_")}-${timestamp()}.log`);
+  await prepareLogDirectory(dirname(logFile));
 
   const args = [...targetFlags(target), "-destination", destination(device), "build"];
   const tracker = new BuildProgressTracker();
@@ -185,7 +185,7 @@ export async function buildForDevice(
     : "";
   const budget = options.timeoutMs > 0 ? `${options.timeoutMs / 1000}s` : "none (one-hour reminder)";
   const reminderNote = reminded ? "\nnote: a reminder was issued after one hour of building" : "";
-  await writeFile(logFile, `$ xcodebuild ${args.join(" ")}\n[xcodebug] build timeout budget: ${budget}${reminderNote}\n\n${dropped}${result.stdout}\n${result.stderr}`);
+  await writeFile(logFile, `$ xcodebuild ${args.join(" ")}\n[xcodebug] build timeout budget: ${budget}${reminderNote}\n\n${dropped}${result.stdout}\n${result.stderr}`, { mode: 0o600 });
 
   const durationMs = Date.now() - started;
   if (result.code !== 0) {
