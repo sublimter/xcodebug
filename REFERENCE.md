@@ -3,6 +3,46 @@
 For client setup and migration, see the [installation guide](README.md). For
 examples of running a test and reading its logs, see the [practical guide](GUIDE.md).
 
+## Standalone CLI
+
+The terminal command `xcodebug` builds and installs from the current iOS project
+directory on macOS. It requires Bun on `PATH` and a physical device connected over
+USB. Install with `npm install -g xcodebug@1.2.8` or, from a source checkout,
+`npm install -g .`. The command uses `.xcodebug.json` defaults and the same target
+discovery as the agent's build action. Each invocation runs a build and installs
+its product on the device selected for that build.
+
+Build products stay in the selected Xcode DerivedData directory until installation.
+Another build can replace the same `.app` during this interval, so a successful
+CLI exit can correspond to the other build's product. Run build-and-install
+workflows sharing that output directory sequentially, including those started
+from agent sessions or Xcode. To keep build outputs separate, configure distinct
+`derivedDataPath` locations in `.xcodebug.json`.
+
+| Option | Effect |
+|---|---|
+| `--device <name-or-id>` | Select the device by name, hardware UDID or CoreDevice ID. |
+| `--scheme <name>` | Select the Xcode scheme. |
+| `--workspace <path>` | Select an `.xcworkspace`, with a relative path based on the current directory. |
+| `--project <path>` | Select an `.xcodeproj`. Supply one of `--workspace` and `--project`. |
+| `--configuration <name>` | Override the configured build configuration, which defaults to Debug. |
+| `--help`, `-h` | Print usage and exit. |
+
+The CLI prints build and install results and exits after installation. Open the
+installed app on the device when ready. Use the client's in-session xcodebug
+entry point for app launch, capture and AI log analysis. The `action=...` examples
+in this reference describe agent tool calls.
+
+Ctrl-C sends SIGINT to cancel the active operation and clean up its subprocesses.
+Exit codes are `0` for successful installation or help, `1` for failure, `130`
+for SIGINT and `143` for SIGTERM.
+
+Build and pod-install logs use `0600` permissions under
+`~/.xcodebug/cli/logs/xcodebug/`. `XCODEBUG_AGENT_DIR` overrides the base directory,
+giving `<directory>/logs/xcodebug/`. Preparing a run restricts the final log
+directory to `0700`. It must be owned by the current user and must be a directory
+without a symbolic link. See [terminal examples](GUIDE.md#terminal-build-and-install).
+
 ## Host availability
 
 Availability is checked on the xcodebug execution host, not the client. Shared

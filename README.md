@@ -2,9 +2,9 @@
 
 ## Overview
 
-Drive a **physical iOS device** from the agent session: build/install/launch with
-Xcode, then read the app's console output (stdout/stderr + os_log) inside the
-session.
+Build and install an app on a **physical iOS device** from the terminal. In an
+agent session, also launch the app and read its console output
+(stdout/stderr + os_log).
 
 No jailbreak, no LLDB attach, no paid account. It uses the tooling Xcode itself
 ships with:
@@ -19,11 +19,12 @@ ships with:
 `devicectl --console` needs the app to be launched *by* it, so `launch` restarts
 the app. `syslog` attaches to an already-running process instead.
 
-| Client | Recommended installation | In-session entry point |
+| Client | Recommended installation | Entry point |
 |---|---|---|
 | [pi/omp extension](#piomp-extension) | Native package | `/xcodebug` |
 | [Claude Code](#claude-code) | Marketplace plugin | `/xcodebug:xcodebug` |
 | [Codex](#codex) | Marketplace plugin | `xcodebug:xcodebug` in the `$` picker |
+| [Terminal](#standalone-cli) | npm package | `xcodebug` |
 
 Follow the installation steps for your client. Claude Code and Codex fetch the
 plugin from GitHub through Marketplace. Put [Bun](https://bun.sh) on the client's
@@ -57,25 +58,36 @@ See [host availability](REFERENCE.md#host-availability) for action coverage.
 
 ## Standalone CLI
 
-Run this in the xcodebug checkout with Bun on `PATH`.
+For a build and install while your agent and the Xcode GUI are closed, install
+the npm package with Bun on `PATH`. Connect a physical iOS device over USB before
+running the project command.
 
 ```bash
-npm install -g .
+npm install -g xcodebug@1.2.8
+cd /path/to/ios-project
+xcodebug
 ```
 
-Connect a physical iOS device over USB. In the iOS project directory, run
-`xcodebug` in your terminal. It uses the project's configuration and target
-discovery, builds the app, installs it on the selected device, and exits. Your
-agent and the Xcode GUI can stay closed. Open the installed app on the device
-when ready. The CLI does not launch the app or start a console capture.
+The command reads `.xcodebug.json` when available and discovers the project
+target and device from the current directory.
+It builds the app, installs it on the selected device, and exits. Each invocation
+runs a build, with Xcode reusing existing build products where possible. Open the
+installed app on the device when ready. For AI log debugging, use your client's
+in-session xcodebug entry point to launch or attach a capture.
+
+To install your own checkout, run `npm install -g .` from the xcodebug repository.
 
 Use `xcodebug --scheme MyApp --device "My iPhone"` to select a target explicitly.
 `xcodebug --help` lists the available options. The command prints the build and
 install results and saves build logs under `~/.xcodebug/cli/logs/xcodebug/`.
+Press Ctrl-C to cancel an active build or install. Exit codes are `0` for a
+successful install, `1` for failure, `130` for SIGINT and `143` for SIGTERM.
 Set `XCODEBUG_AGENT_DIR` to use `<directory>/logs/xcodebug/` instead.
 Build and pod-install logs use owner-only file permissions. Preparing a run
 also restricts an existing log directory to its owner. The final `logs/xcodebug`
 directory must be owned by the current user and must be a directory without a symbolic link.
+See the [terminal examples](GUIDE.md#terminal-build-and-install) and
+[CLI options and shared build output guidance](REFERENCE.md#standalone-cli).
 
 ## pi/omp extension
 

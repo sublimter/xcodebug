@@ -12,6 +12,26 @@ A bare in-session invocation launches the app. Use `status` to inspect an existi
 capture without launching. For terminal builds and installs, see the
 [standalone CLI](README.md#standalone-cli).
 
+### Terminal build and install
+
+Use the terminal CLI when you want to install a development build with your
+agent and the Xcode GUI closed. Put Bun on `PATH`, install xcodebug, connect the
+iPhone over USB, and run from the iOS project directory.
+
+```bash
+npm install -g xcodebug@1.2.8
+cd /path/to/ios-project
+xcodebug
+xcodebug --workspace MyApp.xcworkspace --scheme MyApp --device "My iPhone"
+```
+
+The command applies `.xcodebug.json` settings and automatic target discovery.
+Each invocation builds and installs, then exits. It prints the results and build
+log path. Press Ctrl-C to cancel the current operation. Open the installed app on
+the phone when ready. For an AI log analysis session, use the client entry points
+below to launch or attach a capture. See the
+[CLI options, exit codes and shared build output guidance](REFERENCE.md#standalone-cli).
+
 ### Non-macOS execution hosts
 
 Keep shared configurations installed. Native interactive sessions warn once when
