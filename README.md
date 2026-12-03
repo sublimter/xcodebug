@@ -42,10 +42,10 @@ for configuration, actions, and log retention.
 | `idevicesyslog` from libimobiledevice | optional; only `syslog` and the dual-channel safety net |
 | Git | Git-backed Marketplace downloads and project change detection |
 | CocoaPods | optional; only projects with a `Podfile` |
-| Bun | only for the MCP clients (Claude Code, Codex); pi runs the extension itself |
+| Bun | standalone CLI and MCP server |
 | GitHub CLI (`gh`) | only for `feedback`; authenticate with `gh auth login --hostname github.com` |
 
-`xcodebug action=doctor` reports the Xcode toolchain, capture tools, active
+The agent tool's `action=doctor` reports the Xcode toolchain, capture tools, active
 configuration, log directory, loaded package version, source path and source digest.
 
 Shared configurations can stay installed on Linux/Windows. Xcode/device actions
@@ -54,6 +54,25 @@ local controls remain available. The execution host's OS is checked, not the
 client's OS. Commands require `/bin/sh`; Windows returns `unsupported_shell`.
 An explicit `stop` still completes cleanup before rejecting its appended command.
 See [host availability](REFERENCE.md#host-availability) for action coverage.
+
+## Standalone CLI
+
+Run this in the xcodebug checkout with Bun on `PATH`.
+
+```bash
+npm install -g .
+```
+
+Connect a physical iOS device over USB. In the iOS project directory, run
+`xcodebug` in your terminal. It uses the project's configuration and target
+discovery, builds the app, installs it on the selected device, and exits. Your
+agent and the Xcode GUI can stay closed. Open the installed app on the device
+when ready. The CLI does not launch the app or start a console capture.
+
+Use `xcodebug --scheme MyApp --device "My iPhone"` to select a target explicitly.
+`xcodebug --help` lists the available options. The command prints the build and
+install results and saves build logs under `~/.xcodebug/cli/logs/xcodebug/`.
+Set `XCODEBUG_AGENT_DIR` to use `<directory>/logs/xcodebug/` instead.
 
 ## pi/omp extension
 
@@ -78,9 +97,11 @@ The MCP adapter accepts only `off`; Claude Code and Codex use `logs`/`wait`.
 
 Native slash-command results stay in the transcript and UI. Failed commands are queued for the next user turn and do not wake the model, including malformed arguments, preflight failures, and runtime failures. A command that completes successfully starts an analysis turn so its result can be interpreted. `push=wake` explicitly starts a turn for a valid parsed request, including when that request later fails during preflight or runtime. Malformed arguments cannot establish push intent and always remain queued.
 
-A device console is a firehose; the push carries at most 80 lines per tick and
-reports how many older lines it dropped. Combine it with `match` to keep it
-useful, e.g. `xcodebug action=launch match=MySDK push=wake`.
+Each push carries at most 80 lines and reports how many were omitted from that
+batch. Use `match` to narrow the pushed lines, for example with
+`xcodebug action=launch match=MySDK push=wake`. To recover retained evidence
+omitted by a push, query `logs` with the same capture ID and an earlier cursor.
+A filtered query can also search retained files for lines evicted from memory.
 
 Native pi/omp needs only the extension, not this skill or an MCP connection.
 Both hosts register `extensions: ["./index.ts"]`; `pi.skills: []` disables pi's

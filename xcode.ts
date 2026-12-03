@@ -260,7 +260,7 @@ export async function buildForDevice(
 }
 
 export async function installApp(
-  device: DeviceInfo,
+  device: Pick<DeviceInfo, "id">,
   appPath: string,
   options: { timeoutMs: number; signal?: AbortSignal },
 ): Promise<{ ok: boolean; message: string; exitCode: number; timedOut: boolean }> {

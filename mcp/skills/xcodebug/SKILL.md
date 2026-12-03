@@ -49,8 +49,9 @@ Both explicit invocation and a matching natural-language request can use this sk
 - For an explicit action, call the selected tool with that action and the supplied
   parameters immediately. Do not replace execution with instructions for the user.
 - Accept `action [key=value ...]`, `action=... [key=value ...]`, or a JSON parameter
-  object. Actions: `doctor`, `devices`, `changes`, `build`, `install`, `launch`,
-  `syslog`, `logs`, `wait`, `history`, `status`, `stop`, `terminate`, `restart`, `await`, `feedback`.
+  object. Actions: `doctor`, `devices`, `changes`, `build`, `buildStatus`, `install`,
+  `launch`, `syslog`, `logs`, `wait`, `history`, `status`, `stop`, `terminate`,
+  `restart`, `await`, `export`, `feedback`.
   Native registered command text uses action/key=value syntax; pass JSON objects
   as structured tool/MCP arguments, not stringified native command text.
 - Use the live tool schema for parameter names and types. Preserve quoted strings,
@@ -99,7 +100,7 @@ Both explicit invocation and a matching natural-language request can use this sk
 | `doctor` | `{"action":"doctor"}` |
 | `launch scheme=MyApp device="My iPhone"` | `{"action":"launch","scheme":"MyApp","device":"My iPhone"}` |
 | `logs captureId=console-123 since=42 limit=100 grep="Weather Sync"` | `{"action":"logs","captureId":"console-123","since":42,"limit":100,"grep":"Weather Sync"}` |
-| `wait match="sync complete" timeoutSeconds=30` | `{"action":"wait","match":"sync complete","timeoutSeconds":30}` |
+| `wait captureId=console-123 since=42 match="sync complete" timeoutSeconds=30` | `{"action":"wait","captureId":"console-123","since":42,"match":"sync complete","timeoutSeconds":30}` |
 | `history limit=5` | `{"action":"history","limit":5}` |
 | `stop captureId=console-123 keepApp=true` | `{"action":"stop","captureId":"console-123","keepApp":true}` |
 | `restart` | `{"action":"restart"}` |
@@ -113,15 +114,16 @@ Both explicit invocation and a matching natural-language request can use this sk
   command, or wait with no capture yet. It leaves the app running by default;
   `terminate` explicitly terminates it. `restart` reuses this server's last launch
   and forces a rebuild; a saved `command` runs again.
-- Track `captureId` and the returned cursor **per capture**. Pass that cursor as
-  `since` on the next incremental read; never reuse another capture's cursor.
-  `logs` returns the newest matching lines up to `limit` and advances to the
-  latest capture cursor, so omitted or evicted lines will not reappear merely
-  by advancing `since`. Report omissions instead of claiming a lossless stream.
-- `wait` resumes from the last query cursor unless `since` is explicit. Use
-  `since=0` only to replay; an older match is not evidence of a new event.
-  `absent=true` asserts absence only over complete coverage. An incomplete
-  interval is inconclusive, not a pass. `logs grep=... context=2` includes neighbors.
+- Track the returned cursor **per capture ID**, including the syslog companion.
+  Pass that ID and its cursor as `since` on the next incremental read.
+  Omitting `since` from `logs` replays retained lines from 0. A bounded reply
+  can advance past omitted lines. To inspect them, query again from the
+  earlier cursor with a relevant `grep` or read the retained files.
+- Pass `since` explicitly to `wait` when testing a particular interval.
+  Without it, `wait` uses the capture's saved query cursor or starts at 0.
+  Use `since=0` to replay. Treat earlier matches as backlog evidence.
+  `absent=true` asserts absence only over complete coverage. Report an
+  incomplete interval as inconclusive.
 - Use `history` to find a previous run, then `logs captureId=<saved-id>` to read
   its retained logs. Check `missing`, `truncated`, and `coverageUnknown` before
   drawing conclusions. Retained-file numbering on legacy runs requires `since=0`.
@@ -133,6 +135,9 @@ Both explicit invocation and a matching natural-language request can use this sk
 - A filtered read (`logs grep=...`, `wait`) also searches the log files for lines
   memory has dropped, and a `note:` line in the reply says what it covered. If
   the note says some lines were not searched, say so instead of "not logged".
+- For `export` with `includeLogs=true`, check each channel's manifest ranges
+  and gap metadata. A live snapshot has `coverageUnknown=true` even if the
+  archive contains every indexed line through the snapshot cursor.
 - Use bounded `wait` for an expected line. With `regex=true`, `match` and `grep`
   are regular expressions, so one `wait` covers both outcomes of a step:
   `match="sync (done|failed)"`. An empty read or quiet log is not proof

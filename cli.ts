@@ -1,0 +1,88 @@
+#!/usr/bin/env bun
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import xcodebug from "./index.ts";
+import { asRecord, asString } from "./exec.ts";
+import { installApp } from "./xcode.ts";
+
+async function main(signal: AbortSignal): Promise<number> {
+  const { values: { help, ...selection } } = parseArgs({
+    options: {
+      help: { type: "boolean", short: "h" },
+      device: { type: "string" },
+      scheme: { type: "string" },
+      workspace: { type: "string" },
+      project: { type: "string" },
+      configuration: { type: "string" },
+    },
+  });
+  if (help) {
+    console.log("Usage: xcodebug [--device DEVICE] [--scheme SCHEME] [--workspace PATH | --project PATH] [--configuration NAME]");
+    console.log("Build and install from the current directory on a physical iOS device.");
+    return 0;
+  }
+  for (const [key, value] of Object.entries(selection)) {
+    if (!value?.trim()) throw new Error(`--${key} requires a non-empty value.`);
+  }
+  if (selection.workspace && selection.project) throw new Error("Choose either --workspace or --project.");
+
+  let execute: ToolDefinition["execute"] | undefined;
+  const host: Pick<ExtensionAPI, "registerTool" | "registerCommand" | "on"> = {
+    registerTool(tool) { execute = tool.execute as ToolDefinition["execute"]; },
+    registerCommand() {},
+    on() { return () => {}; },
+  };
+  xcodebug(host as ExtensionAPI);
+  const runTool = execute;
+  if (!runTool) throw new Error("xcodebug did not register its tool.");
+
+  const ctx = {
+    cwd: process.cwd(),
+    agentDir: process.env.XCODEBUG_AGENT_DIR ?? join(homedir(), ".xcodebug", "cli"),
+    hasUI: false,
+    ui: { notify() { console.error("Build is still running. Press Ctrl-C to cancel."); } },
+  } as unknown as ExtensionToolContext;
+  console.log("xcodebug: building for a physical iOS device…");
+  const build = await runTool("cli-build", { action: "build", ...selection }, signal, undefined, ctx);
+  signal.throwIfAborted();
+  const buildOutput = build.content.flatMap(item => item.type === "text" ? [item.text] : []).join("\n");
+  if (build.isError) {
+    console.error(buildOutput);
+    return 1;
+  }
+  console.log(buildOutput);
+  const target = asRecord(asRecord(build.details).target);
+  const appPath = asString(target.appPath);
+  const deviceId = asString(target.deviceId);
+  if (!appPath || !deviceId) throw new Error("The build did not provide the app path and device required for installation.");
+
+  // Use the build's CoreDevice ID directly. A friendly-name lookup could select
+  // a different phone if devices are unplugged during the build.
+  const install = await installApp({ id: deviceId }, appPath, { timeoutMs: 180_000, signal });
+  signal.throwIfAborted();
+  const installOutput = [install.message, `device: ${asString(target.device) ?? deviceId}`].join("\n");
+  (install.ok ? console.log : console.error)(installOutput);
+  return install.ok ? 0 : 1;
+}
+
+const cancellation = new AbortController();
+let cancelledExitCode = 0;
+const cancel = (code: number): void => {
+  cancelledExitCode ||= code;
+  cancellation.abort(new Error("Operation cancelled."));
+};
+const interrupt = () => cancel(130);
+const terminate = () => cancel(143);
+process.on("SIGINT", interrupt);
+process.on("SIGTERM", terminate);
+try {
+  process.exitCode = await main(cancellation.signal);
+} catch (error) {
+  console.error(`xcodebug: ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = cancelledExitCode || 1;
+} finally {
+  process.off("SIGINT", interrupt);
+  process.off("SIGTERM", terminate);
+}

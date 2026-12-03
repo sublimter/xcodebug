@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { getEventListeners } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -7,11 +7,12 @@ import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import xcodebug from "../index.ts";
 import { pullCrashReport } from "../devices.ts";
 import { readHistoricalLogs } from "../historical-logs.ts";
-import { mockPlatform } from "./platform-host.mjs";
+import { mockPlatform, platformPreload } from "./platform-host.mjs";
 
 const DEVICE = { identifier: "test-device", properties: {
   hardware: { udid: "test-udid", reality: "physical" },
@@ -65,7 +66,7 @@ async function session(t) {
     fi
     printf '%s\\n' '${JSON.stringify({ result: { devices: [DEVICE] } })}' ;;
   *" device install app "*)
-    echo installed >> "$root/installs"
+    printf '%s\\n' "$*" >> "$root/installs"
     if [ -f "$root/fail-install" ]; then echo 'fixture install refused' >&2; exit 19; fi
     if [ -f "$root/hold-install" ]; then
       echo $$ > "$root/install.pid"
@@ -200,6 +201,7 @@ esac`);
       TARGET_BUILD_DIR: join(root, "out"), WRAPPER_NAME: "Probe.app", PRODUCT_BUNDLE_IDENTIFIER: "test.probe" } }])}' ;;
   *)
     /bin/pwd -P >> "$root/builds"
+    if [ -f "$root/fail-build" ]; then echo 'fixture build failed' >&2; exit 65; fi
     if [ -f "$root/hold-build" ]; then
       echo $$ > "$root/build.pid"
       printf "CompileC probe.o (in target 'Probe' from project 'Probe')\\n"
@@ -290,6 +292,47 @@ exec /bin/sleep 120`);
     prebuilt: { device: "test-device", appPath: app, bundleId: "test.probe" },
   };
 }
+
+test("standalone CLI builds from cwd and installs the resulting app on the same device", { timeout: 30_000 }, async t => {
+  const s = await session(t);
+  const project = join(s.repo, "Probe App.xcodeproj");
+  await mkdir(project);
+  await writeFile(join(s.repo, ".xcodebug.json"), JSON.stringify({ project: "Probe App.xcodeproj", scheme: "Probe" }));
+
+  const cli = (...args) => spawnSync(process.execPath, [
+    "--import", platformPreload, fileURLToPath(new URL("../cli.ts", import.meta.url)), ...args,
+  ], {
+    cwd: s.repo,
+    env: { ...process.env, XCODEBUG_TEST_PLATFORM: "darwin", XCODEBUG_AGENT_DIR: s.context.agentDir },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+
+  const result = cli();
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  assert.match(result.stdout, /build succeeded/);
+  assert.match(result.stdout, /installed/);
+  assert.match(result.stdout, /device: Test/);
+  assert.ok(result.stdout.includes(s.app));
+  assert.equal(await s.count("builds"), 1);
+  const installArgs = await readFile(join(s.root, "installs"), "utf8");
+  assert.equal(installArgs.trim(), `devicectl device install app --device test-device ${s.app}`);
+  assert.equal(await s.count("device-queries"), 1);
+  assert.equal(await s.count("launches"), 0);
+
+  await s.flag("fail-build");
+  const failed = cli("--device", "test-device");
+  assert.equal(failed.status, 1, failed.error?.message ?? failed.stdout);
+  assert.match(failed.stderr, /fixture build failed/);
+  assert.match(failed.stderr, /log: .*build-/);
+  assert.equal(await s.count("installs"), 1);
+  assert.equal(await s.count("launches"), 0);
+
+  const invalid = cli("--workspace", "One.xcworkspace", "--project", "Two.xcodeproj");
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /Choose either --workspace or --project/);
+  assert.equal(await s.count("builds"), 2);
+});
 
 test("native command results retain failures without waking an unsolicited model turn", { timeout: 30_000 }, async t => {
   const s = await session(t);

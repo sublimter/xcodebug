@@ -5,10 +5,12 @@
 Follow the [installation guide](README.md) for your client. The
 [reference](REFERENCE.md) covers settings and actions.
 
-Examples below use pi/omp's `/xcodebug` syntax. Use the same action and arguments
-with the entry point for [pi/omp](#piomp-extension), [Claude Code](#claude-code),
-or [Codex](#codex). A bare invocation launches the app. Use `status` to inspect
-an existing capture without launching.
+Examples below use pi/omp's `/xcodebug` syntax and `xcodebug action=...`
+tool-call notation. Use the same action and arguments with the agent entry point
+for [pi/omp](#piomp-extension), [Claude Code](#claude-code), or [Codex](#codex).
+A bare in-session invocation launches the app. Use `status` to inspect an existing
+capture without launching. For terminal builds and installs, see the
+[standalone CLI](README.md#standalone-cli).
 
 ### Non-macOS execution hosts
 
@@ -95,6 +97,17 @@ See [feedback](REFERENCE.md#feedback) for prerequisites and failure handling.
 In Claude Code and Codex, use `logs` to read new lines or `wait` to look for
 an expected line. MCP only accepts `push=off`. Neither client's live display
 sends logs to the model.
+
+For incremental reads, pass the previous `cursor` as `since` with the same
+`captureId`. The console and its syslog companion each have their own cursor.
+Record a cursor before triggering a test event, then pass it to `logs` or
+`wait` to bound the evidence. Use `since=0` to replay earlier lines.
+
+A limited reply can advance the cursor past lines it omitted. To inspect that
+interval again, pass the earlier cursor and a relevant `grep`. Filtered reads
+can recover retained lines from disk. Check `truncated`, `missing`,
+`coverageGaps` and `coverageUnknown` before interpreting a quiet capture.
+See [reading logs from a cursor](REFERENCE.md#reading-logs-from-a-cursor).
 
 ### Running a command alongside a capture
 
@@ -207,12 +220,12 @@ xcodebug action=launch installPods=false   # skip the automatic pod install
 xcodebug action=restart                    # after editing: rebuild + relaunch + reuse params
 xcodebug action=launch timeoutSeconds=1800  # set discovery, pod install and build budgets explicitly
 
-# read logs
-xcodebug action=logs limit=200
-xcodebug action=logs grep=MySDK
-xcodebug action=wait match="DataPacket" timeoutSeconds=30
-xcodebug action=wait match="sync (done|failed)" regex=true   # either outcome, one wait
-xcodebug action=wait match="unexpected error" absent=true timeoutSeconds=30
+# read logs using the same capture ID and its last cursor
+xcodebug action=logs captureId=<id> since=<cursor> limit=200
+xcodebug action=logs captureId=<id> since=<cursor> grep=MySDK
+xcodebug action=wait captureId=<id> since=<cursor> match="DataPacket" timeoutSeconds=30
+xcodebug action=wait captureId=<id> since=<cursor> match="sync (done|failed)" regex=true
+xcodebug action=wait captureId=<id> since=<cursor> match="unexpected error" absent=true timeoutSeconds=30
 xcodebug action=history limit=5
 xcodebug action=logs captureId=<saved-id> grep=MySDK
 

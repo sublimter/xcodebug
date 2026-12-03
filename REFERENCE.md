@@ -131,9 +131,9 @@ The actions that matter in this mode:
 
 ```text
 action=launch device=<udid>     build + install + launch; the capture starts
-action=logs since=0             incremental read - the cursor is per capture
-action=logs grep=Weather        narrow to one subsystem
-action=wait match="..."         block until a line appears
+action=logs captureId=<id> since=<cursor>               read after that capture's cursor
+action=logs captureId=<id> since=0 grep=Weather          replay matching retained lines
+action=wait captureId=<id> since=<cursor> match="..."    look for a line after that cursor
 action=status                   captures, line counts, log paths
 action=stop                     cancel executing/queued actions and stop captures
 ```
@@ -210,7 +210,9 @@ wait cannot replace the evidence selected by the snapshot. The manifest still
 reports any unavailable or incomplete ranges. Capture continues while the files
 are copied and compressed. Each indexed channel's manifest entry lists the
 copied files, their actual line ranges and byte offsets, and missing ranges
-through the cursor. Export waits up to two seconds for queued capture writes.
+through the cursor. A live snapshot has `coverageUnknown=true` even when
+`missingRanges` is empty. Use each channel's range and gap metadata when
+interpreting the bundle. Export waits up to two seconds for queued capture writes.
 If writes remain pending or a source cannot be read, the manifest reports the
 omission and the bundle retains other readable evidence.
 Raw files can contain sensitive data.
@@ -793,6 +795,9 @@ session.
 
 ## Usage
 
+These examples use agent tool-call notation. See the
+[standalone CLI](README.md#standalone-cli) for terminal builds and installs.
+
 ```text
 xcodebug action=devices
 xcodebug action=doctor
@@ -811,14 +816,14 @@ xcodebug action=install appPath=/path/to/App.app
 # already-running app, no restart
 xcodebug action=syslog processName=MyApp
 
-# incremental reads (cursor-based)
-xcodebug action=logs limit=200
-xcodebug action=logs grep=MySDK
-xcodebug action=logs grep=MySDK times=true
-xcodebug action=logs grep=MySDK context=2
-xcodebug action=wait match="DataPacket" timeoutSeconds=30
-xcodebug action=wait match="sync (done|failed)" regex=true timeoutSeconds=30
-xcodebug action=wait match="unexpected error" since=0 absent=true timeoutSeconds=30
+# incremental reads (use the cursor for this capture ID)
+xcodebug action=logs captureId=<id> since=<cursor> limit=200
+xcodebug action=logs captureId=<id> since=<cursor> grep=MySDK
+xcodebug action=logs captureId=<id> since=<cursor> grep=MySDK times=true
+xcodebug action=logs captureId=<id> since=<cursor> grep=MySDK context=2
+xcodebug action=wait captureId=<id> since=<cursor> match="DataPacket" timeoutSeconds=30
+xcodebug action=wait captureId=<id> since=<cursor> match="sync (done|failed)" regex=true timeoutSeconds=30
+xcodebug action=wait captureId=<id> since=<cursor> match="unexpected error" absent=true timeoutSeconds=30
 
 xcodebug action=status
 xcodebug action=history limit=5
@@ -842,11 +847,17 @@ xcodebug action=await command="cd /repo && npm run test:weather"
 ### Reading logs from a cursor
 
 Every live `logs` read returns the latest absolute line index as its cursor.
-Ended indexed reads return the saved cursor; other indexed reads include any
-recovered complete tail rows. Pass the returned cursor as `since` to exclude
-lines at or before that index. Reads
-return the newest matching lines up to `limit`; if the response says older
-lines were omitted, advancing to its cursor skips those lines too.
+Ended indexed reads return the saved cursor. Other indexed reads include any
+recovered complete tail rows. Save a cursor for each capture ID, including the
+console's syslog companion. Pass that ID and its cursor as `since` to exclude
+lines at or before that index. Omitting `since` from `logs` uses `since=0`,
+which replays retained lines.
+
+Reads return the newest matching lines up to `limit` and the reply byte
+budget. The returned cursor can advance past omitted lines. An unfiltered
+live read also reports lines evicted from memory in `missing`. Query from
+the earlier cursor with `grep` to search retained files for that interval.
+Check `coverageGaps` and `coverageUnknown` for gaps in the capture itself.
 
 ```text
 xcodebug action=logs since=0 limit=2
@@ -888,9 +899,10 @@ Filtered `logs` accepts `context=0..20` only with a non-empty `grep`; it include
 neighboring lines without counting them as matches. Do not send it with `launch`
 or other actions, even as `0`. It is unrelated to `push="context"`.
 Evidence replies cap text at 48 KiB and indicate
-omissions; use the returned log paths for more. `wait` defaults to the most
-recent query cursor for that capture; `since=0` deliberately replays old
-evidence. A match from before the wait is labeled, not presented as a new event.
+omissions; use the returned log paths for more. Pass `since` explicitly to
+`wait` when testing a particular interval. If omitted, `wait` uses the saved
+query cursor for the capture, or 0 before its first query. `since=0` deliberately
+replays old evidence. A match from before the wait is labeled as a backlog match.
 
 `wait absent=true` succeeds only when the full interval was observed with no
 match and no known coverage gap. A match fails the assertion; missing data,
