@@ -156,6 +156,56 @@ test("context output keeps the matching line when later context exceeds the byte
   assert.match(result.text, /1 TARGET/);
 });
 
+test("context line limits preserve every selected matching row", async () => {
+  for (const [matches, spacing, limit, radius] of [[130, 40, 200, 20], [5000, 1, 5000, 1]]) {
+    const c = capture();
+    for (let i = 0; i < matches; i++) {
+      c.pushLine("out", "T");
+      for (let j = 0; j < spacing; j++) c.pushLine("out", "x");
+    }
+    const result = await formatLogLines(c, { since: 0, limit, grep: "T", context: radius });
+    const shown = result.text.split("\n").filter(line => /^\s*\d+ T$/.test(line)).length;
+    assert.equal(shown, matches);
+    assert.equal(result.matchesShown, matches);
+    assert.equal(result.matchesOmitted, 0);
+    assert.match(result.text, /context line\(s\) omitted/);
+    assert.ok(Buffer.byteLength(result.text) <= MAX_REPLY_BYTES);
+  }
+});
+
+test("filtered replies distinguish omitted matches from omitted context", async () => {
+  const c = capture();
+  for (let i = 0; i < 30; i++) { c.pushLine("out", "TARGET"); c.pushLine("out", "neighbor"); }
+  const result = await formatLogLines(c, { since: 0, limit: 10, grep: "TARGET", context: 1 });
+  assert.equal(result.total, 30);
+  assert.equal(result.matchesShown, 10);
+  assert.equal(result.matchesOmitted, 20);
+  assert.match(result.text, /20 matching line\(s\) omitted/);
+  assert.equal(result.truncated, true);
+});
+
+test("matching neighbors count as shown matches even beyond the selected limit", async () => {
+  const c = capture();
+  for (let i = 0; i < 3; i++) c.pushLine("out", "TARGET");
+  const result = await formatLogLines(c, { since: 0, limit: 1, grep: "TARGET", context: 20 });
+  assert.equal(result.shown, 3);
+  assert.equal(result.matchesShown, 3);
+  assert.equal(result.matchesOmitted, 0);
+  assert.equal(result.truncated, false);
+  assert.doesNotMatch(result.text, /matching line\(s\) omitted/);
+});
+
+test("filtered byte-limited reads retain the newest matching tail", async () => {
+  const c = capture();
+  for (let i = 1; i <= 30; i++) c.pushLine("out", `MATCH ${i} ${"x".repeat(6000)}`);
+  const result = await formatLogLines(c, { since: 0, limit: 30, grep: "MATCH" });
+  const indices = [...result.text.matchAll(/^\s*(\d+) MATCH/gm)].map(row => Number(row[1]));
+  assert.ok(indices.length > 0 && indices.length < 30);
+  assert.deepEqual(indices, Array.from({ length: indices.length }, (_, i) => 31 - indices.length + i));
+  assert.equal(result.matchesShown, indices.length);
+  assert.equal(result.matchesOmitted, 30 - indices.length);
+});
+
 test("only missing neighbors in the requested windows count as unavailable context", async () => {
   const c = capture();
   const huge = "q".repeat(3 * 1024 * 1024);

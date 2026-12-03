@@ -220,6 +220,16 @@ esac`);
 esac`);
   await script("idevicesyslog", `case " $* " in
   *" --version "*) echo "fake idevicesyslog"; exit 0 ;;
+  *" AwaitDrain "*)
+    exec '${process.execPath}' -e 'require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(()=>{},3000)"], { stdio: ["ignore", 1, 2] }).unref();
+      console.log("[connected:test-udid]"); console.log("READY"); process.stdout.write("FINAL_DRAIN_FAILURE"); setInterval(() => {}, 1000);' ;;
+  *" AwaitTail "*)
+    exec '${process.execPath}' -e 'const fs = require("node:fs"); const root = process.argv[1];
+      console.log("[connected:test-udid]"); console.log("READY");
+      const timer = setInterval(() => { if (fs.existsSync(root + "/await-trigger")) {
+        clearInterval(timer); process.stdout.write(fs.readFileSync(root + "/await-tail", "utf8"));
+        fs.writeFileSync(root + "/await-ack", "");
+      } }, 10); setInterval(() => {}, 1000);' "$root" ;;
   *" CoverageGap "*) printf '[connected:test-udid]\n[disconnected:test-udid]\n[connected:test-udid]\n' ;;
   *" Burst "*)
     printf 'EARLY_MARKER the line the check waits for\\n'
@@ -1128,6 +1138,53 @@ test("absence assertion passes only a complete live interval and fails on a forb
   const incomplete = await s.call({ action: "wait", captureId: id, match: "NEVER_LOGGED", absent: true, timeoutSeconds: 1 });
   assert.equal(incomplete.isError, true);
   assert.match(incomplete.content[0].text, /inconclusive/);
+});
+
+for (const scenario of [
+  { tail: "FINAL_DRAIN_FAILURE", failureMatch: "FINAL_DRAIN_FAILURE", verdict: "log_assertion_failed" },
+  { tail: "FINAL_DRAIN_SUCCESS", successMatch: "FINAL_DRAIN_SUCCESS", verdict: "passed" },
+  { tail: "REAL_EVENT", successMatch: "bridge ended", verdict: "log_assertion_failed" },
+  { tail: "REAL_EVENT", failureMatch: "bridge ended", verdict: "passed" },
+]) {
+  test(`await includes drained application tails and excludes diagnostics (${scenario.tail}, ${scenario.successMatch ?? scenario.failureMatch})`, async t => {
+    const s = await session(t);
+    const id = (await s.ok({ action: "syslog", device: "test-device", processName: "AwaitTail" })).details.capture.id;
+    await s.ok({ action: "wait", captureId: id, match: "READY", timeoutSeconds: 3 });
+    await s.flag("await-tail", scenario.tail);
+    const command = `touch '${s.root}/await-trigger'; while [ ! -f '${s.root}/await-ack' ]; do sleep 0.01; done; sleep 0.1`;
+    const result = await s.call({ action: "await", captureId: id, command,
+      successMatch: scenario.successMatch, failureMatch: scenario.failureMatch });
+    assert.equal(result.details.verdict, scenario.verdict, result.content[0].text);
+    assert.equal(result.isError, scenario.verdict !== "passed");
+    const logs = await s.ok({ action: "logs", captureId: id, since: 0, grep: scenario.tail });
+    assert.equal(logs.details.total, 1);
+    assert.equal(result.details.evidence.until, logs.details.cursor);
+    assert.equal(result.details.evidence.missing, 0);
+    if (scenario.successMatch === scenario.tail) assert.ok(result.details.evidence.successLine > result.details.evidence.since);
+    if (scenario.failureMatch === scenario.tail) assert.ok(result.details.evidence.failureLine > result.details.evidence.since);
+  });
+}
+
+test("await does not pass an absence assertion when final pipes fail to drain", { timeout: 10_000 }, async t => {
+  const s = await session(t);
+  const id = (await s.ok({ action: "syslog", device: "test-device", processName: "AwaitDrain" })).details.capture.id;
+  await s.ok({ action: "wait", captureId: id, match: "READY", timeoutSeconds: 3 });
+  const result = await s.call({ action: "await", captureId: id, command: ":", failureMatch: "NEVER_LOGGED" });
+  assert.equal(result.isError, true);
+  assert.equal(result.details.verdict, "evidence_incomplete");
+  assert.equal(result.details.evidence.continuous, false);
+  assert.match(result.content[0].text, /log drain timed out/);
+});
+
+test("await retains explicit failure evidence even when final drain is incomplete", { timeout: 10_000 }, async t => {
+  const s = await session(t);
+  const id = (await s.ok({ action: "syslog", device: "test-device", processName: "AwaitDrain" })).details.capture.id;
+  await s.ok({ action: "wait", captureId: id, match: "READY", timeoutSeconds: 3 });
+  const result = await s.call({ action: "await", captureId: id, command: ":", failureMatch: "FINAL_DRAIN_FAILURE" });
+  assert.equal(result.isError, true);
+  assert.equal(result.details.verdict, "log_assertion_failed");
+  assert.equal(result.details.evidence.continuous, false);
+  assert.ok(result.details.evidence.failureLine > result.details.evidence.since);
 });
 
 test("await requires fresh evidence and gives forbidden logs priority", { timeout: 15_000 }, async t => {

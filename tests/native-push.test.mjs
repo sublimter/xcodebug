@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import xcodebug from "../index.ts";
 import { mockPlatform } from "./platform-host.mjs";
 
-async function session(t, script) {
+async function session(t, script, onMessage) {
   mockPlatform(t, "darwin");
   const root = await mkdtemp(join(tmpdir(), "xcodebug-native-push-"));
   const bin = join(root, "bin");
@@ -26,7 +26,10 @@ async function session(t, script) {
   const messages = [];
   let closed = false;
   xcodebug({ cwd: root, registerTool(value) { tool = value; }, registerCommand() {},
-    on(name, handler) { hooks.set(name, handler); }, sendMessage(message, options) { messages.push({ ...message, options }); } });
+    on(name, handler) { hooks.set(name, handler); }, sendMessage(message, options) {
+      onMessage?.(message);
+      messages.push({ ...message, options });
+    } });
   const ctx = { cwd: root, agentDir: root, hasUI: true, ui: { setStatus() {}, setWidget() {}, notify() {} } };
   const call = async args => {
     const result = await tool.execute("fixture", args, undefined, undefined, ctx);
@@ -38,7 +41,7 @@ async function session(t, script) {
     try { if (!closed) { await call({ action: "stop" }); await shutdown(); } }
     finally { process.env.PATH = previousPath; await rm(root, { recursive: true, force: true }); }
   });
-  return { call, messages, shutdown };
+  return { call, messages, shutdown, tool, root };
 }
 
 async function eventually(predicate, timeoutMs = 6_000) {
@@ -48,6 +51,13 @@ async function eventually(predicate, timeoutMs = 6_000) {
     await delay(20);
   }
 }
+
+test("the AI log guideline requires the returned cursor as an explicit since", async t => {
+  const s = await session(t, () => "setInterval(()=>{},1000)");
+  const guideline = s.tool.promptGuidelines.find(line => line.includes("raw xcodebuild/devicectl"));
+  assert.match(guideline, /returned cursor.*since.*next logs read/);
+  assert.doesNotMatch(guideline, /logs returns only new output/);
+});
 
 test("native stop sends the final drained stdout once, even before the first push tick", { timeout: 10_000 }, async t => {
   const s = await session(t, () => `
@@ -94,6 +104,66 @@ test("session shutdown retains the drained tail on disk without queuing another 
   await s.shutdown();
   assert.equal(s.messages.length, 0);
   assert.match(await readFile(started.details.capture.logFile, "utf8"), /FINAL_SHUTDOWN_FAILURE/);
+});
+
+test("filtered native push reports the same connection gaps as an explicit log query", { timeout: 10_000 }, async t => {
+  const s = await session(t, () => `
+    process.stdout.write('[connected:test-udid]\\n[disconnected:test-udid]\\n[connected:test-udid]\\nEVENT_AFTER_GAP\\n');
+    setInterval(()=>{},1000);
+  `);
+  const id = (await s.call({ action: "syslog", device: "test-device", processName: "Review", push: "context", match: "EVENT" })).details.capture.id;
+  await s.call({ action: "wait", captureId: id, match: "EVENT_AFTER_GAP", timeoutSeconds: 3 });
+  const queried = await s.call({ action: "logs", captureId: id, since: 0, grep: "EVENT" });
+  await s.call({ action: "stop", captureId: id });
+  const pushed = s.messages.find(message => message.content.includes("EVENT_AFTER_GAP"));
+  assert.ok(pushed);
+  assert.equal(pushed.details.coverageUnknown, true);
+  assert.deepEqual(pushed.details.coverageGaps, queried.details.coverageGaps);
+  assert.match(pushed.content, /bridge interruption.*without a line index/);
+  assert.equal(pushed.details.omitted, 0);
+  assert.equal(pushed.details.evicted, 0);
+});
+
+test("an unconfirmed native connection reports coverage once and keeps the gap after late confirmation", { timeout: 15_000 }, async t => {
+  const s = await session(t, root => `
+    const fs = require('node:fs');
+    let connected = false;
+    setInterval(() => {
+      if (!connected && fs.existsSync(${JSON.stringify(join(root, "connect"))})) {
+        connected = true;
+        process.stdout.write('[connected:test-udid]\\nEVENT_AFTER_CONFIRMATION\\n');
+      }
+    }, 20);
+  `);
+  const id = (await s.call({ action: "syslog", device: "test-device", processName: "Review", push: "context", match: "EVENT" })).details.capture.id;
+  await eventually(() => s.messages.some(message => message.details?.coverageUnknown === true));
+  const warning = s.messages.find(message => message.details?.coverageUnknown === true);
+  assert.equal(warning.details.cursor, 0);
+  assert.equal(warning.details.shown, 0);
+  assert.equal(warning.details.coverageGaps.length, 1);
+  assert.match(warning.content, /bridge interruption.*without a line index/);
+  const count = s.messages.length;
+  await delay(4_200);
+  assert.equal(s.messages.length, count, "unchanged coverage must not be pushed every tick");
+  await writeFile(join(s.root, "connect"), "");
+  await s.call({ action: "wait", captureId: id, match: "EVENT_AFTER_CONFIRMATION", timeoutSeconds: 3 });
+  await s.call({ action: "stop", captureId: id });
+  const confirmed = s.messages.find(message => message.content.includes("EVENT_AFTER_CONFIRMATION"));
+  assert.ok(confirmed);
+  assert.equal(confirmed.details.coverageUnknown, true, "late confirmation cannot prove the preceding interval");
+  assert.ok(confirmed.details.coverageGaps[0].resumedAt !== undefined);
+});
+
+test("a coverage-only push retries synchronous delivery failure without duplicate warnings", { timeout: 15_000 }, async t => {
+  let attempts = 0;
+  const s = await session(t, () => "setInterval(()=>{},1000)", () => {
+    if (++attempts === 1) throw new Error("fixture synchronous delivery failure");
+  });
+  const id = (await s.call({ action: "syslog", device: "test-device", processName: "Review", push: "context", match: "EVENT" })).details.capture.id;
+  await eventually(() => s.messages.some(message => message.details?.coverageUnknown === true), 10_000);
+  assert.equal(attempts, 2);
+  assert.equal(s.messages.filter(message => message.details?.coverageUnknown === true).length, 1);
+  await s.call({ action: "stop", captureId: id });
 });
 
 for (const match of [undefined, "DOES_NOT_MATCH"]) {

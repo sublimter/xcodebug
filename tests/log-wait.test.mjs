@@ -7,7 +7,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Capture } from "../capture.ts";
 import { MAX_REPLY_BYTES } from "../log-output.ts";
-import { waitForEvidence } from "../log-wait.ts";
+import { checkRunEvidence, waitForEvidence } from "../log-wait.ts";
 
 async function bridge(t, script = "setInterval(() => {}, 1000)") {
   const dir = await mkdtemp(join(tmpdir(), "xcodebug-wait-"));
@@ -20,6 +20,35 @@ async function bridge(t, script = "setInterval(() => {}, 1000)") {
 function wait(capture, options = {}) {
   return waitForEvidence(capture, { since: 0, match: "MATCH", timeoutMs: 1000, ...options });
 }
+
+test("run assertions exclude diagnostics recovered from disk without losing coverage", async t => {
+  const c = await bridge(t);
+  c.pushLine("out", "BUSINESS_OK");
+  c.pushDiagnostic("BUSINESS_FAILURE quoted from an old event");
+  for (let index = 0; index < 20_000; index++) c.pushLine("out", "filler");
+  const result = await checkRunEvidence(c, { since: 0, until: c.status().cursor, continuous: true,
+    success: "BUSINESS_OK", failure: "BUSINESS_FAILURE" });
+  assert.equal(result.verdict, "passed");
+  assert.equal(result.evidence.successLine, 1);
+  assert.equal(result.evidence.failureLine, undefined);
+  assert.equal(result.evidence.missing, 0);
+  assert.ok(c.read({ since: 0 }).evicted > 0);
+});
+
+test("application logs sharing the diagnostic prefix remain failure evidence after eviction", async t => {
+  const c = await bridge(t);
+  c.pushLine("out", "[xcodebug] APP_FAILURE");
+  const options = { since: 0, continuous: true, failure: "APP_FAILURE" };
+  const memory = await checkRunEvidence(c, { ...options, until: c.status().cursor });
+  assert.equal(memory.verdict, "log_assertion_failed");
+  assert.equal(memory.evidence.failureLine, 1);
+  c.pushDiagnostic("APP_FAILURE quoted from an old event");
+  for (let index = 0; index < 20_000; index++) c.pushLine("out", "filler");
+  const disk = await checkRunEvidence(c, { ...options, until: c.status().cursor });
+  assert.equal(disk.verdict, "log_assertion_failed");
+  assert.equal(disk.evidence.failureLine, 1);
+  assert.equal(disk.evidence.missing, 0);
+});
 
 function holdSearch(t, capture) {
   const gate = Promise.withResolvers();

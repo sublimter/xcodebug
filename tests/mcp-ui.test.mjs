@@ -901,6 +901,8 @@ test("MCP clients using only structured content can diagnose and read console lo
   const logs = await action({ action: "logs", captureId, format: "jsonl", grep: "console ready" });
   assert.equal(logs.structuredContent.target.captureId, captureId);
   assert.equal(JSON.parse(logs.structuredContent.text).text, "console ready");
+  assert.equal(logs.structuredContent.matchesShown, 1);
+  assert.equal(logs.structuredContent.matchesOmitted, 0);
   assert.deepEqual(logs.structuredContent.logFiles, [logs.structuredContent.logFile]);
   const bundle = await action({ action: "export", captureId, includeLogs: true });
   assert.ok(!bundle.isError, bundle.structuredContent.text);

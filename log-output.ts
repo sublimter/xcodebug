@@ -1,4 +1,4 @@
-import { MAX_READ_LINES, type Capture, type FoundLine } from "./capture.ts";
+import { MAX_READ_LINES, matchesFilter, type Capture, type FoundLine } from "./capture.ts";
 
 export const MAX_REPLY_BYTES = 48 * 1024;
 const MAX_LINE_BYTES = 4096;
@@ -53,7 +53,12 @@ export function appendEvidenceNote(text: string, note: string): string {
   return text + clipBytes(note, remaining - Buffer.byteLength(marker)) + marker;
 }
 
-export function formatEvidenceLines(lines: FoundLine[], times = false, consoleMode = false, required = new Set<number>(), jsonl = false): { text: string; truncated: boolean; shown: number } {
+export function coverageForInterval(gaps: Capture["coverageGaps"] | undefined, since: number, cursor: number) {
+  const coverageGaps = gaps?.filter(gap => gap.after <= cursor && (gap.resumesAfter === undefined || since < gap.resumesAfter));
+  return { coverageGaps, coverageUnknown: coverageGaps === undefined ? undefined : coverageGaps.length > 0 };
+}
+
+export function formatEvidenceLines(lines: FoundLine[], times = false, consoleMode = false, required = new Set<number>(), jsonl = false): { text: string; truncated: boolean; shown: number; indices: number[] } {
   const selected: FoundLine[] = [];
   const seen = new Set<number>();
   for (const line of lines) {
@@ -96,7 +101,7 @@ export function formatEvidenceLines(lines: FoundLine[], times = false, consoleMo
     bytes += size;
   }
   kept.sort((a, b) => a.index - b.index);
-  return { text: kept.map(line => line.row).join("\n"), truncated, shown: kept.length };
+  return { text: kept.map(line => line.row).join("\n"), truncated, shown: kept.length, indices: kept.map(line => line.index) };
 }
 
 export function evictedNote(read: { evicted: number; missing?: number }, logFile: string): string {
@@ -127,24 +132,26 @@ async function withContext(capture: LogSource, matches: FoundLine[], radius: num
   }
   add(previous + 1, Math.min(cursor, previous + radius));
   const read = await capture.search({ since, until: cursor, ranges, limit: MAX_READ_LINES, signal });
+  const contextLimit = Math.max(0, MAX_READ_LINES - matches.length);
   return {
-    lines: [...matches, ...read.lines].sort((a, b) => a.index - b.index).slice(-MAX_READ_LINES),
+    lines: [...matches, ...read.lines.slice(Math.max(0, read.lines.length - contextLimit))].sort((a, b) => a.index - b.index),
     missing: read.missing,
-    omitted: read.total + matches.length > MAX_READ_LINES,
+    total: read.total,
   };
 }
 
 export async function formatLogLines(capture: LogSource, options: {
   since: number; limit: number; grep?: string | RegExp; context?: number; times?: boolean; signal?: AbortSignal; jsonl?: boolean;
 }): Promise<{ text: string; cursor: number; total: number; shown: number; missing: number; truncated: boolean;
+  matchesShown?: number; matchesOmitted?: number;
   coverageGaps?: Capture["coverageGaps"]; coverageUnknown?: boolean }> {
   const { since, limit, grep, signal, jsonl } = options;
   signal?.throwIfAborted();
   const gaps = capture.coverageGaps;
   const memory = grep ? undefined : capture.read?.({ since, limit });
   const read = memory ?? await capture.search({ since, limit, grep, signal });
-  const coverageGaps = gaps?.filter(gap => gap.after <= read.cursor && (gap.resumesAfter === undefined || since < gap.resumesAfter));
-  const coverage = { coverageGaps, coverageUnknown: coverageGaps === undefined ? undefined : coverageGaps.length > 0 };
+  const coverage = coverageForInterval(gaps, since, read.cursor);
+  const { coverageGaps } = coverage;
   const total = read.total + (memory?.evicted ?? 0);
   const missing = "missing" in read && typeof read.missing === "number" ? read.missing : read.evicted;
   let note = capture.read ? evictedNote(read, capture.logFile)
@@ -153,20 +160,26 @@ export async function formatLogLines(capture: LogSource, options: {
   if (total === 0) {
     const what = grep ? `no line matching ${describeFilter(grep)}` : "no new lines";
     return { text: jsonl ? "" : `(${what} since ${since}; capture cursor is ${read.cursor})${note}`, cursor: read.cursor, total,
-      shown: 0, missing, truncated: false, ...coverage };
+      shown: 0, missing, truncated: false, ...(grep ? { matchesShown: 0, matchesOmitted: 0 } : {}), ...coverage };
   }
   const radius = Math.trunc(Math.min(MAX_CONTEXT, options.context ?? 0));
   const context = grep && radius > 0 ? await withContext(capture, read.lines, radius, since, read.cursor, signal) : undefined;
   if (context?.missing) note += `\nnote: ${context.missing} context line(s) unavailable`;
-  const body = formatEvidenceLines(context?.lines ?? read.lines, options.times, capture.mode === "console",
-    context ? new Set(read.lines.map((line) => line.index)) : undefined, jsonl);
+  const required = context ? new Set(read.lines.map(line => line.index)) : undefined;
+  const rows = context?.lines ?? read.lines;
+  const body = formatEvidenceLines(rows, options.times, capture.mode === "console", required, jsonl);
+  const matching = grep ? new Set(rows.filter(line => matchesFilter(line.text, grep)).map(line => line.index)) : undefined;
+  const matchesShown = matching ? body.indices.filter(index => matching.has(index)).length : body.shown;
+  const matches = grep ? { matchesShown, matchesOmitted: Math.max(0, total - matchesShown) } : {};
+  const contextOmitted = context ? Math.max(0, context.total - (body.shown - body.indices.filter(index => required!.has(index)).length)) : 0;
   const omitted = Math.max(0, total - body.shown);
   const header = context
     ? `${total} match(es) · ${body.shown} line(s) with context · cursor ${read.cursor}`
     : `${body.shown} line(s)${omitted > 0 ? ` (${omitted} older omitted)` : ""} · cursor ${read.cursor}`;
-  if (context?.omitted) note += `\nnote: older context omitted; ${evidenceLocation(capture)}`;
-  else if (body.truncated) note += `\nnote: output truncated by byte budget; ${evidenceLocation(capture)}`;
+  if (matches.matchesOmitted) note += `\nnote: ${matches.matchesOmitted} matching line(s) omitted; ${evidenceLocation(capture)}`;
+  if (contextOmitted) note += `\nnote: ${contextOmitted} context line(s) omitted; ${evidenceLocation(capture)}`;
+  if (body.truncated) note += `\nnote: output truncated by byte budget; ${evidenceLocation(capture)}`;
   return { text: jsonl ? body.text : appendEvidenceNote(`${header}${body.text ? `\n${body.text}` : ""}`, note), cursor: read.cursor, total,
     shown: body.shown, missing: Math.max(missing, context?.missing ?? 0),
-    truncated: body.truncated || context?.omitted === true || read.lines.length < total, ...coverage };
+    truncated: body.truncated || contextOmitted > 0 || (grep ? (matches.matchesOmitted ?? 0) > 0 : read.lines.length < total), ...matches, ...coverage };
 }

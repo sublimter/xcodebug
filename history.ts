@@ -15,6 +15,7 @@ const TEMP_NAME = /^\.(?:console|syslog)-[a-z\d]+-[a-f\d]{8}\.[a-f\d-]{36}\.tmp$
 const VERDICT_NAME = /^((?:console|syslog)-[a-z\d]+-[a-f\d]{8})\.verdict\.json$/;
 const EVIDENCE_NAME = /^((?:console|syslog)-[a-z\d]+-[a-f\d]{8})\.evidence\.json$/;
 const MAX_SAVED_SEGMENTS = 512;
+const MAX_EVIDENCE_BYTES = 16 * 1024 * 1024;
 const text = Type.String();
 const number = Type.Integer();
 const optionalText = Type.Optional(text);
@@ -120,12 +121,12 @@ function writeRecord(logDir: string, record: RunRecord, previous?: RunRecord): v
   if (evidence) writePrivateJSON(dir, record.captureId, `${record.captureId}.evidence.json`, { ...evidence, updatedAt: record.updatedAt });
 }
 
-function readPrivateJSON(path: string): { value: unknown; info: Stats } | undefined {
+function readPrivateJSON(path: string, maxBytes = 128 * 1024): { value: unknown; info: Stats } | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const info = fstatSync(fd);
-    if (!info.isFile() || !privateToUser(info) || info.size > 128 * 1024) return;
+    if (!info.isFile() || !privateToUser(info) || info.size > maxBytes) return;
     return { value: JSON.parse(readFileSync(fd, "utf8")), info };
   } catch (error) {
     if (!(error instanceof SyntaxError) && !["ENOENT", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
@@ -155,7 +156,7 @@ function readRecord(dir: string, id: string): { run: RunRecord; info: Stats } | 
 
 function savedEvidence(dir: string, id: string, updatedAt: number): RunRecord["evidence"] {
   try {
-    const value = readPrivateJSON(join(dir, `${id}.evidence.json`))?.value;
+    const value = readPrivateJSON(join(dir, `${id}.evidence.json`), MAX_EVIDENCE_BYTES)?.value;
     if (!Check(Evidence, value) || value.updatedAt !== updatedAt || !Number.isSafeInteger(value.cursor) || value.cursor < 0) return;
     let index = 0;
     for (const segment of value.segments) {

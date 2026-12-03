@@ -253,6 +253,8 @@ export class Capture {
   private fileOrder = 0;
   private readonly logFiles = new Map<string, number>();
   private readonly fileIdentities = new Map<string, { dev: number; ino: number }>();
+  /** Encoded end offsets distinguish retained diagnostics from unfinished writes after reconnect. */
+  private readonly diagnosticIndices = new Map<string, Map<number, number>>();
   private readonly segmentBytes = new Map<string, number>();
   /** Only overwriting an existing segment invalidates an in-flight disk scan. */
   private readonly fileVersions = new Map<string, number>();
@@ -683,6 +685,11 @@ export class Capture {
 
   private forgetFileRuns(path: string, through = this.cursor): void {
     this.runs = this.runs.filter(run => run.path !== path || run.index > through);
+    const diagnostics = this.diagnosticIndices.get(path);
+    if (diagnostics) {
+      for (const index of diagnostics.keys()) if (index <= through) diagnostics.delete(index);
+      if (diagnostics.size === 0) this.diagnosticIndices.delete(path);
+    }
     this.fileVersions.set(path, (this.fileVersions.get(path) ?? 0) + 1);
     this.fileIdentities.delete(path);
     this.logFiles.delete(path);
@@ -695,6 +702,8 @@ export class Capture {
     }
     // Queued bytes can exceed EOF after a write failure. Keep the readable prefix.
     this.runs = this.runs.filter(run => run.path !== path || run.index > through || run.offset < size);
+    const diagnostics = this.diagnosticIndices.get(path);
+    if (diagnostics) for (const [index, end] of diagnostics) if (index <= through && end > size) diagnostics.delete(index);
     this.fileVersions.set(path, (this.fileVersions.get(path) ?? 0) + 1);
   }
 
@@ -735,6 +744,8 @@ export class Capture {
             const delta = size - offset;
             if (this.file === file && this.opened) this.opened.offset += delta;
             this.runs = this.runs.map(run => run.path === path && run.index > beforeOpen ? { ...run, offset: run.offset + delta } : run);
+            const diagnostics = this.diagnosticIndices.get(path);
+            if (diagnostics) for (const [index, end] of diagnostics) if (index > beforeOpen) diagnostics.set(index, end + delta);
             if (this.file === file) this.fileBytes += delta;
             this.segmentBytes.set(path, this.segmentBytes.get(path)! + delta);
             if (this.fileVersions.get(path) === version) this.fileVersions.set(path, (version ?? 0) + 1);
@@ -800,6 +811,7 @@ export class Capture {
     if (text.trim().length === 0) return;
     const line: LogLine = { index: ++this.cursor, at: Date.now(), stream, text };
     let segmentsChanged = false;
+    let written = false;
     if (diagnostic) line[DIAGNOSTIC_LINE] = true;
     const gap = this.bridgeGaps.at(-1);
     if (this.child && !diagnostic && stream === "out") {
@@ -861,6 +873,7 @@ export class Capture {
           this.child?.stdout?.pause();
           this.child?.stderr?.pause();
         }
+        written = true;
       }
     } else if (!this.child && this.segment) {
       // The bridge is down and its file is closed. What is said meanwhile - why
@@ -880,6 +893,7 @@ export class Capture {
             segmentsChanged = true;
           }
           appendFileSync(fd, encoded);
+          written = true;
           if (!this.appending || replaced || size !== this.segmentBytes.get(this.segment)) {
             this.runs.push({ path: this.segment, offset: size, index: line.index });
             this.fileIdentities.set(this.segment, { dev, ino });
@@ -895,6 +909,11 @@ export class Capture {
         this.error = `log write failed: ${(error as Error).message}`;
         this.appending = false;
       }
+    }
+    if (diagnostic && written) {
+      const indices = this.diagnosticIndices.get(this.segment) ?? new Map<number, number>();
+      indices.set(line.index, this.segmentBytes.get(this.segment)!);
+      this.diagnosticIndices.set(this.segment, indices);
     }
     if (segmentsChanged) this.changedSegments();
     for (const listener of this.lineListeners) {
@@ -1039,10 +1058,11 @@ export class Capture {
    */
   async search(options: {
     since?: number; until?: number; limit?: number; grep?: string | RegExp; signal?: AbortSignal;
+    excludeDiagnostics?: boolean;
     /** Sorted, disjoint inclusive windows, intersected with (since, until]. */
     ranges?: readonly LineRange[];
   }, retry = true): Promise<EvidenceSearch> {
-    const { grep, signal } = options;
+    const { grep, signal, excludeDiagnostics } = options;
     signal?.throwIfAborted();
     const since = Math.max(0, options.since ?? 0);
     const cursor = Math.min(this.cursor, options.until ?? this.cursor);
@@ -1068,7 +1088,7 @@ export class Capture {
         if (line.index > last) continue;
         if (line.index < last) addHole(line.index + 1, last);
         last = line.index - 1;
-        if (grep === undefined || matchesFilter(line.text, grep)) {
+        if ((!excludeDiagnostics || !line[DIAGNOSTIC_LINE]) && (grep === undefined || matchesFilter(line.text, grep))) {
           total++;
           if (lines.length < limit) lines.push(line);
         }
@@ -1126,7 +1146,7 @@ export class Capture {
               covered += 1;
               const space = raw.indexOf(" ");
               const text = raw.slice(space + 1);
-              if (grep === undefined || matchesFilter(text, grep)) {
+              if ((!excludeDiagnostics || !this.diagnosticIndices.get(run.path)?.has(index)) && (grep === undefined || matchesFilter(text, grep))) {
                 total += 1;
                 older.push({ index, at: Date.parse(raw.slice(0, space)), text });
                 if (older.length >= limit * 2 + 64) older = older.slice(-limit);

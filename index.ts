@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { parameters, parseCommandArgs, validateParameters, type ToolParams } from "./parameters.ts";
 import { Capture, DIAGNOSTIC_LINE, type LogLine } from "./capture.ts";
-import { appendEvidenceNote, clipBytes, evidenceLocation, formatEvidenceLines, formatLogLines } from "./log-output.ts";
+import { appendEvidenceNote, clipBytes, coverageForInterval, evidenceLocation, formatEvidenceLines, formatLogLines } from "./log-output.ts";
 import { checkRunEvidence, waitForEvidence } from "./log-wait.ts";
 import { runtimeVersion } from "./version.ts";
 import { commandIdentity, pruneRunHistory, RunHistory, runHistoryResult, type RunIdentity } from "./history.ts";
@@ -695,13 +695,17 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
    * console is a firehose, so a push carries at most PUSH_MAX_LINES lines and
    * reports how many were dropped instead of flooding the context.
    */
+  const pushedCoverage = new WeakMap<Capture, Capture["coverageGaps"]>();
   const flushPush = (capture: Capture): boolean => {
     const mode = capture.pushMode;
     const since = state.pushCursors.get(capture.id);
     if (!mode || since === undefined || shuttingDown) return false;
     const match = capture.pushMatch;
     const read = capture.read({ since, limit: PUSH_MAX_LINES, grep: match });
-    if (read.lines.length === 0 && read.evicted === 0) {
+    const gaps = capture.coverageGaps;
+    const coverage = coverageForInterval(gaps, since, read.cursor);
+    const newCoverage = coverage.coverageGaps?.length && pushedCoverage.get(capture) !== gaps;
+    if (read.lines.length === 0 && read.evicted === 0 && !newCoverage) {
       state.pushCursors.set(capture.id, read.cursor);
       return false;
     }
@@ -717,6 +721,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     const omitted = read.total - body.shown + (match ? 0 : read.evicted);
     const header = `[xcodebug ${capture.mode}] ${capture.deviceLabel} · ${capture.bundleId} · ${body.shown} new line(s)${omitted > 0 ? ` (+${omitted} older dropped)` : ""} · cursor ${read.cursor}`;
     const note = [
+      coverage.coverageGaps?.length ? `\nnote: ${coverage.coverageGaps.length} recorded bridge interruption(s); device output may be missing without a line index` : "",
       read.evicted > 0 ? `\nnote: ${read.evicted} line(s) no longer in memory were not searched${match ? "; matching output in those lines is unknown" : ""}` : "",
       omitted > 0 || body.truncated || read.evicted > 0 ? `\nnote: ${body.truncated ? "output truncated; " : ""}${evidenceLocation(capture)}` : "",
     ].join("");
@@ -726,11 +731,12 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           customType: CAPTURE_PREFIX,
           content: appendEvidenceNote(`${clipBytes(header, 1024)}\n${body.text}`, note),
           display: false,
-          details: { captureId: capture.id, cursor: read.cursor, shown: body.shown, omitted, evicted: read.evicted },
+          details: { captureId: capture.id, cursor: read.cursor, shown: body.shown, omitted, evicted: read.evicted, ...coverage },
         },
         mode === "wake" ? { deliverAs: "steer", triggerTurn: true } : { deliverAs: "nextTurn" },
       );
       state.pushCursors.set(capture.id, read.cursor);
+      pushedCoverage.set(capture, gaps);
     } catch {
       // Keep the cursor so the next live push can retry failed delivery.
     }
@@ -1451,9 +1457,10 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     const commandResult = { ...command, endedAt, durationMs: endedAt - startedAt,
       exitCode: result.code, timedOut: result.timedOut, cancelled: signal?.aborted === true };
     const elapsedS = Math.round(commandResult.durationMs / 1000);
-    const continuous = target !== undefined && after?.running === true && !after.error && !target.processExited &&
+    let continuous = target !== undefined && after?.running === true && !after.error && !target.processExited &&
       !target.stoppedByUser && coverage !== Infinity && target.coverageSince === coverage &&
       after.relaunches === relaunchesAtStart && after.pid === before?.pid;
+    let until = after?.cursor ?? since;
 
     // Stopping is scoped to the targeted capture: a second app under debug
     // keeps streaming. Completion leaves the app running unless a concurrent
@@ -1469,15 +1476,18 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       stopCapture(target, activeOperation?.controller.signal === signal && activeOperation?.terminateCaptures === true);
       // Report collection is independent; stop a queued reattach before awaiting it.
       if (!wasRunning && !wasUserStopped) await waitForCrashReport(target, signal);
-      await target.waitForExit(5_000);
+      const drained = await target.waitForExit(5_000);
       const how = wasRunning
         ? `stopped ${target.id}`
         : wasUserStopped
           ? `${target.id} was already stopped`
           : `warning: ${target.id} was no longer capturing when the command finished${whyEnded(target)}`;
       const status = target.status();
+      until = status.cursor;
+      continuous &&= drained && !status.error && target.coverageSince === coverage && status.relaunches === relaunchesAtStart;
       const added = Math.max(0, status.lineCount - (before?.lineCount ?? 0));
       captureNote = `${how} · ${added} new line(s) · ${status.logFile}`;
+      if (!drained || status.error) captureNote += `\nwarning: capture evidence is incomplete (${status.error ?? "log drain did not complete"})`;
       const relaunched = target.relaunches - relaunchesAtStart;
       if (relaunched > 0) {
         captureNote += `\nwarning: a console reattach relaunched the app ${relaunched} time(s) during this run; lines after a relaunch come from a fresh instance`;
@@ -1485,7 +1495,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     }
 
     const checked = checking && target && after && !signal?.aborted
-      ? await checkRunEvidence(target, { since, until: after.cursor, continuous, success, failure, signal }) : undefined;
+      ? await checkRunEvidence(target, { since, until, continuous, success, failure, signal }) : undefined;
     const runVerdict = signal?.aborted ? "cancelled" : result.timedOut ? "command_timed_out"
       : target?.crashReport && target.naturalExitAt !== undefined && target.naturalExitAt >= startedAt ? "app_crashed"
         : result.code !== 0 ? "command_failed"
@@ -2207,6 +2217,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         content: [{ type: "text", text: formatted.text }],
         details: { captureId: capture.id, cursor: formatted.cursor, total: formatted.total, running: capture.running,
           format: params.format, shown: formatted.shown, missing: formatted.missing, truncated: formatted.truncated,
+          matchesShown: formatted.matchesShown, matchesOmitted: formatted.matchesOmitted,
           coverageGaps: formatted.coverageGaps, coverageUnknown: formatted.coverageUnknown,
           logFile: capture.logFile, logFiles: capture.retainedLogFiles, terminationReason: capture.terminationReason,
           crashReport: capture.crashReport, notes: notes || undefined },
@@ -2600,7 +2611,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       (hostNotice ? ` ${hostNotice}` : ""),
     promptSnippet: hostNotice || "Build/launch iOS apps, read console logs, or submit explicitly requested xcodebug feedback to GitHub",
     promptGuidelines: [
-      "Use xcodebug instead of raw xcodebuild/devicectl when debugging on a physical iOS device; it keeps a cursor so xcodebug action=logs returns only new output.",
+      "Use xcodebug instead of raw xcodebuild/devicectl when debugging on a physical iOS device; save each capture's returned cursor and pass it as since in the next logs read to exclude earlier output.",
       "xcodebug action=launch restarts the app; use action=syslog when the app must keep running.",
       "Use xcodebug action=wait to block on an expected log line when verifying a feature end to end. With regex=true, match is a pattern, so one wait covers both outcomes: match=\"sync (done|failed)\".",
       "Use history to find a saved captureId, then logs with that exact ID to read its retained files without starting a capture. Check missing, truncated and coverageUnknown before drawing conclusions.",
@@ -2677,11 +2688,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         const primary = asRecord(resultDetails.primary ?? resultDetails);
         goal = parsed.goal ?? (parsed.action === "restart" ? asString(asRecord(primary.previous).goal) : undefined);
         const { phase, target, requestedTarget, exitCode, timedOut, retryable, logFile, summary, diagnostics, code,
-          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, runs,
+          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
           historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
           buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = resultDetails;
         details = { phase, target, requestedTarget, exitCode, timedOut, retryable, logFile, summary, diagnostics, code,
-          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, runs,
+          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
           historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
           buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded };
         cleanupPending = asRecord(result.details)?.cleanupPending === true || asRecord(asRecord(result.details)?.primary)?.cleanupPending === true;

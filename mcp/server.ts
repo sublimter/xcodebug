@@ -455,12 +455,12 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
       const availability = details?.code === "unsupported_platform" || details?.code === "unsupported_shell" ? details
         : command?.code === "unsupported_platform" || command?.code === "unsupported_shell" ? command : undefined;
       const { action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
-        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, runs,
+        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
         historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
         buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = details;
       replyTool(id, result, availability ?? {
         action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
-        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, runs,
+        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
         historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
         buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded,
       });

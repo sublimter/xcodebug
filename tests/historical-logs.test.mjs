@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFile, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -36,6 +36,62 @@ async function savedRun(t, { ended = false, tail = "FATAL after the saved cursor
   assert.equal(writer.status, 0, writer.stderr);
   return { dir, ...JSON.parse(writer.stdout.trim()) };
 }
+
+test("all 512 saved segments remain indexed when repeated paths exceed 128 KiB", { timeout: 30_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-historical-index-"));
+  const dir = join(root, "capture-evidence-for-an-ios-project-with-a-long-local-agent-session-directory-name");
+  await mkdir(dir);
+  const capture = new Capture({ mode: "console", deviceId: "fixture", deviceLabel: "fixture", bundleId: "test.long.running.application",
+    logDir: dir, command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] });
+  t.after(async () => { capture.stop(false); await capture.waitForExit(3000); await rm(root, { recursive: true, force: true }); });
+  const history = new RunHistory(86400000);
+  await capture.start();
+  for (let index = 1; index <= 512; index++) {
+    if (index > 1) {
+      await new Promise(resolve => capture.file.end(resolve));
+      capture.openFile(true);
+    }
+    capture.pushLine("out", `segment ${index}`);
+    await (await capture.snapshotLogFiles()).close();
+  }
+  history.begin(capture, dir, { projectRoot: dir });
+  capture.stop(false);
+  assert.equal(await capture.waitForExit(3000), true);
+  const indexPath = join(dir, "runs", `${capture.id}.evidence.json`);
+  assert.ok((await stat(indexPath)).size > 128 * 1024);
+  const saved = runHistoryResult(dir, { captureId: capture.id }).runs[0];
+  assert.equal(saved.evidence?.segments.length, 512);
+  assert.equal(saved.evidence.cursor, 512);
+  const found = await readHistoricalLogs(dir, { captureId: capture.id, since: 511, limit: 10, grep: "segment 512" });
+  assert.equal(found.indexOrigin, "capture");
+  assert.equal(found.coverageUnknown, false);
+  assert.equal(found.cursor, 512);
+  assert.equal(found.total, 1);
+  assert.equal(found.missing, 0);
+  assert.match(found.text, /512 segment 512/);
+});
+
+test("oversized ordinary records, verdicts and evidence indexes remain unreadable", async t => {
+  const { dir, captureId } = await savedRun(t, { ended: true });
+  const indexPath = join(dir, "runs", `${captureId}.evidence.json`);
+  const index = await readFile(indexPath, "utf8");
+  await writeFile(indexPath, index + " ".repeat(16 * 1024 * 1024), { mode: 0o600 });
+  const withoutIndex = runHistoryResult(dir, { captureId }).runs[0];
+  assert.equal(withoutIndex.evidence, undefined);
+  const recordPath = join(dir, "runs", `${captureId}.json`);
+  const fields = JSON.parse(await readFile(recordPath, "utf8"));
+  const command = { label: "fixture", sha256: "fixture", startedAt: fields.startedAt, endedAt: fields.startedAt + 1 };
+  const record = JSON.stringify({ ...fields, command });
+  await writeFile(recordPath, record, { mode: 0o600 });
+  const verdictPath = join(dir, "runs", `${captureId}.verdict.json`);
+  const verdict = JSON.stringify({ sha256: command.sha256, startedAt: command.startedAt, endedAt: command.endedAt, verdict: "passed" });
+  await writeFile(verdictPath, verdict, { mode: 0o600 });
+  assert.equal(runHistoryResult(dir, { captureId }).runs[0].command.verdict, "passed");
+  await writeFile(verdictPath, verdict + " ".repeat(128 * 1024), { mode: 0o600 });
+  assert.equal(runHistoryResult(dir, { captureId }).runs[0].command.verdict, undefined);
+  await writeFile(recordPath, record + " ".repeat(128 * 1024), { mode: 0o600 });
+  assert.deepEqual(runHistoryResult(dir, { captureId }).runs, []);
+});
 
 test("an interrupted indexed run recovers its complete disk tail and advances the original cursor", async t => {
   const { dir, captureId } = await savedRun(t);

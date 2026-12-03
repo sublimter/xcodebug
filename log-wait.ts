@@ -132,7 +132,7 @@ export async function checkRunEvidence(capture: Capture, options: {
   const deadline = AbortSignal.timeout(5_000);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   const search = (grep: string | RegExp | undefined) => grep === undefined ? undefined
-    : capture.search({ since, until, limit: 1, grep, signal }).catch(error => {
+    : capture.search({ since, until, limit: 1, grep, signal, excludeDiagnostics: true }).catch(error => {
       if (!signal.aborted) throw error;
       return undefined;
     });

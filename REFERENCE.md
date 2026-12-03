@@ -177,6 +177,8 @@ Use `logs format=jsonl` to receive one JSON object per captured line with
 empty result has no rows. `cursor`, `shown`, `missing`, and `truncated` are
 returned in the result metadata. `grep`, `context`, `limit`, and `since` work
 with either output format.
+Filtered replies also report `matchesShown` and `matchesOmitted`. Matching rows
+take priority over context; omitted matches and context have separate notices.
 `logFiles` lists the relevant retained files in order. `logFile` is the stable
 capture base path. A clipped line can reside in a rotated file.
 
@@ -637,10 +639,11 @@ and that a console reattach relaunched the app during the run.
 `await command="npm test" captureId=<id> successMatch="sync completed"
 failureMatch="sync failed"` requires a running capture. Both patterns are
 optional and accept `regex=true`. The command runs once. The assertions inspect
-the capture's exclusive cursor interval from command start through completion.
+the capture's exclusive cursor interval from command start through final capture
+drain. Tool-generated diagnostic rows do not satisfy business log patterns.
 A forbidden match fails the run regardless of the required match. Missing
 evidence or an interrupted capture yields `evidence_incomplete` when the
-assertions cannot be established. The reply includes the command exit code,
+assertions cannot be established, including an incomplete final drain. The reply includes the command exit code,
 the run `verdict`, and the matching line indices. A confirmed crash during the
 command gives `app_crashed`, even if the shell exits zero. Without log assertions,
 the shell's exit code, timeout and cancellation still control tool success.
@@ -780,6 +783,8 @@ session.
   Stop and bridge exit send the remaining batch after the pipes drain; reconnect
   retains the last delivered cursor. Batches report memory eviction separately
   from known matching omissions and name the retained files for omitted evidence.
+  Filtering business rows does not suppress connection coverage warnings; a new
+  gap is reported even if no business row matches.
   Session shutdown keeps final logs on disk without starting another model turn.
 - Bare `/xcodebug stop` (or `action=stop`) cancels executing and queued work and
   closes every running capture, including during a build or command with no
@@ -901,6 +906,8 @@ A bound command contributes a short label, SHA-256 and exit outcome. New clients
 also read its verdict from a companion file. When that file is unreadable, the
 v1 run record remains available to `history` and `export`. Finished records are
 retained for up to 30 days and at most 100 ended runs.
+Evidence indexes have a separate 16 MiB read budget for up to 512 saved segments;
+ordinary run records and command verdicts retain their 128 KiB read limit.
 
 
 ### `syslog`: attach without relaunching

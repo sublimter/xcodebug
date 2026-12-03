@@ -265,6 +265,108 @@ test("diagnostic messages stay one indexed disk row", { timeout: 10_000 }, async
   assert.match(text, /first line\\nsecond line/);
 });
 
+test("diagnostic disk identities follow retained files and ignore memory-only messages", async t => {
+  const memory = capture();
+  for (let index = 0; index < 20_001; index++) memory.pushDiagnostic("memory only");
+  assert.equal(memory.diagnosticIndices.size, 0);
+  assert.equal(memory.read({ limit: 1 }).total, 20_000);
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  c.pushDiagnostic("retained diagnostic");
+  assert.equal(c.diagnosticIndices.get(c.logFile).size, 1);
+  for (let index = 0; index < 3; index++) {
+    c.fileBytes = 50 * 1024 * 1024;
+    c.pushLine("out", `rotated ${index}`);
+  }
+  await (await c.snapshotLogFiles()).close();
+  assert.equal(c.diagnosticIndices.size, 0);
+});
+
+test("replacing a reconnect file keeps the new queued diagnostic identity", async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  c.pushDiagnostic("OLD_DIAGNOSTIC");
+  await (await c.snapshotLogFiles()).close();
+  c.restartBridge();
+  assert.equal(await c.waitForExit(5_000), true);
+  await fs.promises.rename(c.logFile, join(dir, "old.log"));
+  await writeFile(c.logFile, "2026-01-01T00:00:00.000Z FOREIGN\n");
+  c.resetForReconnect();
+  await c.start();
+  c.pushDiagnostic("NEW_DIAGNOSTIC");
+  await (await c.snapshotLogFiles()).close();
+  assert.deepEqual([...c.diagnosticIndices.get(c.logFile).keys()], [2]);
+  for (let index = 0; index < 20_000; index++) c.pushLine("out", "filler");
+  const found = await c.search({ since: 1, grep: "NEW_DIAGNOSTIC", excludeDiagnostics: true });
+  assert.equal(found.total, 0);
+  assert.equal(found.missing, 0);
+});
+
+test("reconnect drops an unwritten diagnostic identity while retaining its written prefix", async t => {
+  const dir = await directory(t);
+  const c = capture({ logDir: dir, args: ["-e", "setInterval(() => {}, 1000)"] });
+  t.after(async () => { c.stop(false); await c.waitForExit(5_000); });
+  interceptLogWrites(t, c.logFile, (fd, buffer, offset, length, position, callback) => {
+    if (!buffer.includes("LOST_DIAGNOSTIC")) return fs.write(fd, buffer, offset, length, position, callback);
+    fs.write(fd, buffer, offset, 12, position, error => callback(error ?? new Error("partial write")));
+  });
+  await c.start();
+  c.pushDiagnostic("KEPT_DIAGNOSTIC");
+  await (await c.snapshotLogFiles()).close();
+  c.pushDiagnostic("LOST_DIAGNOSTIC");
+  c.restartBridge();
+  assert.equal(await c.waitForExit(5_000), true);
+  c.resetForReconnect();
+  await c.start();
+  c.pushLine("out", "FRESH");
+  await (await c.snapshotLogFiles()).close();
+  assert.deepEqual([...c.diagnosticIndices.get(c.logFile).keys()], [1]);
+});
+
+test("append offset changes preserve completed diagnostic identity after a later partial write", async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  c.pushDiagnostic("OLD_" + "x".repeat(1500));
+  await (await c.snapshotLogFiles()).close();
+  c.restartBridge();
+  assert.equal(await c.waitForExit(5_000), true);
+  const createWriter = fs.createWriteStream;
+  let replaced = false;
+  t.mock.method(fs, "createWriteStream", (path, options) => createWriter(path, path === c.logFile ? { ...options, fs: {
+    open(path, flags, mode, callback) {
+      if (!replaced) {
+        replaced = true;
+        fs.renameSync(path, join(dir, "old.log"));
+        fs.writeFileSync(path, "2026-01-01T00:00:00.000Z FOREIGN\n");
+      }
+      fs.open(path, flags, mode, callback);
+    },
+    close: fs.close,
+    write(fd, buffer, offset, length, position, callback) {
+      if (buffer.includes("LOST_DIAGNOSTIC")) fs.write(fd, buffer, offset, 12, position, error => callback(error ?? new Error("partial write")));
+      else fs.write(fd, buffer, offset, length, position, callback);
+    },
+  } } : options));
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  c.resetForReconnect();
+  await c.start();
+  c.pushDiagnostic("VALID_NEW_DIAGNOSTIC");
+  await (await c.snapshotLogFiles()).close();
+  assert.equal(c.diagnosticIndices.get(c.logFile).get(2), fs.statSync(c.logFile).size);
+  c.pushDiagnostic("LOST_DIAGNOSTIC");
+  c.restartBridge();
+  assert.equal(await c.waitForExit(5_000), true);
+  c.resetForReconnect();
+  await c.start();
+  c.pushLine("out", "FRESH");
+  await (await c.snapshotLogFiles()).close();
+  for (let i = 0; i < 20_000; i++) c.pushLine("out", "filler");
+  const found = await c.search({ since: 1, grep: "VALID_NEW_DIAGNOSTIC", excludeDiagnostics: true });
+  assert.equal(found.total, 0);
+  assert.equal(found.missing, 1);
+});
+
 test("a replaced reconnect file cannot satisfy old indexed evidence", { timeout: 30_000 }, async t => {
   const dir = await directory(t);
   const c = await idleCapture(t, dir);
