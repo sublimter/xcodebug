@@ -1074,7 +1074,10 @@ test("a rotation to a new segment does not invalidate a disk search snapshot", {
 
 test("overwriting a snapshot segment retries the disk search with current indices", { timeout: 30_000 }, async t => {
   const dir = await directory(t);
-  const c = await idleCapture(t, dir);
+  const c = capture({ mode: "syslog", logDir: dir, args: ["-e", "setInterval(() => {}, 1000)"] });
+  t.after(async () => { c.stop(false); await c.waitForExit(5_000); });
+  await c.start();
+  c.pushLine("out", "[connected:test]");
   c.pushLine("out", "MARKER");
   for (let i = 0; i < 20_000; i++) c.pushLine("out", `filler ${i}`);
   assert.equal((await c.search({ grep: "MARKER" })).missing, 0);
@@ -1089,14 +1092,18 @@ test("overwriting a snapshot segment retries the disk search with current indice
         c.fileBytes = 50 * 1024 * 1024;
         c.pushLine("out", `rotated ${i}`);
       }
+      c.pushLine("out", "[disconnected:test]");
     }
     return original(...args);
   });
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
-  const found = await c.search({ grep: "MARKER" });
-  assert.deepEqual(found.lines, []);
-  assert.deepEqual([found.cursor, found.total, found.evicted, found.missing], [20_004, 0, 4, 4]);
+  const formatted = await formatLogLines(c, { since: 1, limit: 10, grep: "MARKER" });
+  assert.equal(formatted.cursor, 20_006);
+  assert.equal(formatted.coverageUnknown, true);
+  assert.deepEqual(formatted.coverageGaps.map(gap => gap.after), [20_006]);
+  assert.equal(formatted.total, 0);
+  assert.equal(formatted.missing, 5);
 });
 
 test("snapshot segment order is stable when the first writer identity arrives last", async t => {

@@ -20,6 +20,7 @@ const SOURCE_EXTENSIONS = new Set([
 
 /** Paths that never imply a rebuild of app or pod code. */
 const IGNORED_SEGMENTS = ["/Pods/", "/build/", "/.build/", "/DerivedData/", "/Carthage/", "/.git/"];
+const PRODUCT_DIRECTORY = /^\.xcodebug-products-[a-zA-Z0-9]{6}$/;
 
 /**
  * Config directories the engine ships under, i.e. agent state that may live
@@ -89,6 +90,7 @@ function isRelevant(path: string): boolean {
   // Agent state is not app source: a session file or skill under a config dir
   // must not trigger a device build.
   if (AGENT_STATE_DIRS.some((dir) => normalized.includes(`/${dir}/`))) return false;
+  if (path.split("/").some(segment => segment === ".xcodebug-build-cache" || PRODUCT_DIRECTORY.test(segment))) return false;
   // Anything else git reports can feed the build: a Podfile.rb, an .xcconfig,
   // an image dropped into a folder the project takes whole. A build that is
   // reused must not be older than its inputs, so the list is of what is known
@@ -244,9 +246,9 @@ export async function directorySignature(root: string, kind: "product" | "source
       for (const entry of await readdir(dir, { withFileTypes: true })) {
         const path = join(dir, entry.name);
         if (entry.isDirectory()) {
-          const skip = kind === "source"
+          const skip = (kind !== "product" && (entry.name === ".xcodebug-build-cache" || PRODUCT_DIRECTORY.test(entry.name))) || (kind === "source"
             ? IGNORED_SEGMENTS.includes(`/${entry.name}/`)
-            : kind === "package" && (entry.name === ".git" || (dir === root && entry.name === ".build"));
+            : kind === "package" && (entry.name === ".git" || (dir === root && entry.name === ".build")));
           if (!skip) pending.push(path);
           continue;
         }
@@ -316,6 +318,8 @@ async function readGitStatus(repoRoot: string): Promise<{ ok: boolean; records: 
       // Same brand set as isRelevant: keeping one list means the pathspec and the
       // filter cannot disagree about which directories are agent state.
       ...AGENT_STATE_DIRS.flatMap((dir) => [`:!${dir}`, `:!*/${dir}`]),
+      ":(glob,exclude)**/.xcodebug-build-cache/**",
+      ":(glob,exclude)**/.xcodebug-products-" + "[a-zA-Z0-9]".repeat(6) + "/**",
     ],
     { cwd: repoRoot, timeoutMs: 60_000, maxBytes: 8_000_000 },
   );

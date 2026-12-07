@@ -70,6 +70,27 @@ function diagnose(text, chunk = text.length) {
   return diagnostics.result();
 }
 
+function buildFixture(root, body) {
+  return `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const root = ${JSON.stringify(root)};
+const args = process.argv.slice(2);
+const configuration = args[args.indexOf('-configuration') + 1] ?? 'Debug';
+const products = args.findLast(arg => arg.startsWith('BUILD_DIR='))?.slice('BUILD_DIR='.length) ?? root;
+const directory = path.join(products, configuration + '-iphoneos');
+if (args.includes('-showBuildSettings')) {
+  console.log(JSON.stringify([{ target:'Probe', buildSettings:{
+    PRODUCT_TYPE:'com.apple.product-type.application', PLATFORM_NAME:'iphoneos',
+    TARGET_BUILD_DIR:directory, WRAPPER_NAME:'Probe.app', PRODUCT_BUNDLE_IDENTIFIER:'test.probe',
+    OBJROOT:args.find(arg => arg.startsWith('OBJROOT='))?.slice('OBJROOT='.length),
+  } }]));
+} else {
+${body}
+}
+`;
+}
+
 test("a compiler error is reported once, without the source the compiler draws under it", () => {
   assert.deepEqual(diagnose(COMPILE), { lines: COMPILE_ERRORS, omitted: 0 });
 });
@@ -146,7 +167,10 @@ test("a failed build reports its errors, not the build commands its output ends 
     `CompileC /tmp/Build/Other${i}.o /tmp/Other${i}.m normal arm64 (in target 'Pods' from project 'Pods')\n    cd /tmp/Pods\n    /usr/bin/clang -x objective-c filler ${i}\n\n`).join("");
   await writeFile(join(root, "stdout"), COMPILE + commands);
   await writeFile(join(root, "stderr"), VERDICT);
-  await writeFile(join(bin, "xcodebuild"), `#!/bin/sh\n/bin/cat '${root}/stdout'\n/bin/cat '${root}/stderr' >&2\nexit 65\n`, { mode: 0o755 });
+  await writeFile(join(bin, "xcodebuild"), buildFixture(root, `
+process.stdout.write(fs.readFileSync(path.join(root,'stdout')));
+process.stderr.write(fs.readFileSync(path.join(root,'stderr')));
+process.exitCode = 65;`), { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
   t.after(async () => {
@@ -181,7 +205,9 @@ test("scheme separators cannot move build logs or permission changes outside the
   await mkdir(bin);
   await mkdir(outside);
   await chmod(outside, 0o755);
-  await writeFile(join(bin, "xcodebuild"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${root}/argv'\nexit 65\n`, { mode: 0o755 });
+  await writeFile(join(bin, "xcodebuild"), buildFixture(root, `
+fs.writeFileSync(path.join(root,'argv'),args.join('\\n'));
+process.exit(65);`), { mode: 0o755 });
   const previousPath = process.env.PATH;
   process.env.PATH = `${bin}:${previousPath}`;
   t.after(async () => {
@@ -207,7 +233,9 @@ test("a build timeout reports the effective budget instead of treating normal pr
   const root = await mkdtemp(join(tmpdir(), "xcodebug-build-timeout-"));
   const bin = join(root, "bin");
   await mkdir(bin);
-  await writeFile(join(bin, "xcodebuild"), "#!/bin/sh\nprintf 'ProcessInfoPlistFile normal build progress\\n'\nexec /bin/sleep 1\n", { mode: 0o755 });
+  await writeFile(join(bin, "xcodebuild"), buildFixture(root, `
+console.log('ProcessInfoPlistFile normal build progress');
+setTimeout(() => {}, 1000);`), { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
   t.after(async () => {
@@ -232,7 +260,7 @@ test("an explicit one-hour build timeout emits no still-running reminder", { tim
     process.env.PATH = oldPath;
     await rm(root, { recursive: true, force: true });
   });
-  await writeFile(join(root, "xcodebuild"), "#!/bin/sh\nexec /bin/sleep 2\n", { mode: 0o755 });
+  await writeFile(join(root, "xcodebuild"), buildFixture(root, `setTimeout(() => {}, 2000);`), { mode: 0o755 });
   process.env.PATH = `${root}:${oldPath}`;
   const schedule = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
@@ -257,19 +285,14 @@ test("the one-hour reminder lets a default build finish", { timeout: 5_000 }, as
     process.env.PATH = oldPath;
     await rm(root, { recursive: true, force: true });
   });
-  await mkdir(join(root, "Probe.app"));
-  const settings = JSON.stringify([{ target: "Probe", buildSettings: {
-    PRODUCT_TYPE: "com.apple.product-type.application", PLATFORM_NAME: "iphoneos",
-    TARGET_BUILD_DIR: root, WRAPPER_NAME: "Probe.app", PRODUCT_BUNDLE_IDENTIFIER: "test.probe",
-  } }]);
-  await writeFile(join(root, "settings.json"), settings);
-  await writeFile(join(root, "xcodebuild"), `#!/bin/sh
-case " $* " in
-  *" -showBuildSettings "*) exec /bin/cat '${join(root, "settings.json")}' ;;
-esac
-while [ ! -f '${release}' ]; do /bin/sleep 0.01; done
-echo 'compiled after reminder'
-`, { mode: 0o755 });
+  await writeFile(join(root, "xcodebuild"), buildFixture(root, `
+  const timer = setInterval(() => {
+    if (!fs.existsSync(${JSON.stringify(release)})) return;
+    clearInterval(timer);
+    fs.mkdirSync(path.join(directory, 'Probe.app'), { recursive: true });
+    console.log('compiled after reminder');
+  }, 10);
+`), { mode: 0o755 });
   process.env.PATH = `${root}:${oldPath}`;
   const schedule = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>

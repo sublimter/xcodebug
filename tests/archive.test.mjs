@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pruneLogs } from "../archive.ts";
+import { withBuildCache } from "../build-cache.ts";
 
 const NOW = Date.UTC(2026, 10, 20);
 const AGE = 24 * 60 * 60 * 1_000;
@@ -44,6 +45,89 @@ async function ageContents(path) {
   }
   await age(path);
 }
+
+async function buildProduct(dir, suffix, marker = {}) {
+  const path = join(dir, `.xcodebug-products-${suffix}`);
+  await mkdir(path, { mode: 0o700 });
+  await mkdir(join(path, "Z.app"));
+  await writeFile(join(path, "Z.app", "resource"), "saved app");
+  await writeFile(join(path, "owner.json"), JSON.stringify({
+    kind: "xcodebug.build-products", version: 1, pid: DEAD_PID, createdAt: OLD, ...marker,
+  }), { mode: 0o600 });
+  await ageContents(path);
+  return path;
+}
+
+test("product pruning removes expired dead-owner apps and preserves active, fresh and unknown roots", async t => {
+  const dir = await fixture(t, pid => {
+    if (pid === process.pid) return;
+    throw Object.assign(new Error("absent"), { code: "ESRCH" });
+  });
+  const expired = await buildProduct(dir, "abc123");
+  const active = await buildProduct(dir, "abc124", { pid: process.pid });
+  const fresh = await buildProduct(dir, "abc125");
+  await age(fresh, NOW);
+  const foreign = await buildProduct(dir, "abc126", { kind: "another-tool" });
+  await pruneLogs(dir, AGE);
+  await assert.rejects(lstat(expired), { code: "ENOENT" });
+  for (const path of [active, fresh, foreign]) {
+    assert.equal(await readFile(join(path, "Z.app", "resource"), "utf8"), "saved app");
+  }
+});
+
+test("product pruning retains the marker after partial failure and can retry without a new retention delay", async t => {
+  const dir = await fixture(t);
+  const path = await buildProduct(dir, "abc127");
+  await mkdir(join(path, "Products"));
+  await writeFile(join(path, "Products", "resource"), "temporary product");
+  const readOnly = join(path, "Z.app", "ReadOnly");
+  await mkdir(readOnly);
+  await writeFile(join(readOnly, "resource"), "held resource");
+  await chmod(readOnly, 0o555);
+  await ageContents(path);
+  const originalRemove = fs.promises.rm.bind(fs.promises);
+  let failed = false;
+  mockFilesystem(t, "rm", async (target, options) => {
+    if (target === join(path, "Z.app") && !failed) {
+      failed = true;
+      throw Object.assign(new Error("held resource"), { code: "EACCES" });
+    }
+    return originalRemove(target, options);
+  });
+  await pruneLogs(dir, AGE);
+  await assert.rejects(lstat(join(path, "Products")), { code: "ENOENT" });
+  assert.equal(await readFile(join(path, "Z.app", "resource"), "utf8"), "saved app");
+  assert.equal(JSON.parse(await readFile(join(path, "owner.json"), "utf8")).kind, "xcodebug.build-products");
+  await chmod(readOnly, 0o755);
+  await pruneLogs(dir, AGE);
+  await assert.rejects(lstat(path), { code: "ENOENT" });
+});
+
+test("product pruning preserves a marker refreshed while its former owner was being read", async t => {
+  const dir = await fixture(t);
+  const path = await buildProduct(dir, "abc128");
+  const markerPath = join(path, "owner.json");
+  const originalOpen = fs.promises.open.bind(fs.promises);
+  let changed = false;
+  mockFilesystem(t, "open", async (target, ...args) => {
+    const handle = await originalOpen(target, ...args);
+    if (target === markerPath && !changed) {
+      const originalRead = handle.readFile.bind(handle);
+      handle.readFile = async (...readArgs) => {
+        const text = await originalRead(...readArgs);
+        changed = true;
+        await writeFile(markerPath, JSON.stringify({ kind: "xcodebug.build-products", version: 1,
+          pid: process.pid, createdAt: NOW }), { mode: 0o600 });
+        return text;
+      };
+    }
+    return handle;
+  });
+  await pruneLogs(dir, AGE);
+  assert.equal(changed, true);
+  assert.equal(JSON.parse(await readFile(markerPath, "utf8")).pid, process.pid);
+  assert.equal(await readFile(join(path, "Z.app", "resource"), "utf8"), "saved app");
+});
 
 function mockFilesystem(t, method, implementation) {
   t.mock.method(fs.promises, method, implementation);
@@ -166,6 +250,106 @@ test("symlink roots and either symlink payload never affect outside targets", as
   assert.ok((await lstat(rootLink)).isSymbolicLink());
   assert.deepEqual((await readdir(join(dir, "outside-directory"))).sort(), ["launch.json", "owner.json"]);
   for (const path of paths) assert.deepEqual((await readdir(path)).sort(), ["launch.json", "owner.json"]);
+});
+
+test("pruning a symlink log root preserves expired logs in its target", async t => {
+  const dir = await fixture(t);
+  const log = join(dir, "build-old.log");
+  await writeFile(log, "keep me");
+  await age(log);
+  const link = join(dir, "linked-logs");
+  await symlink(dir, link);
+  await pruneLogs(link, AGE);
+  assert.equal(await readFile(log, "utf8"), "keep me");
+});
+
+test("cache pruning removes expired and over-budget payloads while preserving active builds", async t => {
+  const dir = await fixture(t, pid => {
+    if (pid !== process.pid) throw Object.assign(new Error("absent"), { code: "ESRCH" });
+  });
+  const cache = join(dir, ".xcodebug-build-cache");
+  const seed = async (key, at) => {
+    const root = join(cache, key.repeat(64));
+    await withBuildCache(root, undefined, async products => {
+      await mkdir(join(root, "DerivedData"));
+      await writeFile(join(root, "DerivedData", "build.db"), "cache");
+      await writeFile(join(products, "artifact"), "product");
+    });
+    await age(join(root, "Products"), at);
+    return root;
+  };
+  const expired = await seed("a", OLD);
+  const oversized = await seed("b", NOW - 1_000);
+  await truncate(join(oversized, "DerivedData", "build.db"), 21 * 1024 ** 3);
+  const fresh = await seed("c", NOW);
+  const active = await seed("d", OLD);
+  await withBuildCache(active, undefined, async products => {
+    await age(join(active, "lock"));
+    await pruneLogs(dir, AGE);
+    assert.equal(await readFile(join(products, "artifact"), "utf8"), "product");
+    assert.equal(await readFile(join(active, "DerivedData", "build.db"), "utf8"), "cache");
+  });
+  for (const root of [expired, oversized]) {
+    assert.deepEqual(await readdir(root), ["lock"]);
+  }
+  assert.equal(await readFile(join(fresh, "DerivedData", "build.db"), "utf8"), "cache");
+});
+
+test("overlapping cache sweeps apply one budget to both idle entries", { timeout: 10_000 }, async t => {
+  const dir = await fixture(t, pid => assert.equal(pid, process.pid));
+  const files = ["a", "b"].map(key => join(dir, ".xcodebug-build-cache", key.repeat(64), "Products"));
+  const bytes = 12 * 1024 ** 3;
+  for (const [i, path] of files.entries()) {
+    await mkdir(path, { recursive: true, mode: 0o700 });
+    await writeFile(join(path, "artifact"), "");
+    await truncate(join(path, "artifact"), bytes);
+    await age(path, NOW - i * 1000);
+  }
+  const [newer, older] = files.map(path => join(path, "artifact"));
+  const newerRead = Promise.withResolvers();
+  const olderRead = Promise.withResolvers();
+  const resumeNewer = Promise.withResolvers();
+  const resumeOlder = Promise.withResolvers();
+  const original = fs.promises.lstat;
+  mockFilesystem(t, "lstat", async (path, ...args) => {
+    const info = await original(path, ...args);
+    if (path === newer) { newerRead.resolve(); await resumeNewer.promise; }
+    if (path === older) { olderRead.resolve(); await resumeOlder.promise; }
+    return info;
+  });
+  const first = pruneLogs(dir, AGE);
+  let second;
+  try {
+    await Promise.race([newerRead.promise, first.then(() => assert.fail("cleanup never inspected the newer cache"))]);
+    second = pruneLogs(dir, AGE);
+    const skipped = await Promise.race([second.then(() => true), olderRead.promise.then(() => false)]);
+    if (skipped) resumeOlder.resolve();
+    resumeNewer.resolve();
+    await first;
+  } finally {
+    resumeNewer.resolve();
+    resumeOlder.resolve();
+    await Promise.all([first, second]);
+  }
+  assert.equal((await original(newer)).size, bytes);
+  await assert.rejects(original(older), { code: "ENOENT" });
+});
+
+test("cache maintenance reclaims a root lock whose PID now identifies a different process", async t => {
+  const dir = await fixture(t, pid => assert.equal(pid, process.pid));
+  const cache = join(dir, ".xcodebug-build-cache");
+  const products = join(cache, "a".repeat(64), "Products");
+  const product = join(products, "artifact");
+  await mkdir(products, { recursive: true, mode: 0o700 });
+  await writeFile(product, "expired");
+  await age(products);
+  const lock = join(cache, "lock");
+  await mkdir(lock, { mode: 0o700 });
+  await writeFile(join(lock, "owner-00000000-0000-0000-0000-000000000000.json"),
+    JSON.stringify({ kind: "xcodebug.build-cache-lock", version: 2, pid: process.pid, startTime: 1_000 }), { mode: 0o600 });
+
+  await pruneLogs(dir, AGE);
+  await assert.rejects(lstat(product), { code: "ENOENT" });
 });
 
 test("revalidation preserves a directory made fresh or given unknown content during inspection", async t => {

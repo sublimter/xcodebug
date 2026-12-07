@@ -15,9 +15,10 @@
  * MySDK-style NSLog lines appear only in the live channel.
  */
 import { constants, type Stats } from "node:fs";
-import { lstat, mkdir, open, readdir, rm, rmdir, stat, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rm, rmdir, stat, unlink, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { runCommand, timestamp } from "./exec.ts";
+import { pruneBuildCaches } from "./build-cache.ts";
 
 export interface ArchiveResult {
   ok: boolean;
@@ -65,6 +66,76 @@ export async function clearArchives(workDir: string): Promise<{ removed: number;
 /** The files this extension writes: build, capture and pod install logs, and pulled crash reports. */
 const OWN_LOG = /^(?:build|console|syslog|pod-install|crash)-.+\.(?:log(?:\.\d+)?|ips)$/;
 const DIAGNOSTIC_DIRECTORY = /^diagnostics-[a-zA-Z0-9]{6}$/;
+const PRODUCT_DIRECTORY = /^\.xcodebug-products-[a-zA-Z0-9]{6}$/;
+
+const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino
+  && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+
+async function pruneBuildProduct(path: string, cutoff: number): Promise<void> {
+  const inspect = async (expectedDirectory?: Stats) => {
+    const directory = await lstat(path);
+    if (!directory.isDirectory() || (expectedDirectory ? !same(directory, expectedDirectory) : directory.mtimeMs >= cutoff) ||
+        (directory.mode & 0o077) !== 0 || (process.getuid && directory.uid !== process.getuid())) return;
+    const names = (await readdir(path)).sort();
+    if (!names.includes("owner.json") || names.some(name => name !== "owner.json" && name !== "Products" && !name.endsWith(".app"))) return;
+    const payload: { name: string; info: Stats }[] = [];
+    for (const name of names.filter(name => name !== "owner.json")) {
+      const info = await lstat(join(path, name));
+      if (!info.isDirectory() || info.uid !== directory.uid) return;
+      payload.push({ name, info });
+    }
+    const markerPath = join(path, "owner.json");
+    const markerInfo = await lstat(markerPath);
+    if (!markerInfo.isFile() || markerInfo.size > 1_024 || markerInfo.uid !== directory.uid ||
+        (markerInfo.mode & 0o077) !== 0 || markerInfo.mtimeMs >= cutoff) return;
+    const marker = await open(markerPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let text: string;
+    try {
+      if (!same(await marker.stat(), markerInfo)) return;
+      text = await marker.readFile({ encoding: "utf8" });
+      if (!same(await marker.stat(), markerInfo)) return;
+    } finally {
+      await marker.close();
+    }
+    const owner = JSON.parse(text);
+    if (!owner || typeof owner !== "object" || Array.isArray(owner) || Object.keys(owner).length !== 4 ||
+        owner.kind !== "xcodebug.build-products" || owner.version !== 1 ||
+        !Number.isSafeInteger(owner.pid) || owner.pid <= 0 ||
+        !Number.isSafeInteger(owner.createdAt) || owner.createdAt < 0 || owner.createdAt >= cutoff) return;
+    try {
+      process.kill(owner.pid, 0);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") return;
+    }
+    if (!same(await lstat(markerPath), markerInfo) || !same(await lstat(path), directory)) return;
+    return { directory, markerInfo, text, payload };
+  };
+
+  const initial = await inspect();
+  if (!initial) return;
+  let expectedDirectory = initial.directory;
+  try {
+    for (const entry of initial.payload) {
+      const current = await inspect(expectedDirectory);
+      if (!current || current.text !== initial.text || !same(current.markerInfo, initial.markerInfo) ||
+          !same(await lstat(join(path, entry.name)), entry.info)) return;
+      await rm(join(path, entry.name), { recursive: true, force: true });
+      expectedDirectory = await lstat(path);
+      if (expectedDirectory.dev !== initial.directory.dev || expectedDirectory.ino !== initial.directory.ino) return;
+    }
+  } catch (error) {
+    // Our own partial cleanup must not postpone an otherwise-expired retry.
+    if (same(await lstat(path), expectedDirectory) && same(await lstat(join(path, "owner.json")), initial.markerInfo)) {
+      await utimes(path, initial.directory.atime, initial.directory.mtime);
+    }
+    throw error;
+  }
+  const current = await inspect(expectedDirectory);
+  if (!current || current.payload.length || current.text !== initial.text || !same(current.markerInfo, initial.markerInfo)) return;
+  await unlink(join(path, "owner.json"));
+  await rmdir(path);
+}
 
 async function pruneDiagnosticBundle(path: string, cutoff: number): Promise<void> {
   const directory = await lstat(path);
@@ -81,8 +152,6 @@ async function pruneDiagnosticBundle(path: string, cutoff: number): Promise<void
 
 /** Reclaim only expired, marked launch results whose owning process is definitely gone. */
 async function pruneLaunchResult(path: string, cutoff: number): Promise<void> {
-  const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino
-    && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
   const inspect = async (expectedDirectory?: Stats) => {
     const directory = await lstat(path);
     if (!directory.isDirectory() || (expectedDirectory
@@ -153,28 +222,42 @@ async function pruneLaunchResult(path: string, cutoff: number): Promise<void> {
  * running keeps its log fresh, and a file xcodebug did not name is left alone.
  * Owned launch-result leftovers additionally require an expired marker and a
  * definitely absent owner; unmarked or uncertain directories are left alone.
+ * Returns false if another operation is already maintaining the build cache.
  */
-export async function pruneLogs(logDir: string, maxAgeMs: number): Promise<void> {
+export async function pruneLogs(logDir: string, maxAgeMs: number, signal?: AbortSignal): Promise<boolean> {
+  signal?.throwIfAborted();
   let entries: string[];
   try {
+    const info = await lstat(logDir);
+    signal?.throwIfAborted();
+    if (!info.isDirectory()) return true;
     entries = await readdir(logDir);
   } catch {
-    return;
+    signal?.throwIfAborted();
+    return true;
   }
   const cutoff = Date.now() - maxAgeMs;
   for (const name of entries) {
+    signal?.throwIfAborted();
     const launchResult = name.startsWith(".xcodebug-launch-") && name.length > ".xcodebug-launch-".length;
     const diagnostics = DIAGNOSTIC_DIRECTORY.test(name);
-    if (!OWN_LOG.test(name) && !launchResult && !diagnostics) continue;
+    const products = PRODUCT_DIRECTORY.test(name);
+    if (!OWN_LOG.test(name) && !launchResult && !diagnostics && !products) continue;
     const path = join(logDir, name);
     try {
       if (launchResult) await pruneLaunchResult(path, cutoff);
       else if (diagnostics) await pruneDiagnosticBundle(path, cutoff);
+      else if (products) await pruneBuildProduct(path, cutoff);
       else if ((await stat(path)).mtimeMs < cutoff) await rm(path, { force: true });
     } catch {
       // A log or owned result that cannot be removed is not worth failing a run over.
     }
   }
+  let maintenanceComplete = true;
+  try { maintenanceComplete = await pruneBuildCaches(logDir, cutoff, signal); }
+  catch { /* Cache maintenance must not fail the action. */ }
+  signal?.throwIfAborted();
+  return maintenanceComplete;
 }
 
 /** Recursive size of a file or directory, in bytes. */

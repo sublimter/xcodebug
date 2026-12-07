@@ -363,6 +363,18 @@ Configured workspace, project and derived-data paths are relative to this file;
 explicit paths and relative `xcodebuildArgs` are resolved by the invocation
 directory and Xcode respectively. Arguments are ordered argv elements, not a
 shell string. Explicit options take precedence over configuration.
+Builds use a target-specific DerivedData subdirectory under `derivedDataPath`.
+Set this option directly. `xcodebuildArgs` cannot contain `-derivedDataPath`.
+Build preflight checks that every reported target's effective `OBJROOT` matches
+the isolated intermediates path, including when an xcconfig supplies settings.
+If omitted, xcodebug stores DerivedData in its build cache. On build, launch,
+syslog or export, maintenance runs at most once a day per session. A session
+that skips maintenance while the cache root is busy can retry on its next action.
+Stopping an action cancels its pending cache scan. The maintenance lock records
+the process start time when available to identify reused PIDs. Maintenance prunes
+inactive cache contents older than 30 days and retains up to 20 GiB of eligible
+cache contents. Active caches and explicitly configured DerivedData directories
+are excluded.
 
 Define named overrides under `profiles`, for example
 `"profiles": {"qa": {"scheme": "MyAppQA", "configuration": "Release"}}`.

@@ -24,7 +24,7 @@ import { runtimeVersion } from "./version.ts";
 import { commandIdentity, pruneRunHistory, RunHistory, runHistoryResult, type RunIdentity } from "./history.ts";
 import { readHistoricalLogs } from "./historical-logs.ts";
 import { describeDevices, diagnoseDevices, installedAppPath, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
-import { asRecord, asString, lastLines, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
+import { asRecord, asString, lastLines, prepareLogDirectory, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
 import { buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
 import { checkPodLockSync, describeChanges, detectChanges, directorySignature, podSourceChangesSince, runPodInstall, type ChangeReport, type PodSourceChange } from "./changes.ts";
 import { clearArchives, pruneLogs } from "./archive.ts";
@@ -86,8 +86,7 @@ interface SessionState {
    * last entry is the most recent build.
    */
   builds: Map<string, { fingerprint: string; gitHead?: string; appPath: string; product: string; logFile: string; bundleId?: string; executable?: string }>;
-  /** Old logs are cleared once per session, by its first run. */
-  logsPruned?: boolean;
+  lastPrunedAt?: number;
   /** Podfile directory -> Git baseline, source rules, and file changes applied by the last install. */
   installedPodFiles: Map<string, {
     gitHead?: string;
@@ -1572,13 +1571,19 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       throw configRead.error;
     }
 
-    // The first run of a session clears out the logs nothing has written to in
-    // a while, before it adds its own.
-    if (!state.logsPruned && (action === "build" || action === "launch" || action === "syslog" || action === "export")) {
-      state.logsPruned = true;
-      await pruneLogs(logDir(ctx), LOG_RETENTION_MS);
-      try { pruneRunHistory(logDir(ctx), LOG_RETENTION_MS); }
-      catch (error) { console.error("[xcodebug] could not prune run history:", error); }
+    // Also maintain caches in sessions that stay open for more than a day.
+    const now = Date.now();
+    if (now - (state.lastPrunedAt ?? -Infinity) >= 86_400_000 &&
+        (action === "build" || action === "launch" || action === "syslog" || action === "export")) {
+      const maintenanceComplete = await pruneLogs(logDir(ctx), LOG_RETENTION_MS, signal);
+      signal?.throwIfAborted();
+      try {
+        await prepareLogDirectory(logDir(ctx));
+        signal?.throwIfAborted();
+        pruneRunHistory(logDir(ctx), LOG_RETENTION_MS);
+      } catch (error) { console.error("[xcodebug] could not prune run history:", error); }
+      signal?.throwIfAborted();
+      if (maintenanceComplete) state.lastPrunedAt = now;
     }
 
     if (action === "feedback") {

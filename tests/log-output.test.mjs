@@ -33,6 +33,34 @@ test("live log reads report connection gaps even with no matches or JSONL rows",
   assert.deepEqual(fresh.coverageGaps, []);
 });
 
+test("context reports a bridge exit at the pinned cursor", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "xcodebug-context-coverage-"));
+  const c = new Capture({ mode: "syslog", deviceId: "d", deviceLabel: "Test", bundleId: "app", command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], logDir: dir });
+  t.after(async () => { c.stop(false); await c.waitForExit(3000); await rm(dir, { recursive: true, force: true }); });
+  await c.start();
+  c.pushLine("out", "[connected:d]");
+  const since = c.status().cursor;
+  c.pushLine("out", "before");
+  c.pushLine("out", "TARGET");
+  const { cursor, pid } = c.status();
+  const search = c.search.bind(c);
+  t.mock.method(c, "search", async options => {
+    const result = await search(options);
+    if (options.ranges) {
+      process.kill(pid, "SIGTERM");
+      assert.equal(await c.waitForExit(3000), true);
+      c.pushLine("out", "after snapshot");
+    }
+    return result;
+  });
+  const result = await formatLogLines(c, { since, limit: 10, grep: "TARGET", context: 1 });
+  assert.equal(result.cursor, cursor);
+  assert.equal(result.coverageUnknown, true);
+  assert.deepEqual(result.coverageGaps.map(gap => gap.after), [cursor]);
+  assert.match(result.text, /before/);
+  assert.doesNotMatch(result.text, /after snapshot/);
+});
+
 test("log output bounds UTF-8 bytes and explicitly identifies truncated evidence", async () => {
   const c = capture();
   for (let i = 0; i < 200; i++) c.pushLine("out", `marker ${i} ` + "汉😀".repeat(5000));

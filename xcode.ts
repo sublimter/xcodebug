@@ -5,9 +5,11 @@
  * bridges the app's stdout/stderr and, with OS_ACTIVITY_DT_MODE=YES, its
  * os_log output as well. No jailbreak and no debugger attach are involved.
  */
-import { writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
-import { asString, lastLines, prepareLogDirectory, runCommand, timestamp } from "./exec.ts";
+import { mkdtemp, readdir, readlink, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { asRecord, asString, lastLines, prepareLogDirectory, runCommand, timestamp } from "./exec.ts";
+import { withBuildCache } from "./build-cache.ts";
 import { appBuildSettings } from "./project.ts";
 import { BuildProgressTracker, formatProgress } from "./progress.ts";
 import { BUILD_REMINDER_SECONDS } from "./parameters.ts";
@@ -125,6 +127,36 @@ async function readPlistValue(appPath: string, key: string): Promise<string | un
   return asString(result.stdout.trim());
 }
 
+async function saveBuildProduct(appPath: string, products: string, directory: string, signal?: AbortSignal): Promise<string> {
+  const app = await realpath(appPath);
+  if (!app.startsWith(products + sep)) throw new Error("The built app is outside this build's product directory.");
+  const pending = [app];
+  for (let path = pending.pop(); path !== undefined; path = pending.pop()) {
+    signal?.throwIfAborted();
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      const child = join(path, entry.name);
+      if (entry.isDirectory()) pending.push(child);
+      else if (entry.isSymbolicLink() && (isAbsolute(await readlink(child)) || !(await realpath(child)).startsWith(app + sep))) {
+        throw new Error(`The app contains a link that cannot be preserved outside the product directory: ${child}`);
+      }
+    }
+  }
+  signal?.throwIfAborted();
+  const saved = join(directory, basename(appPath));
+  await rename(app, saved);
+  return saved;
+}
+
+async function canonicalBuildPath(path: string): Promise<string> {
+  try { return await realpath(path); }
+  catch (error) {
+    // Xcode can report a path whose parent exists but whose output does not yet.
+    const parent = dirname(path);
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === path) throw error;
+    return join(await canonicalBuildPath(parent), basename(path));
+  }
+}
+
 export async function buildForDevice(
   target: BuildTarget,
   device: DeviceInfo,
@@ -139,123 +171,187 @@ export async function buildForDevice(
   },
 ): Promise<BuildOutcome> {
   const started = Date.now();
-  const logFile = join(options.logDir, `build-${target.scheme.replace(/[\\/]/g, "_")}-${timestamp()}.log`);
-  await prepareLogDirectory(dirname(logFile));
+  await prepareLogDirectory(options.logDir);
 
-  const args = [...targetFlags(target), "-destination", destination(device), "build"];
-  const tracker = new BuildProgressTracker();
-  // One per stream: each is split into lines on its own.
-  const diagnostics = { stdout: new BuildDiagnostics(), stderr: new BuildDiagnostics() };
-  const onProgress = options.onProgress;
-  let progressTimer: ReturnType<typeof setTimeout> | undefined;
-  const reminder = "Build has run for one hour and is still running. Use xcodebug stop to cancel it.";
-  let reminded = false;
-  const showProgress = () => onProgress?.(`${formatProgress(tracker.snapshot())}${reminded ? " · over one hour" : ""}`);
-  const building = runCommand("xcodebuild", args, {
-    cwd: options.cwd,
-    timeoutMs: options.timeoutMs,
-    maxBytes: 12_000_000,
-    signal: options.signal,
-    onChunk: (stream, chunk) => {
-      diagnostics[stream].update(chunk);
-      if (!onProgress) return;
-      tracker.update(stream, chunk);
-      progressTimer ??= setTimeout(() => {
-        progressTimer = undefined;
-        showProgress();
-      }, 500);
-    },
-  });
-  const reminderMs = BUILD_REMINDER_SECONDS * 1000;
-  const reminderTimer = options.timeoutMs > 0 && options.timeoutMs <= reminderMs ? undefined : setTimeout(() => {
-    if (options.signal?.aborted) return;
-    reminded = true;
-    showProgress();
-    options.onReminder?.(reminder);
-  }, reminderMs);
-  reminderTimer?.unref();
-  const result = await building.finally(() => {
-    clearTimeout(progressTimer);
-    clearTimeout(reminderTimer);
-  });
-  // Say so when the cap cut the head: a log that silently starts mid-build reads
-  // like a truncated file the user has to explain away.
-  const dropped = result.truncated
-    ? "[xcodebug] output exceeded the size cap; the beginning was dropped and this log keeps the tail.\n\n"
-    : "";
-  const budget = options.timeoutMs > 0 ? `${options.timeoutMs / 1000}s` : "none (one-hour reminder)";
-  const reminderNote = reminded ? "\nnote: a reminder was issued after one hour of building" : "";
-  await writeFile(logFile, `$ xcodebuild ${args.join(" ")}\n[xcodebug] build timeout budget: ${budget}${reminderNote}\n\n${dropped}${result.stdout}\n${result.stderr}`, { mode: 0o600 });
-
-  const durationMs = Date.now() - started;
-  if (result.code !== 0) {
-    const final = tracker.finish("failed");
-    options.onProgress?.(formatProgress(final));
-    const reason = result.timedOut
-      ? `build timed out (budget ${options.timeoutMs / 1000}s; elapsed ${(durationMs / 1000).toFixed(1)}s)`
-      : `build failed (exit ${result.code})`;
-    const found = [diagnostics.stdout.result(), diagnostics.stderr.result()];
-    const errors = found.flatMap((each) => each.lines);
-    const omitted = found.reduce((sum, each) => sum + each.omitted, 0);
-    // xcodebuild closes stderr with its own account: the verdict and the
-    // commands that failed.
-    const verdictAt = result.stderr.lastIndexOf("** BUILD ");
-    const verdict = verdictAt < 0 ? [] : result.stderr.slice(verdictAt).split("\n").filter((line) => line.trim()).slice(0, 12);
-    const detail =
-      errors.length > 0
-        ? [...errors, omitted > 0 ? `(+${omitted} more error(s) in the log)` : "", ...verdict].filter(Boolean).join("\n")
-        : // Nothing called itself an error, so the end of the output is all there is.
-          lastLines(`${result.stderr}\n${result.stdout}`, 25);
-    return {
-      ok: false,
-      logFile,
-      exitCode: result.code,
-      timedOut: result.timedOut,
-      durationMs,
-      summary: `${reason}\n${detail}${reminderNote}`,
-    };
-  }
-  onProgress?.("build · locating App product");
-  // Resolve the product path from the SAME destination the build used. Without
-  // -destination, xcodebuild reports the default platform (maccatalyst for a
-  // framework scheme), and appPath would point at the wrong product.
-  const settings = await runCommand(
-    "xcodebuild",
-    [...targetFlags(target), "-destination", destination(device), "-showBuildSettings", "-json"],
-    {
-      cwd: options.cwd,
-      timeoutMs: 120_000,
-      maxBytes: 4_000_000,
-      signal: options.signal,
-    },
-  );
+  options.signal?.throwIfAborted();
+  const directory = await mkdtemp(join(await realpath(options.logDir), ".xcodebug-products-"));
+  const logFile = join(options.logDir, `build-${target.scheme.replace(/[\\/]/g, "_")}-${timestamp()}-${basename(directory).slice(-6)}.log`);
+  const logRoot = dirname(directory);
+  const key = createHash("sha256").update(JSON.stringify([
+    "isolated-derived-data-v1",
+    targetFlags(target), await realpath(options.cwd), device.udid ?? device.id,
+    ...(target.derivedDataPath ? [logRoot] : []),
+  ])).digest("hex");
+  const cache = join(logRoot, ".xcodebug-build-cache", key);
+  let saved = false;
+  let outcome: BuildOutcome | undefined;
   try {
-    if (settings.code !== 0 || settings.truncated) {
-      throw new Error(settings.truncated ? "xcodebuild -showBuildSettings output was truncated." :
-        `xcodebuild -showBuildSettings failed (exit ${settings.code}): ${lastLines(settings.stderr || settings.stdout, 5)}`);
+    await writeFile(join(directory, "owner.json"), JSON.stringify({
+      kind: "xcodebug.build-products", version: 1, pid: process.pid, createdAt: Date.now(),
+    }), { mode: 0o600, flag: "wx" });
+    outcome = await withBuildCache(cache, options.signal, async products => {
+      const derivedDataPath = target.derivedDataPath ? join(target.derivedDataPath, key) : join(cache, "DerivedData");
+      const objectRoot = resolve(options.cwd, derivedDataPath, "Build", "Intermediates.noindex");
+      const flags = [...targetFlags({ ...target, derivedDataPath }), `SYMROOT=${products}`, `BUILD_DIR=${products}`,
+        `OBJROOT=${objectRoot}`];
+      const query = [...flags, "-destination", destination(device), "-showBuildSettings", "-json"];
+      options.onProgress?.("build · resolving App product");
+      const settings = await runCommand("xcodebuild", query, {
+        cwd: options.cwd, timeoutMs: 120_000, maxBytes: 4_000_000, signal: options.signal,
+      });
+      let values: Record<string, unknown>;
+      let appPath: string;
+      try {
+        if (settings.code !== 0 || settings.truncated) {
+          throw new Error(settings.truncated ? "xcodebuild -showBuildSettings output was truncated." :
+            `xcodebuild -showBuildSettings failed (exit ${settings.code}): ${lastLines(settings.stderr || settings.stdout, 5)}`);
+        }
+        const rows: unknown = JSON.parse(settings.stdout);
+        const selected = appBuildSettings(rows, target.scheme);
+        if (!selected) throw new Error(`No installable iOS app target in scheme ${target.scheme}.`);
+        values = selected;
+        const buildDir = asString(values.TARGET_BUILD_DIR);
+        const wrapper = asString(values.WRAPPER_NAME ?? values.FULL_PRODUCT_NAME);
+        if (!buildDir || !wrapper?.endsWith(".app") || basename(wrapper) !== wrapper) {
+          throw new Error(`Missing app product path in build settings for scheme ${target.scheme}.`);
+        }
+        appPath = resolve(options.cwd, buildDir, wrapper);
+        for (const field of ["TARGET_BUILD_DIR", "CONFIGURATION_BUILD_DIR", "BUILT_PRODUCTS_DIR"]) {
+          const value = asString(values[field]);
+          const path = value && resolve(options.cwd, value);
+          if (path && path !== products && !path.startsWith(products + sep)) {
+            throw new Error(`${field} points outside this build's product directory. Remove the custom output override.`);
+          }
+        }
+        let canonicalObjectRoot: string | undefined;
+        for (const row of Array.isArray(rows) ? rows : [rows]) {
+          const entry = asRecord(row);
+          const name = asString(entry.target) ?? target.scheme;
+          const reported = asString(asRecord(entry.buildSettings).OBJROOT);
+          if (!reported) throw new Error(`Missing OBJROOT in build settings for ${name}.`);
+          const path = resolve(options.cwd, reported);
+          if (path === objectRoot) continue;
+          canonicalObjectRoot ??= await canonicalBuildPath(objectRoot);
+          if (await canonicalBuildPath(path) !== canonicalObjectRoot) {
+            throw new Error(`OBJROOT for ${name} does not match this build's isolated intermediates directory. Remove the custom output override.`);
+          }
+        }
+      } catch (error) {
+        const summary = `Cannot resolve the built iOS app: ${(error as Error).message}`;
+        await writeFile(logFile, `$ xcodebuild ${query.join(" ")}\n${settings.stdout}\n${settings.stderr}\n${summary}`, { mode: 0o600 });
+        return { ok: false, logFile, durationMs: Date.now() - started, exitCode: settings.code, timedOut: settings.timedOut, summary };
+      }
+      const args = [...flags, "-destination", destination(device), "build"];
+      const tracker = new BuildProgressTracker();
+      // One per stream: each is split into lines on its own.
+      const diagnostics = { stdout: new BuildDiagnostics(), stderr: new BuildDiagnostics() };
+      const onProgress = options.onProgress;
+      let progressTimer: ReturnType<typeof setTimeout> | undefined;
+      const reminder = "Build has run for one hour and is still running. Use xcodebug stop to cancel it.";
+      let reminded = false;
+      const showProgress = () => onProgress?.(`${formatProgress(tracker.snapshot())}${reminded ? " · over one hour" : ""}`);
+      const building = runCommand("xcodebuild", args, {
+        cwd: options.cwd,
+        timeoutMs: options.timeoutMs,
+        maxBytes: 12_000_000,
+        signal: options.signal,
+        onChunk: (stream, chunk) => {
+          diagnostics[stream].update(chunk);
+          if (!onProgress) return;
+          tracker.update(stream, chunk);
+          progressTimer ??= setTimeout(() => {
+            progressTimer = undefined;
+            showProgress();
+          }, 500);
+        },
+      });
+      const reminderMs = BUILD_REMINDER_SECONDS * 1000;
+      const reminderTimer = options.timeoutMs > 0 && options.timeoutMs <= reminderMs ? undefined : setTimeout(() => {
+        if (options.signal?.aborted) return;
+        reminded = true;
+        showProgress();
+        options.onReminder?.(reminder);
+      }, reminderMs);
+      reminderTimer?.unref();
+      const result = await building.finally(() => {
+        clearTimeout(progressTimer);
+        clearTimeout(reminderTimer);
+      });
+      // Say so when the cap cut the head: a log that silently starts mid-build reads
+      // like a truncated file the user has to explain away.
+      const dropped = result.truncated
+        ? "[xcodebug] output exceeded the size cap; the beginning was dropped and this log keeps the tail.\n\n"
+        : "";
+      const budget = options.timeoutMs > 0 ? `${options.timeoutMs / 1000}s` : "none (one-hour reminder)";
+      const reminderNote = reminded ? "\nnote: a reminder was issued after one hour of building" : "";
+      await writeFile(logFile, `$ xcodebuild ${args.join(" ")}\n[xcodebug] build timeout budget: ${budget}${reminderNote}\n\n${dropped}${result.stdout}\n${result.stderr}`, { mode: 0o600 });
+
+      const durationMs = Date.now() - started;
+      if (result.code !== 0) {
+        const final = tracker.finish("failed");
+        options.onProgress?.(formatProgress(final));
+        const reason = result.timedOut
+          ? `build timed out (budget ${options.timeoutMs / 1000}s; elapsed ${(durationMs / 1000).toFixed(1)}s)`
+          : `build failed (exit ${result.code})`;
+        const found = [diagnostics.stdout.result(), diagnostics.stderr.result()];
+        const errors = found.flatMap((each) => each.lines);
+        const omitted = found.reduce((sum, each) => sum + each.omitted, 0);
+        // xcodebuild closes stderr with its own account: the verdict and the
+        // commands that failed.
+        const verdictAt = result.stderr.lastIndexOf("** BUILD ");
+        const verdict = verdictAt < 0 ? [] : result.stderr.slice(verdictAt).split("\n").filter((line) => line.trim()).slice(0, 12);
+        const detail =
+          errors.length > 0
+            ? [...errors, omitted > 0 ? `(+${omitted} more error(s) in the log)` : "", ...verdict].filter(Boolean).join("\n")
+            : // Nothing called itself an error, so the end of the output is all there is.
+              lastLines(`${result.stderr}\n${result.stdout}`, 25);
+        return {
+          ok: false,
+          logFile,
+          exitCode: result.code,
+          timedOut: result.timedOut,
+          durationMs,
+          summary: `${reason}\n${detail}${reminderNote}`,
+        };
+      }
+      try {
+        options.onProgress?.("build · saving App product");
+        const [executable, bundleId] = await Promise.all([
+          readPlistValue(appPath, "CFBundleExecutable"), readPlistValue(appPath, "CFBundleIdentifier"),
+        ]);
+        const savedApp = await saveBuildProduct(appPath, products, directory, options.signal);
+        options.signal?.throwIfAborted();
+        options.onProgress?.(formatProgress(tracker.finish("done")));
+        options.signal?.throwIfAborted();
+        saved = true;
+        return {
+          ok: true, appPath: savedApp, executable: executable ?? asString(values.EXECUTABLE_NAME),
+          exitCode: result.code, timedOut: false,
+          bundleId: bundleId ?? asString(values.PRODUCT_BUNDLE_IDENTIFIER), logFile, durationMs,
+          summary: `build succeeded in ${(durationMs / 1000).toFixed(1)}s\napp: ${savedApp}${reminderNote}`,
+        };
+      } catch (error) {
+        options.signal?.throwIfAborted();
+        options.onProgress?.(formatProgress(tracker.finish("failed")));
+        return { ok: false, logFile, durationMs, exitCode: result.code, timedOut: false,
+          summary: `Cannot preserve the built iOS app: ${(error as Error).message}${reminderNote}` };
+      }
+    }, () => options.onProgress?.("build · waiting for this target's product cache"));
+    return outcome;
+  } finally {
+    if (!saved) {
+      try {
+        for (const entry of await readdir(directory)) {
+          if (entry !== "owner.json") await rm(join(directory, entry), { recursive: true, force: true });
+        }
+        await unlink(join(directory, "owner.json"));
+        await rmdir(directory);
+      } catch (error) {
+        const warning = `Build product cleanup incomplete (${directory}): ${(error as Error).message}`;
+        if (outcome) outcome.summary += `\nwarning: ${warning}`;
+        else console.error(`[xcodebug] ${warning}\nlog: ${logFile}`);
+      }
     }
-    const values = appBuildSettings(JSON.parse(settings.stdout), target.scheme);
-    if (!values) throw new Error(`No installable iOS app target in scheme ${target.scheme}.`);
-    const buildDir = asString(values.TARGET_BUILD_DIR);
-    const wrapper = asString(values.WRAPPER_NAME ?? values.FULL_PRODUCT_NAME);
-    if (!buildDir || !wrapper?.endsWith(".app") || basename(wrapper) !== wrapper) {
-      throw new Error(`Missing app product path in build settings for scheme ${target.scheme}.`);
-    }
-    const appPath = resolve(options.cwd, buildDir, wrapper);
-    const [executable, bundleId] = await Promise.all([
-      readPlistValue(appPath, "CFBundleExecutable"), readPlistValue(appPath, "CFBundleIdentifier"),
-    ]);
-    options.onProgress?.(formatProgress(tracker.finish("done")));
-    return {
-      ok: true, appPath, executable: executable ?? asString(values.EXECUTABLE_NAME),
-      exitCode: result.code, timedOut: false,
-      bundleId: bundleId ?? asString(values.PRODUCT_BUNDLE_IDENTIFIER), logFile, durationMs,
-      summary: `build succeeded in ${(durationMs / 1000).toFixed(1)}s\napp: ${appPath}${reminderNote}`,
-    };
-  } catch (error) {
-    options.onProgress?.(formatProgress(tracker.finish("failed")));
-    return { ok: false, logFile, durationMs, exitCode: settings.code, timedOut: settings.timedOut,
-      summary: `Cannot resolve the built iOS app: ${(error as Error).message}${reminderNote}` };
   }
 }
 

@@ -505,6 +505,9 @@ export async function withContainer(cwd: string, config: ProjectConfig, params: 
   const dataPath = params.derivedDataPath ?? config.derivedDataPath;
   const derivedDataPath = dataPath ? resolve(cwd, dataPath) : undefined;
   const extraArgs = params.xcodebuildArgs ?? params.extraArgs ?? config.xcodebuildArgs ?? config.extraArgs;
+  if (extraArgs?.some(arg => /^-derivedDataPath(?:=|$)/.test(arg))) {
+    throw new Error("Use derivedDataPath instead of passing -derivedDataPath in xcodebuildArgs.");
+  }
   const scheme = params.scheme ?? config.scheme ?? await resolveScheme(chosen, cwd, configuration, extraArgs ?? [], timeoutMs, derivedDataPath);
   return {
     ...chosen, scheme, configuration,

@@ -44,6 +44,7 @@ export interface EvidenceSearch {
   total: number;
   evicted: number;
   missing: number;
+  coverageGaps?: readonly CaptureGap[];
 }
 
 export interface LogSegment {
@@ -1096,7 +1097,7 @@ export class Capture {
       if (last >= first) addHole(first, last);
     }
     lines.reverse();
-    const read = { lines, cursor, total, evicted };
+    const read = { lines, cursor, total, evicted, coverageGaps: this.coverageGaps };
     if (!evicted) return { ...read, missing: 0 };
     holes.reverse();
     let older: FoundLine[] = [];
@@ -1175,6 +1176,7 @@ export class Capture {
       total,
       evicted: read.evicted,
       missing: read.evicted - covered,
+      coverageGaps: read.coverageGaps,
     };
   }
 

@@ -36,6 +36,21 @@ printf '%s\\n' '${JSON.stringify({ result: { devices: [device] } })}'
 `, { mode: 0o755 });
   await writeFile(join(bin, "xcodebuild"), `#!/bin/sh
 if [ "$1" = "-version" ]; then echo 'Xcode fake'; exit 0; fi
+products=''
+objects=''
+settings=false
+for argument do
+  case "$argument" in
+    BUILD_DIR=*) products=\${argument#BUILD_DIR=} ;;
+    OBJROOT=*) objects=\${argument#OBJROOT=} ;;
+    -showBuildSettings) settings=true ;;
+  esac
+done
+if $settings; then
+  printf '[{"buildSettings":{"PRODUCT_TYPE":"com.apple.product-type.application","PLATFORM_NAME":"iphoneos","TARGET_BUILD_DIR":"%s/Debug-iphoneos","WRAPPER_NAME":"UIProbe.app","PRODUCT_BUNDLE_IDENTIFIER":"test.probe","OBJROOT":"%s"}}]\\n' "$products" "$objects"
+  exit 0
+fi
+
 touch '${root}/build-started'
 printf 'CompileC UIProbe\\n'
 while [ ! -f '${root}/build-release' ]; do /bin/sleep 0.05; done
@@ -344,7 +359,7 @@ done
     const building = action({ action: "build", device: "test-device", project: join(root, "UIProbe.xcodeproj"), scheme: "UIProbe", force: true });
     try {
       await waitForStart("build-started");
-      const duringBuild = await snapshot();
+      const duringBuild = await waitForSnapshot(value => /building|compil/i.test(value.live?.status ?? ""));
       assert.match(duringBuild.rows[0], /running/);
       assert.ok(duringBuild.rows.some(row => /building|compil/i.test(row)), JSON.stringify(duringBuild));
       assert.match(duringBuild.live.status, /building|compil/i);

@@ -137,6 +137,7 @@ async function withContext(capture: LogSource, matches: FoundLine[], radius: num
     lines: [...matches, ...read.lines.slice(Math.max(0, read.lines.length - contextLimit))].sort((a, b) => a.index - b.index),
     missing: read.missing,
     total: read.total,
+    coverageGaps: read.coverageGaps,
   };
 }
 
@@ -147,12 +148,27 @@ export async function formatLogLines(capture: LogSource, options: {
   coverageGaps?: Capture["coverageGaps"]; coverageUnknown?: boolean }> {
   const { since, limit, grep, signal, jsonl } = options;
   signal?.throwIfAborted();
-  const gaps = capture.coverageGaps;
   const memory = grep ? undefined : capture.read?.({ since, limit });
-  const read = memory ?? await capture.search({ since, limit, grep, signal });
+  const search = memory ? undefined : await capture.search({ since, limit, grep, signal });
+  const read = memory ?? search!;
+  const total = read.total + (memory?.evicted ?? 0);
+  const radius = Math.trunc(Math.min(MAX_CONTEXT, options.context ?? 0));
+  const context = total > 0 && grep && radius > 0
+    ? await withContext(capture, read.lines, radius, since, read.cursor, signal) : undefined;
+  let gaps = memory ? capture.coverageGaps : search?.coverageGaps;
+  if (context) {
+    const latest = capture.coverageGaps;
+    if (context.coverageGaps || latest) {
+      // Later snapshots can close a gap or record one at the pinned cursor.
+      const merged = new Map((gaps ?? []).map(gap => [`${gap.after}:${gap.startedAt}`, gap]));
+      for (const snapshot of [context.coverageGaps, latest]) {
+        for (const gap of snapshot ?? []) merged.set(`${gap.after}:${gap.startedAt}`, gap);
+      }
+      gaps = [...merged.values()];
+    }
+  }
   const coverage = coverageForInterval(gaps, since, read.cursor);
   const { coverageGaps } = coverage;
-  const total = read.total + (memory?.evicted ?? 0);
   const missing = "missing" in read && typeof read.missing === "number" ? read.missing : read.evicted;
   let note = capture.read ? evictedNote(read, capture.logFile)
     : missing ? `\nnote: ${missing} indexed line(s) are unavailable in the saved logs` : "";
@@ -162,8 +178,6 @@ export async function formatLogLines(capture: LogSource, options: {
     return { text: jsonl ? "" : `(${what} since ${since}; capture cursor is ${read.cursor})${note}`, cursor: read.cursor, total,
       shown: 0, missing, truncated: false, ...(grep ? { matchesShown: 0, matchesOmitted: 0 } : {}), ...coverage };
   }
-  const radius = Math.trunc(Math.min(MAX_CONTEXT, options.context ?? 0));
-  const context = grep && radius > 0 ? await withContext(capture, read.lines, radius, since, read.cursor, signal) : undefined;
   if (context?.missing) note += `\nnote: ${context.missing} context line(s) unavailable`;
   const required = context ? new Set(read.lines.map(line => line.index)) : undefined;
   const rows = context?.lines ?? read.lines;

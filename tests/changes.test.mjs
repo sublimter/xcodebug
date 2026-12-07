@@ -42,6 +42,21 @@ async function repository(t) {
   return { root, git, write, fingerprint, changed };
 }
 
+test("source scans exclude generated products but product scans still include their contents", async t => {
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-product-source-scan-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "Source.swift"), "// source\n");
+  const before = await directorySignature(root, "source");
+  const products = join(root, ".xcodebug-products-abc123");
+  await mkdir(products);
+  await writeFile(join(products, "Info.plist"), "generated metadata");
+  assert.equal(await directorySignature(root, "source"), before);
+  const productBefore = await directorySignature(root, "product");
+  await writeFile(join(products, "Info.plist"), "changed generated metadata");
+  assert.notEqual(await directorySignature(root, "product"), productBefore);
+  assert.equal(await directorySignature(root, "source"), before);
+});
+
 test("committed code is part of the fingerprint, so a clean tree is not always the same tree", async t => {
   const { git, write, fingerprint } = await repository(t);
   await write("A.swift", "// one\n");

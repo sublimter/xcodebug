@@ -37,11 +37,24 @@ else if (args.includes('processes')) console.log('{"result":{"runningProcesses":
   } }];
   const setSettings = (rows) => writeFile(join(root, "settings.json"), JSON.stringify(rows));
   await setSettings(settings);
-  await cli("xcodebuild", `if (args.includes('-list')) console.log('{"project":{"schemes":["Host"]}}');
-else if (args.includes('-showBuildSettings')) process.stdout.write(fs.readFileSync(root + '/settings.json'));
+  await cli("xcodebuild", `const path = require('node:path');
+const configuration = args[args.indexOf('-configuration') + 1] ?? 'Debug';
+const output = args.findLast(arg => arg.startsWith('BUILD_DIR='))?.slice('BUILD_DIR='.length);
+const objects = args.find(arg => arg.startsWith('OBJROOT='))?.slice('OBJROOT='.length);
+const productDirectory = output && path.join(output, configuration + '-iphoneos');
+const rows = JSON.parse(fs.readFileSync(root + '/settings.json', 'utf8')).map(row => ({
+  ...row, buildSettings: { OBJROOT: objects, ...row.buildSettings, ...(productDirectory ? { TARGET_BUILD_DIR: productDirectory } : {}) },
+}));
+if (args.includes('-list')) console.log('{"project":{"schemes":["Host"]}}');
+else if (args.includes('-showBuildSettings')) console.log(JSON.stringify(rows));
 else if (args.includes('-version')) console.log('Xcode fixture');
-else if (args.includes('build')) console.log('** BUILD SUCCEEDED **');
-else process.exit(2);`);
+else if (args.includes('build')) {
+  for (const { buildSettings } of rows) {
+    const wrapper = buildSettings.WRAPPER_NAME;
+    if (wrapper && path.basename(wrapper) === wrapper) fs.mkdirSync(path.join(buildSettings.TARGET_BUILD_DIR, wrapper), { recursive: true });
+  }
+  console.log('** BUILD SUCCEEDED **');
+} else process.exit(2);`);
   await cli("idevicesyslog", `if (args.includes('--version')) console.log('fixture');`);
   await cli("pod", "process.exit(1);");
   execFileSync("git", ["init", "-q", repo]);
@@ -84,18 +97,28 @@ test("build resolves the installable iOS app among a scheme's frameworks, extens
   const options = { project: "Fixture.xcodeproj", scheme: "Suite", force: true };
   await s.setSettings([...others, ...s.settings]);
   const built = await s.ok("build", options);
-  assert.equal(built.details.appPath, join(s.root, "products/Host.app"));
+  assert.equal(built.details.appPath.split("/").at(-1), "Host.app");
+  assert.notEqual(built.details.appPath, join(s.root, "products/Host.app"));
   assert.match(await readFile(built.details.logFile, "utf8"), /build timeout budget: none \(one-hour reminder\)/);
-  for (const [rows, error] of [[others, /no installable iOS app/i],
-    [[...s.settings, row("Other", "Other.app", {})], /several.*(Host.*Other|Other.*Host)/is]]) {
+  const shared = join(s.root, "shared-intermediates");
+  for (const [rows, error] of [
+    [others, /no installable iOS app/i],
+    [[...s.settings, row("Other", "Other.app", {})], /several.*(Host.*Other|Other.*Host)/is],
+    [[row("Host", "Host.app", { OBJROOT: shared })], /OBJROOT for Host.*isolated intermediates/],
+    [[...s.settings, row("Kit", "Kit.framework", { OBJROOT: shared })], /OBJROOT for Kit.*isolated intermediates/],
+    [[row("Host", "Host.app", { OBJROOT: null })], /Missing OBJROOT.*Host/],
+  ]) {
     await s.setSettings(rows);
     const result = await s.invoke("build", { ...options, timeoutSeconds: 60 });
     assert.equal(result.isError, true);
     assert.equal(result.details.phase, "build");
     assert.match(result.content[0].text, error);
     assert.equal(result.details.appPath, undefined);
-    assert.match(await readFile(result.details.logFile, "utf8"), /build timeout budget: 60s/);
+    assert.match(await readFile(result.details.logFile, "utf8"), /-showBuildSettings/);
+    assert.match(await readFile(result.details.logFile, "utf8"), error);
   }
+  assert.equal((await s.calls()).filter(call => call.name === "xcodebuild" && call.args.includes("build")).length, 1,
+    "invalid settings do not start another build");
 });
 
 test("autocreated scheme probes, builds and changes use the same ordered build arguments and working directory", async t => {
@@ -104,7 +127,8 @@ test("autocreated scheme probes, builds and changes use the same ordered build a
   const flags = ["-xcconfig", "Overrides.xcconfig", "FIRST=one two", "SECOND=1"];
   await s.write("Client/.xcodebug.json", JSON.stringify({ xcodebuildArgs: flags }));
   const first = await s.ok("build");
-  assert.equal(first.details.appPath, join(s.root, "products/Host.app"));
+  assert.equal(first.details.appPath.split("/").at(-1), "Host.app");
+  assert.notEqual(first.details.appPath, join(s.root, "products/Host.app"));
   assert.equal(first.details.target.scheme, "Host");
   assert.equal(first.details.target.deviceId, device.identifier);
   assert.equal(first.details.target.device, "Fixture");
@@ -135,9 +159,22 @@ test("build uses the invocation's nearest config and an explicit project replace
   assert.equal(xcode.length, 2);
   for (const { cwd, args } of xcode) {
     assert.equal(cwd, s.cwd);
-    assert.deepEqual(args.slice(0, 9), ["-project", join(s.repo, "Other.xcodeproj"), "-scheme", "Host",
-      "-configuration", "Release", "-derivedDataPath", join(s.repo, "Client/build/cache"), "SETTING=two words"]);
+    assert.deepEqual(args.slice(0, 7), ["-project", join(s.repo, "Other.xcodeproj"), "-scheme", "Host",
+      "-configuration", "Release", "-derivedDataPath"]);
+    assert.equal(args[7].slice(0, args[7].lastIndexOf("/")), join(s.repo, "Client/build/cache"));
+    assert.equal(args[8], "SETTING=two words");
   }
+});
+
+test("build rejects DerivedData overrides in extra arguments before running Xcode", async t => {
+  const s = await session(t);
+  for (const xcodebuildArgs of [["-derivedDataPath", s.root], [`-derivedDataPath=${s.root}`]]) {
+    const result = await s.invoke("build", { project: "Probe.xcodeproj", xcodebuildArgs });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /Use derivedDataPath instead/);
+  }
+  const calls = await s.calls().catch(error => { if (error.code === "ENOENT") return []; throw error; });
+  assert.equal(calls.some(call => call.name === "xcodebuild"), false);
 });
 
 test("profiles select their own project and build status detects an overwritten product", async t => {

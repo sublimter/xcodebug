@@ -3,13 +3,14 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { getEventListeners } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import xcodebug from "../index.ts";
+import { pruneLogs } from "../archive.ts";
 import { pullCrashReport } from "../devices.ts";
 import { readHistoricalLogs } from "../historical-logs.ts";
 import { mockPlatform, platformPreload } from "./platform-host.mjs";
@@ -192,13 +193,25 @@ async function session(t) {
     done ;;
   *) exit 1 ;;
 esac`);
-  await script("xcodebuild", `case " $* " in
+  await script("xcodebuild", `products=''
+objects=''
+configuration=Debug
+previous=''
+for argument do
+  [ "$previous" = '-configuration' ] && configuration="$argument"
+  case "$argument" in
+    BUILD_DIR=*) products=\${argument#BUILD_DIR=} ;;
+    OBJROOT=*) objects=\${argument#OBJROOT=} ;;
+  esac
+  previous="$argument"
+done
+build_output="$root/out"
+[ -n "$products" ] && build_output="$products/$configuration-iphoneos"
+case " $* " in
   *" -version "*) echo "Xcode fake" ;;
   *" -showBuildSettings "*)
     while [ -f "$root/hold-build-settings" ]; do /bin/sleep 0.05; done
-    printf '%s\\n' '${JSON.stringify([{ buildSettings: {
-      PRODUCT_TYPE: "com.apple.product-type.application", PLATFORM_NAME: "iphoneos",
-      TARGET_BUILD_DIR: join(root, "out"), WRAPPER_NAME: "Probe.app", PRODUCT_BUNDLE_IDENTIFIER: "test.probe" } }])}' ;;
+    printf '[{"buildSettings":{"PRODUCT_TYPE":"com.apple.product-type.application","PLATFORM_NAME":"iphoneos","TARGET_BUILD_DIR":"%s","WRAPPER_NAME":"Probe.app","PRODUCT_BUNDLE_IDENTIFIER":"test.probe","OBJROOT":"%s"}}]\\n' "$build_output" "$objects" ;;
   *)
     /bin/pwd -P >> "$root/builds"
     if [ -f "$root/fail-build" ]; then echo 'fixture build failed' >&2; exit 65; fi
@@ -217,7 +230,9 @@ esac`);
       /bin/rm "$root/edit-during-build"
       echo "// edited while the build ran" >> "$root/repo/A.swift"
     fi
-    /bin/date > "$root/out/Probe.app/Probe"
+    /bin/mkdir -p "$build_output"
+    if [ "$build_output" != "$root/out" ]; then /bin/cp -R "$root/out/Probe.app" "$build_output/"; fi
+    /bin/date > "$build_output/Probe.app/Probe"
     printf "CompileC probe.o (in target 'Probe' from project 'Probe')\\n** BUILD SUCCEEDED **\\n" ;;
 esac`);
   await script("idevicesyslog", `case " $* " in
@@ -313,10 +328,12 @@ test("standalone CLI builds from cwd and installs the resulting app on the same 
   assert.match(result.stdout, /build succeeded/);
   assert.match(result.stdout, /installed/);
   assert.match(result.stdout, /device: Test/);
-  assert.ok(result.stdout.includes(s.app));
+  const installedApp = result.stdout.match(/^app: (.+)$/m)[1];
+  assert.notEqual(installedApp, s.app);
+  assert.ok(installedApp.startsWith(fs.realpathSync(s.logs) + "/.xcodebug-products-"));
   assert.equal(await s.count("builds"), 1);
   const installArgs = await readFile(join(s.root, "installs"), "utf8");
-  assert.equal(installArgs.trim(), `devicectl device install app --device test-device ${s.app}`);
+  assert.equal(installArgs.trim(), `devicectl device install app --device test-device ${installedApp}`);
   assert.equal(await s.count("device-queries"), 1);
   assert.equal(await s.count("launches"), 0);
 
@@ -340,6 +357,19 @@ test("standalone CLI builds from cwd and installs the resulting app on the same 
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /Choose either --workspace or --project/);
   assert.equal(await s.count("builds"), 3);
+});
+
+test("generated products in a project-local agent directory do not invalidate build reuse", async t => {
+  const s = await session(t);
+  s.context.agentDir = join(s.repo, "debug-output");
+  const first = await s.ok({ action: "build", ...s.built });
+  assert.doesNotMatch(first.content[0].text, /working tree changed/);
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.buildState, "reusable");
+  assert.equal((await s.ok({ action: "build", ...s.built })).details.skipped, true);
+  assert.equal(await s.count("builds"), 1);
+
+  await writeFile(join(s.context.agentDir, "Source.swift"), "// an actual source change\n");
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.buildState, "stale");
 });
 
 test("native command results retain failures without waking an unsolicited model turn", { timeout: 30_000 }, async t => {
@@ -685,11 +715,93 @@ test("native stop cancels a no-capture build and already-admitted tool and nativ
   assert.equal(s.messages.at(-1).details.isError, false, "calls after the stop boundary remain usable");
 });
 
+test("stop cancels cache scanning before eviction and the next build retries it", { timeout: 20_000 }, async t => {
+  const s = await session(t);
+  const products = join(s.logs, ".xcodebug-build-cache", "a".repeat(64), "Products");
+  const nested = join(products, "objects");
+  const payload = join(nested, "artifact");
+  const bytes = 21 * 1024 ** 3;
+  await mkdir(nested, { recursive: true, mode: 0o700 });
+  await writeFile(payload, "");
+  await truncate(payload, bytes);
+  const reading = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const original = fs.promises.lstat;
+  const mock = t.mock.method(fs.promises, "lstat", async (path, ...args) => {
+    const info = await original(path, ...args);
+    if (path === nested) { reading.resolve(); await resume.promise; }
+    return info;
+  });
+  const listing = t.mock.method(fs.promises, "readdir");
+  syncBuiltinESMExports();
+  const building = s.call({ action: "build", ...s.built });
+  try {
+    await Promise.race([reading.promise, building.then(() => assert.fail("build never began cache accounting"))]);
+    const stopping = s.ok({ action: "stop" });
+    resume.resolve();
+    const [cancelled, stopped] = await Promise.all([building, stopping]);
+    assert.equal(cancelled.details.cancelled, true);
+    assert.notEqual(stopped.details.cleanupPending, true);
+    assert.equal(await s.count("builds"), 0);
+    assert.equal(listing.mock.calls.some(call => call.arguments[0] === nested), false);
+    assert.equal((await original(payload)).size, bytes);
+    await s.ok({ action: "build", ...s.built });
+    await assert.rejects(original(payload), { code: "ENOENT" });
+    assert.equal(await s.count("builds"), 1);
+  } finally {
+    resume.resolve();
+    await Promise.allSettled([building]);
+    mock.mock.restore();
+    listing.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("a session retries maintenance after the other sweep is cancelled", { timeout: 20_000 }, async t => {
+  const s = await session(t);
+  const products = join(s.logs, ".xcodebug-build-cache", "a".repeat(64), "Products");
+  const payload = join(products, "artifact");
+  const bytes = 21 * 1024 ** 3;
+  await mkdir(products, { recursive: true, mode: 0o700 });
+  await writeFile(payload, "");
+  await truncate(payload, bytes);
+  const reading = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const original = fs.promises.lstat;
+  const mock = t.mock.method(fs.promises, "lstat", async (path, ...args) => {
+    const info = await original(path, ...args);
+    if (path === payload) { reading.resolve(); await resume.promise; }
+    return info;
+  });
+  syncBuiltinESMExports();
+  const controller = new AbortController();
+  const first = pruneLogs(s.logs, 30 * 86_400_000, controller.signal);
+  try {
+    await Promise.race([reading.promise, first.then(() => assert.fail("maintenance never inspected the cache"))]);
+    await s.ok({ action: "build", ...s.built });
+    controller.abort();
+    resume.resolve();
+    await assert.rejects(first, { name: "AbortError" });
+    assert.equal((await original(payload)).size, bytes);
+    await s.ok({ action: "build", ...s.built });
+    await assert.rejects(original(payload), { code: "ENOENT" });
+  } finally {
+    controller.abort();
+    resume.resolve();
+    await first.catch(() => {});
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("native launch uses only the footer until confirmed app logs are available", { timeout: 20_000 }, async t => {
   const s = await session(t);
   await Promise.all(["hold-build-display", "hold-signing-display", "hold-build-settings", "hold-launch", "hold-app-log"].map(name => s.flag(name)));
   const launching = s.native(`launch device=${s.built.device} project="${s.built.project}" scheme=${s.built.scheme} dualChannel=false push=off`);
   try {
+    await until(() => /resolving App product/.test(s.uiState.status ?? ""), "the App product query to reach the footer");
+    assert.equal(s.uiState.widget, undefined);
+    await rm(join(s.root, "hold-build-settings"));
     await until(() => /last task: signing · 1 task lines/.test(s.uiState.status ?? ""), "the signing task to reach the footer");
     assert.doesNotMatch(s.uiState.status, /%|[█░]/);
     assert.equal(s.uiState.widget, undefined);
@@ -697,9 +809,6 @@ test("native launch uses only the footer until confirmed app logs are available"
     await until(() => /last task: compiling · 2 task lines/.test(s.uiState.status ?? ""), "a later compile task to reach the footer");
     assert.equal(s.uiState.widget, undefined);
     await rm(join(s.root, "hold-build-display"));
-    await until(() => /locating App product/.test(s.uiState.status ?? ""), "the App product lookup to reach the footer");
-    assert.equal(s.uiState.widget, undefined);
-    await rm(join(s.root, "hold-build-settings"));
     await until(() => s.count("launches"), "devicectl to start");
     assert.match(s.uiState.status, /launching test\.probe/);
     assert.equal(s.uiState.widget, undefined);
@@ -1560,8 +1669,11 @@ test("launch reuses this session's build until the code or the product is no lon
   assert.equal(await s.count("builds"), 2);
   assert.match(await s.text({ action: "launch", ...s.built }), /^reusing this session's build /);
 
-  // Xcode, or an xcodebuild in another terminal, writes the same product path.
+  // A different build's shared product cannot change this session's saved app.
   await writeFile(join(s.app, "Probe"), "rebuilt by someone else");
+  assert.match(await s.text({ action: "changes", ...s.built }), /\nrebuild needed: no\n/);
+  const savedApp = (await s.ok({ action: "buildStatus", ...s.built })).details.target.appPath;
+  await writeFile(join(savedApp, "Probe"), "saved product was changed");
   assert.match(await s.text({ action: "changes", ...s.built }), /\nrebuild needed: yes\n/);
   assert.match(await s.text({ action: "launch", ...s.built }), /build succeeded/);
   assert.equal(await s.count("builds"), 3);
