@@ -130,7 +130,7 @@ case "$*" in
     if [ -f ${quote(join(root, "launched"))} ]; then printf '%s\\n' ${quote(processesJSON)}
     else printf '%s\\n' '{"result":{"runningProcesses":[]}}'; fi ;;
   *"install app"*) exit 0 ;;
-  *"process launch"*) : > ${quote(join(root, "launched"))}; printf 'console ready\\n'; exec /bin/sleep 60 ;;
+  *"process launch"*) : > ${quote(join(root, "launched"))}; printf '2026-12-09 19:01:53.159708+0800 ReviewApp[1234:1] console ready\\n'; exec /bin/sleep 60 ;;
   *) exit 1 ;;
 esac
 `, { mode: 0o755 });

@@ -802,36 +802,43 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
   const isCurrentBridge = (capture: Capture, launch: number, result: Capture["launchResult"]): boolean =>
     state.captures.get(capture.id) === capture && capture.relaunches === launch && capture.launchResult === result;
 
-  /**
-   * Record the pid of the instance a console bridge has just launched.
-   *
-   * `replaced` can linger in the table after launch. A table snapshot is only
-   * useful while this bridge is live; after exit, only that launch's command
-   * result can identify the instance that ended.
-   */
-  const discoverAppPid = async (capture: Capture, device: DeviceInfo, replaced: number | undefined, signal = capture.signal): Promise<void> => {
-    if (!capture.processName || !capture.installedAppPath || capture.processExited) return;
+  /** Corroborate the bridge's app PID with a live installed-main process row. */
+  const discoverAppPid = async (
+    capture: Capture,
+    device: DeviceInfo,
+    options: { replaced?: number; signal?: AbortSignal; skipLookup?: boolean },
+  ): Promise<void> => {
     const launch = capture.relaunches;
     const result = capture.launchResult;
-    const deadline = Date.now() + 20_000;
-    const onAbort = (): void => capture.abort.abort(signal.reason);
-    if (signal.aborted) onAbort();
-    else if (signal !== capture.signal) signal.addEventListener("abort", onAbort, { once: true });
+    const bridgeEnded = new AbortController();
+    const offProcessExit = capture.onProcessExit(() => bridgeEnded.abort());
+    const offExit = capture.onExit(() => bridgeEnded.abort());
+    const signals = [capture.signal, bridgeEnded.signal, AbortSignal.timeout(20_000)];
+    if (options.signal) signals.push(options.signal);
+    const signal = AbortSignal.any(signals);
+    const { processName, installedAppPath: installedPath } = capture;
+    const canLookup = !options.skipLookup && processName !== undefined && installedPath !== undefined;
     try {
-      while (!capture.signal.aborted && Date.now() < deadline && capture.running &&
-        !capture.processExited && isCurrentBridge(capture, launch, result)) {
-        const { pid } = await lookupProcess(device, capture.processName, { attempts: 1, signal, installedPath: capture.installedAppPath });
-        if (capture.processExited || capture.naturalExitAt !== undefined || !isCurrentBridge(capture, launch, result)) return;
-        if (pid !== undefined && pid !== replaced) {
+      if (!capture.running || capture.processExited) return;
+      while (!signal.aborted && isCurrentBridge(capture, launch, result)) {
+        const pid = canLookup
+          ? (await lookupProcess(device, processName, { attempts: 1, signal, installedPath })).pid : undefined;
+        if (signal.aborted || capture.processExited || !isCurrentBridge(capture, launch, result)) return;
+        const observed = capture.consoleAppPid;
+        if (pid !== undefined && pid !== options.replaced && pid === observed) {
           capture.appPid = pid;
           capture.confirmCoverage();
           history.update(capture);
           return;
         }
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        if (capture.launchAcknowledged && (!canLookup || observed == null || observed === options.replaced)) return;
+        await sleep(500, undefined, { signal });
       }
+    } catch (error) {
+      if (!signal.aborted) throw error;
     } finally {
-      if (signal !== capture.signal) signal.removeEventListener("abort", onAbort);
+      offProcessExit();
+      offExit();
     }
   };
 
@@ -887,10 +894,10 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     const result = capture.launchResult;
     const existing = crashSearches.get(capture.id);
     if (existing?.launch === launch && existing.result === result) return;
-    // A live-table PID is not evidence of which instance this ended console owned.
+    // The native result identifies an ended launch. Allow the console to drain before checking for contradictions.
     capture.appPid = undefined;
     const identity = (async (): Promise<number | undefined> => {
-      const raw = await result;
+      const [raw, drained] = await Promise.all([result, capture.waitForExit(2_500)]);
       if (crashSearchAbort.signal.aborted || !isCurrentBridge(capture, launch, result)) return;
       let pid: unknown;
       try {
@@ -902,7 +909,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       } catch {
         // Missing or malformed launch output cannot establish instance ownership.
       }
-      if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) {
+      const observed = capture.consoleAppPid;
+      if (!drained || typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 ||
+        (observed !== undefined && observed !== pid)) {
         capture.terminationReason = "unavailable: the app identity was not verified by the console launch";
         capture.pushDiagnostic(`system termination: ${capture.terminationReason}`);
         return;
@@ -1017,6 +1026,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           // consults the process table. A syslog bridge outlives the app and its
           // drops say nothing about whether the app is still running.
           // `listed` is the app's pid as the table has it now, when it could be read.
+          const relaunchesApp = capture.mode === "console" && capture.launchArgs.includes("--terminate-existing");
+          if (relaunchesApp && !capture.processName) {
+            endCapture(capture, "cannot verify ownership of the running app; it is left running");
+            return;
+          }
           let listed: number | undefined;
           if (capture.mode === "console" && capture.processName) {
             const installedPath = capture.installedAppPath ?? await installedAppPath(device, capture.bundleId, capture.signal);
@@ -1052,7 +1066,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
                 `the app was restarted outside this capture (pid ${capture.appPid} -> ${lookup.pid}) and is left running`,
               );
               return;
-            } else if (capture.appPid === undefined && capture.launchArgs.includes("--terminate-existing")) {
+            } else if (capture.appPid === undefined && relaunchesApp) {
               endCapture(capture, "cannot verify ownership of the running app; it is left running");
               return;
             } else {
@@ -1074,18 +1088,15 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
             }
             // devicectl attaches a console only by launching, and this launch
             // terminates the instance that was running.
-            if (capture.mode === "console" && capture.launchArgs.includes("--terminate-existing")) {
+            if (relaunchesApp) {
               capture.relaunches += 1;
-              // Without a reading of the table the new pid cannot be told from
-              // the old one, and none is better than one that may be wrong.
-              capture.appPid = undefined;
-              if (listed !== undefined) void discoverAppPid(capture, device, listed);
               capture.pushDiagnostic(
                 `console bridge reattached - this relaunched the app (relaunch ${capture.relaunches}), so the state it had is gone`,
               );
             } else {
               capture.pushDiagnostic(`${label} bridge reattached`);
             }
+            if (capture.mode === "console") void discoverAppPid(capture, device, { replaced: relaunchesApp ? listed : undefined });
             history.update(capture, { crashStatus: undefined });
             return;
           } catch (error) {
@@ -1914,9 +1925,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       const environment = execution.restart ? params.environment : { ...config.environment, ...params.environment };
 
       // The instance this launch is about to replace, read before the install
-      // because installing over a running app can end it already. The pid
-      // recorded further down must not be this one, so when the table cannot be
-      // read none is recorded.
+      // because installing over a running app can end it already. Its pid
+      // cannot establish ownership of the new console launch.
       const replacesProcess = executable !== undefined && params.terminateExisting !== false;
       const previousPath = replacesProcess
         ? await installedAppPath(device, resolvedBundleId, signal) : undefined;
@@ -1987,37 +1997,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       // Start the ticker after pushing is configured: the header counts pushed
       // channels, so painting before pushMode is set would show "0 streaming".
       startStatusTicker();
-      // Discover an operational PID before reporting launch success. If the
-      // bridge already exited, triage its own result before running a command.
-      if (!before.queryFailed) await discoverAppPid(capture, device, before.pid, signal);
-      const acknowledgement = `Launched application with ${resolvedBundleId} bundle identifier.`;
-      const acknowledged = () => capture.read({ streams: ["out"], grep: acknowledgement }).lines.some(
-        line => line.text === acknowledgement,
-      );
-      let confirmed = capture.appPid !== undefined || acknowledged();
-      if (!confirmed && capture.running && !capture.processExited && !capture.status().error && !capture.signal.aborted) {
-        await new Promise<void>(resolve => {
-          const finish = () => {
-            clearTimeout(timer);
-            offLine();
-            offExit();
-            capture.signal.removeEventListener("abort", finish);
-            signal?.removeEventListener("abort", finish);
-            resolve();
-          };
-          const offLine = capture.onLine(line => {
-            if (line.stream === "out" && line.text === acknowledgement) {
-              confirmed = true;
-              finish();
-            }
-          });
-          const offExit = capture.onExit(() => finish());
-          const timer = setTimeout(finish, 20_000);
-          capture.signal.addEventListener("abort", finish, { once: true });
-          signal?.addEventListener("abort", finish, { once: true });
-          if (signal?.aborted) finish();
-        });
-      }
+      await discoverAppPid(capture, device, { replaced: before.pid, signal, skipLookup: before.queryFailed });
+      let confirmed = capture.appPid !== undefined || capture.launchAcknowledged;
       if (signal?.aborted) {
         stopCapture(capture, activeOperation?.controller.signal === signal && activeOperation?.terminateCaptures === true);
         await capture.waitForExit(3_000);
@@ -2037,7 +2018,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         }
         signal?.throwIfAborted();
         if (capture.stoppedByUser && !capture.endReason) throw new Error(`Capture ${capture.id} stopped during startup.`);
-        confirmed ||= nativeOutcome === "success" || acknowledged();
+        confirmed ||= nativeOutcome === "success" || capture.launchAcknowledged;
         if (nativeOutcome === "failed" || !confirmed || status.error) {
           if (status.error && nativeOutcome !== "failed") execution.phase = "capture";
           const timedOut = status.running && !capture.processExited && !status.error;
@@ -2111,6 +2092,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         }
       }
       if (capture.stoppedByUser && !capture.endReason) throw new Error(`Capture ${capture.id} stopped during startup.`);
+      if (capture.appPid === undefined) notes.push("note: app PID could not be verified for this console launch");
 
       return {
         content: [{

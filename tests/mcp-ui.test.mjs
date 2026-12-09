@@ -596,7 +596,8 @@ case " $* " in
     printf '%s' "$$" > '${root}/console.pid'
     touch '${root}/app-running'
     trap 'touch "${root}/app-terminated"; rm -f "${root}/app-running"; printf "%s\\n" "{\\"result\\":{\\"process\\":{\\"processIdentifier\\":1234}}}" > "$result_file"; exit 0' TERM
-    printf 'console ready\\n'
+    printf '2026-12-09 19:01:53.159708+0800 Probe[1234:1] app initialized\\n' >&2
+    printf '%s\\n' 'Launched application with test.probe bundle identifier.' 'console ready'
     while :; do /bin/sleep 0.05; done ;;
   *) exit 1 ;;
 esac

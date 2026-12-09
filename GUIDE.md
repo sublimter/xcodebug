@@ -19,7 +19,7 @@ agent and the Xcode GUI closed. Put Bun on `PATH`, install xcodebug, connect the
 iPhone over USB, and run from the iOS project directory.
 
 ```bash
-npm install -g xcodebug@1.2.8
+npm install -g xcodebug@1.2.9
 cd /path/to/ios-project
 xcodebug
 xcodebug --workspace MyApp.xcworkspace --scheme MyApp --device "My iPhone"

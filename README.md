@@ -63,7 +63,7 @@ the npm package with Bun on `PATH`. Connect a physical iOS device over USB befor
 running the project command.
 
 ```bash
-npm install -g xcodebug@1.2.8
+npm install -g xcodebug@1.2.9
 cd /path/to/ios-project
 xcodebug
 ```

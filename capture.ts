@@ -184,7 +184,7 @@ export class Capture {
   readonly bundleId: string;
   readonly processName?: string;
   readonly installedAppPath?: string;
-  /** Operational live PID; exit diagnosis replaces it with the owned launch result's PID. */
+  /** App PID verified against this console bridge's evidence. */
   appPid?: number;
   readonly startedAt = Date.now();
   readonly logFile: string;
@@ -193,7 +193,12 @@ export class Capture {
   readonly launchArgs: string[];
   /** One owned native command result per bridge start; absent for generic captures. */
   launchResult?: Promise<string | undefined>;
+  launchAcknowledged = false;
+  /** PID in this bridge's NSLog headers. Null means the headers disagree. */
+  consoleAppPid?: number | null;
   private readonly collectLaunchResult: boolean;
+  private readonly launchAcknowledgement: string;
+  private readonly consolePidPattern?: RegExp;
   private spawnedArgs: string[];
   private shuttingDown = false;
   private readonly startups = new Set<Promise<void>>();
@@ -292,6 +297,13 @@ export class Capture {
     this.command = init.command;
     this.launchArgs = init.args;
     this.collectLaunchResult = init.mode === "console" && init.collectLaunchResult === true;
+    this.launchAcknowledgement = `Launched application with ${this.bundleId} bundle identifier.`;
+    if (this.collectLaunchResult && this.processName) {
+      const name = this.processName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      this.consolePidPattern = new RegExp(
+        String.raw`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:[+-]\d{4})? ${name}\[([1-9]\d*):\d+\](?: |$)`,
+      );
+    }
     this.spawnedArgs = this.launchArgs;
     this.logFile =
       init.logFile ?? `${init.logDir}/${init.mode}-${init.bundleId}-${timestamp()}-${this.id.slice(-8)}.log`;
@@ -589,6 +601,11 @@ export class Capture {
       this.openFile(true);
       this.spawnedArgs = args;
       child = spawn(this.command, args, { stdio: ["ignore", "pipe", "pipe"] });
+      if (resultAbort) {
+        this.appPid = undefined;
+        this.consoleAppPid = undefined;
+        this.launchAcknowledged = false;
+      }
       this.coverageStart = this.cursor;
       this.child = child;
       if (this.mode === "syslog" && this.bridgeGaps.length === 0) {
@@ -814,6 +831,20 @@ export class Capture {
     let segmentsChanged = false;
     let written = false;
     if (diagnostic) line[DIAGNOSTIC_LINE] = true;
+    if (this.child && this.collectLaunchResult && !diagnostic) {
+      if (stream === "out" && text === this.launchAcknowledgement) {
+        this.launchAcknowledged = true;
+      } else if (this.consoleAppPid !== null) {
+        const match = this.consolePidPattern?.exec(text);
+        if (match) {
+          const pid = Number(match[1]);
+          if (Number.isSafeInteger(pid) && pid !== this.consoleAppPid) {
+            this.consoleAppPid = this.consoleAppPid === undefined ? pid : null;
+            if (this.consoleAppPid === null) this.appPid = undefined;
+          }
+        }
+      }
+    }
     const gap = this.bridgeGaps.at(-1);
     if (this.child && !diagnostic && stream === "out") {
       if (this.mode === "syslog" && text === `[disconnected:${this.udid ?? this.deviceId}]`) {
@@ -823,7 +854,7 @@ export class Capture {
         }
       } else if (gap && gap.resumedAt === undefined &&
           (this.mode === "syslog" ? text === `[connected:${this.udid ?? this.deviceId}]`
-            : text === `Launched application with ${this.bundleId} bundle identifier.`)) {
+            : text === this.launchAcknowledgement)) {
         segmentsChanged = this.confirmCoverage(line.at, line.index);
       }
     }

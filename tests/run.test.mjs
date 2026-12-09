@@ -35,6 +35,8 @@ const INFO_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 //   drop        the first launch's console bridge exits, the app keeps running
 //   slow-table  the process table takes two seconds to answer
 //   delayed-table-snapshot  hold a launch query before it reads the current process table
+//   foreign-table-pid  the first live table response reports this PID for the installed main executable
+//   foreign-table-answered  records that response; removing it exposes the foreign PID again
 //   no-launch-result  the bridge exits without writing its native command result
 //   launch-result  override the native result with malformed/untrusted metadata
 //   die         the app is killed: its process is gone and the bridge says so
@@ -87,6 +89,16 @@ async function session(t) {
     printf '%s\\n' "$last" >> "$root/terminated" ;;
   *" device info processes "*)
     if [ -f "$root/bad-table" ]; then echo invalid-json; exit 0; fi
+    if [ -f "$root/foreign-table-pid" ] && [ ! -f "$root/foreign-table-answered" ]; then
+      if [ ! -f "$root/launches" ]; then
+        printf '%s\\n' '{"result":{"runningProcesses":[]}}'
+        exit 0
+      fi
+      foreign_pid=$(/bin/cat "$root/foreign-table-pid")
+      printf '{"result":{"runningProcesses":[{"executable":"file:///private/X/Probe.app/Probe","processIdentifier":%s}]}}\\n' "$foreign_pid"
+      printf '%s\\n' "$foreign_pid" > "$root/foreign-table-answered"
+      exit 0
+    fi
     if [ -f "$root/reused-pid" ]; then
       printf '%s\\n' '{"result":{"runningProcesses":[{"executable":"file:///private/Y/Probe.app/Probe","processIdentifier":4001}]}}'
       exit 0
@@ -166,15 +178,15 @@ async function session(t) {
         printf '{"info":{"commandType":"devicectl.device.process.launch","outcome":"success"},"result":{"process":{"processIdentifier":%s,"executable":"/private/X/Probe.app/Probe"}}}\\n' "$launch_pid" > "$result_file"
       fi
     }
-    if [ "$n" = 1 ] || [ ! -f "$root/no-reattach-ack" ]; then
+    trap '/bin/rm -f "$root/pid"; write_launch_result; exit 0' TERM
+    if { [ "$n" = 1 ] || [ ! -f "$root/no-reattach-ack" ]; } && [ ! -f "$root/foreign-table-pid" ]; then
       printf 'Launched application with test.probe bundle identifier.\\n'
     fi
     if [ -f "$root/hold-app-log" ]; then
       printf 'Waiting for the application to terminate…\\n'
     else
-      printf 'instance %s logging\\n' "$n" >&2
+      printf '2026-12-09 19:01:53.159708+0800 Probe[%s:34074132] instance %s logging\\n' "$launch_pid" "$n" >&2
     fi
-    trap '/bin/rm -f "$root/pid"; write_launch_result; exit 0' TERM
     if [ -f "$root/hold-termination" ]; then
       trap ': > "$root/termination-started"; while [ ! -f "$root/termination-release" ]; do /bin/sleep 0.01; done; /bin/rm -f "$root/pid"; write_launch_result; exit 0' TERM
     fi
@@ -1473,7 +1485,7 @@ test("run records survive a new server session and bind command, build and captu
   const jsonl = await s.ok({ action: "logs", captureId: id, grep: "instance 1 logging", format: "jsonl" });
   const rows = jsonl.content[0].text.split("\n").map(JSON.parse);
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].text, "instance 1 logging");
+  assert.equal(rows[0].text, "2026-12-09 19:01:53.159708+0800 Probe[4001:34074132] instance 1 logging");
   assert.equal(rows[0].stream, "err");
   assert.ok(rows[0].index <= jsonl.details.cursor);
   const safe = await s.ok({ action: "export", captureId: id });
@@ -2026,6 +2038,42 @@ test("an unavailable process table does not hide the owned launch identity or it
   assert.equal(result.details.terminationReason, "FRONTBOARD 0x8BADF00D: scene-create watchdog transgression");
   assert.match(await readFile(result.details.crashReport, "utf8"), /"pid" : 4001,/);
   assert.equal((await s.capture()).appPid, 4001);
+});
+
+test("live process-table PID cannot override the console's app ownership", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  await s.flag("foreign-table-pid", "71374\n");
+  const launched = await s.ok({ action: "launch", ...s.prebuilt });
+  const { id, appPid, relaunches } = launched.details.capture;
+  const answered = join(s.root, "foreign-table-answered");
+  assert.equal(await readFile(answered, "utf8"), "71374\n");
+  assert.match(await s.text({ action: "logs", captureId: id, grep: "instance 1 logging" }), /Probe\[4001:34074132\] instance 1 logging/);
+  assert.equal(appPid, 4001);
+  assert.match(launched.content[0].text, /\bpid 4001\b/i);
+  assert.equal((await s.capture()).appPid, 4001);
+  assert.equal(relaunches, 0);
+
+  await rm(answered);
+  const stopped = await s.ok({ action: "stop", captureId: id, keepApp: false });
+  assert.equal(stopped.details.captures[0].running, false);
+  assert.equal(await s.count("pid"), 0, "the captured app received termination through its own bridge");
+  assert.equal(await s.count("terminated"), 0, "scoped stop did not issue a process-table-based termination");
+  assert.equal(await s.count("launches"), 1);
+});
+
+test("quiet console launch succeeds with an unverified app PID", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  await s.flag("hold-app-log");
+  const launched = await s.ok({ action: "launch", ...s.prebuilt });
+  const { id, running, appPid } = launched.details.capture;
+  assert.equal(running, true);
+  assert.equal(appPid, undefined);
+  assert.match(launched.content[0].text, /\bPID\b[^\n]*(?:unverified|could not be verified)/i);
+
+  await s.flag("emit", "plain app output\n");
+  await s.ok({ action: "wait", captureId: id, match: "plain app output", timeoutSeconds: 2 });
+  assert.equal((await s.capture()).appPid, undefined);
+  assert.equal(await s.count("launches"), 1);
 });
 
 test("finds an app process when its .app wrapper differs from its executable", { timeout: 30_000 }, async t => {

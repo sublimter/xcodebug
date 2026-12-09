@@ -7,7 +7,7 @@ examples of running a test and reading its logs, see the [practical guide](GUIDE
 
 The terminal command `xcodebug` builds and installs from the current iOS project
 directory on macOS. It requires Bun on `PATH` and a physical device connected over
-USB. Install with `npm install -g xcodebug@1.2.8` or, from a source checkout,
+USB. Install with `npm install -g xcodebug@1.2.9` or, from a source checkout,
 `npm install -g .`. The command uses `.xcodebug.json` defaults and the same target
 discovery as the agent's build action. Each invocation runs a build and installs
 its product on the device selected for that build.
@@ -820,6 +820,10 @@ session.
   identity is reported explicitly without promoting another instance's candidate
   report. Reattach-generation checks prevent an older search from overwriting
   the newly launched instance's report.
+  During a live launch, the exact-executable PID in the current console must agree
+  with the unique installed-main process row before it becomes the owned App PID.
+  A quiet acknowledged launch remains operational with an explicitly unverified PID;
+  contradictory console PIDs cannot establish ownership.
   Natural process exit registers that job before pipe/writer drain. Identity is
   taken from this console launch's own `--json-output` result
   (`result.process.processIdentifier`), not a late same-name process-table
