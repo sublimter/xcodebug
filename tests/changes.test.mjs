@@ -10,21 +10,91 @@ test("a failed pod install preserves diagnostics in a private log before any bui
   const root = await mkdtemp(join(tmpdir(), "xcodebug-pod-log-"));
   const bin = join(root, "bin");
   await mkdir(bin);
-  await writeFile(join(bin, "pod"), "#!/bin/sh\nprintf 'pod diagnostic\\n'\nexit 19\n", { mode: 0o755 });
+  await writeFile(join(bin, "pod"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${0%/*}/pod-args\"\nprintf 'pod diagnostic\\n'\nexit 19\n", { mode: 0o755 });
   const previousPath = process.env.PATH;
+  const podfileDir = join(root, "project with spaces");
+  await mkdir(podfileDir);
   process.env.PATH = `${bin}:${previousPath}`;
   t.after(async () => {
-    process.env.PATH = previousPath;
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
     await rm(root, { recursive: true, force: true });
   });
   const logs = join(root, "logs");
   const logFile = join(logs, "pod-install.log");
-  const result = await runPodInstall(root, { logFile, timeoutMs: 5_000 });
+  const result = await runPodInstall(podfileDir, { logFile, timeoutMs: 5_000 });
   assert.equal(result.ok, false);
   assert.equal(result.exitCode, 19);
   assert.match(await readFile(logFile, "utf8"), /pod diagnostic/);
+  assert.deepEqual((await readFile(join(bin, "pod-args"), "utf8")).trim().split("\n"), [
+    "install",
+    "--no-repo-update",
+    `--project-directory=${podfileDir}`,
+  ]);
   assert.equal((await stat(logs)).mode & 0o777, 0o700);
   assert.equal((await stat(logFile)).mode & 0o777, 0o600);
+});
+
+test("pod install binds the selected Podfile and never falls through to Podfile.rb", { timeout: 30_000 }, async t => {
+  let pod;
+  try { pod = execFileSync("which", ["pod"], { encoding: "utf8" }).trim(); } catch { return t.skip("CocoaPods is not installed"); }
+
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-selected-podfile-"));
+  const dir = join(root, "child project");
+  const bin = join(root, "bin");
+  await mkdir(dir);
+  await mkdir(bin);
+  const literal = join(dir, "Podfile");
+  const helper = join(dir, "Podfile.rb");
+  const selected = join(dir, "selected");
+  const fallback = join(dir, "fallback");
+  const wrapper = join(bin, "pod");
+  const previousPath = process.env.PATH;
+  const previousRubyLib = process.env.RUBYLIB;
+  const previousRubyOpt = process.env.RUBYOPT;
+  const logFile = join(root, "logs", "pod-install.log");
+  t.after(async () => {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+    if (previousRubyLib === undefined) delete process.env.RUBYLIB; else process.env.RUBYLIB = previousRubyLib;
+    if (previousRubyOpt === undefined) delete process.env.RUBYOPT; else process.env.RUBYOPT = previousRubyOpt;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await mkdir(join(bin, "real"));
+  await symlink(pod, join(bin, "real", "pod"));
+  await writeFile(wrapper, `#!/bin/sh
+if [ -f ./remove-before-pod ]; then /bin/rm ./Podfile || exit 1; fi
+exec "${"${0%/*}"}/real/pod" "$@"
+`, { mode: 0o755 });
+  await writeFile(join(bin, "caller_option.rb"), "XCODEBUG_TEST_CALLER_OPTION = true\n");
+  process.env.PATH = `${bin}:${previousPath ?? ""}`;
+  process.env.RUBYLIB = [bin, previousRubyLib].filter(Boolean).join(":");
+  process.env.RUBYOPT = [previousRubyOpt, "-rcaller_option"].filter(Boolean).join(" ");
+
+  await writeFile(literal, `File.write(File.join(__dir__, 'selected'), File.basename(__FILE__))
+require File.join(__dir__, 'Podfile.rb')
+raise 'fixture stop before installing'
+`);
+  await writeFile(helper, `raise 'caller RUBYOPT lost' unless defined?(XCODEBUG_TEST_CALLER_OPTION)
+raise 'selection leaked into Podfile hooks' if ENV['RUBYOPT'].to_s.include?('-rxcodebug_podfile')
+File.write(File.join(__dir__, 'fallback'), File.basename(__FILE__))
+`);
+  let result = await runPodInstall(dir, { logFile, timeoutMs: 20_000 });
+  assert.equal(result.ok, false);
+  assert.equal(await readFile(selected, "utf8"), "Podfile");
+  assert.equal(await readFile(fallback, "utf8"), "Podfile.rb");
+
+  await rm(selected);
+  await rm(fallback);
+  const preferred = join(dir, "CocoaPods.podfile");
+  await writeFile(preferred, "File.write(File.join(__dir__, 'selected'), File.basename(__FILE__))\nraise 'fixture stop'\n");
+  await runPodInstall(dir, { logFile, timeoutMs: 20_000 });
+  assert.equal(await readFile(selected, "utf8"), "CocoaPods.podfile");
+  await rm(preferred);
+  await writeFile(join(dir, "remove-before-pod"), "");
+  result = await runPodInstall(dir, { logFile, timeoutMs: 20_000 });
+  assert.equal(result.ok, false);
+  await assert.rejects(readFile(fallback, "utf8"), { code: "ENOENT" });
+  assert.match(await readFile(logFile, "utf8"), /Podfile unavailable/i);
 });
 
 // A fingerprint is path, time and size, so every rewrite here changes the size.

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -38,6 +40,7 @@ else if (args.includes('processes')) console.log('{"result":{"runningProcesses":
   const setSettings = (rows) => writeFile(join(root, "settings.json"), JSON.stringify(rows));
   await setSettings(settings);
   await cli("xcodebuild", `const path = require('node:path');
+if (fs.existsSync(root + '/require-pods') && !fs.existsSync(root + '/repo/Client/Pods/Pods.xcodeproj/project.pbxproj')) process.exit(42);
 const configuration = args[args.indexOf('-configuration') + 1] ?? 'Debug';
 const output = args.findLast(arg => arg.startsWith('BUILD_DIR='))?.slice('BUILD_DIR='.length);
 const objects = args.find(arg => arg.startsWith('OBJROOT='))?.slice('OBJROOT='.length);
@@ -45,6 +48,14 @@ const productDirectory = output && path.join(output, configuration + '-iphoneos'
 const rows = JSON.parse(fs.readFileSync(root + '/settings.json', 'utf8')).map(row => ({
   ...row, buildSettings: { OBJROOT: objects, ...row.buildSettings, ...(productDirectory ? { TARGET_BUILD_DIR: productDirectory } : {}) },
 }));
+if (args.includes('-list') && fs.existsSync(root + '/edit-during-discovery')) {
+  fs.unlinkSync(root + '/edit-during-discovery');
+  fs.appendFileSync(root + '/repo/Client/Sources/Feature.swift', '// edited during discovery\\n');
+}
+if (args.includes('generic/platform=iOS') && fs.existsSync(root + '/remove-pods-during-discovery')) {
+  fs.unlinkSync(root + '/remove-pods-during-discovery');
+  fs.rmSync(root + '/repo/Client/Pods/Pods.xcodeproj', { recursive: true });
+}
 if (args.includes('-list')) console.log('{"project":{"schemes":["Host"]}}');
 else if (args.includes('-showBuildSettings')) console.log(JSON.stringify(rows));
 else if (args.includes('-version')) console.log('Xcode fixture');
@@ -125,6 +136,7 @@ test("autocreated scheme probes, builds and changes use the same ordered build a
   const s = await session(t);
   await s.write("Client/Host.xcodeproj/project.pbxproj", "{}");
   const flags = ["-xcconfig", "Overrides.xcconfig", "FIRST=one two", "SECOND=1"];
+  await s.write("Client/Sources/Overrides.xcconfig", "FIRST = one two\n");
   await s.write("Client/.xcodebug.json", JSON.stringify({ xcodebuildArgs: flags }));
   const first = await s.ok("build");
   assert.equal(first.details.appPath.split("/").at(-1), "Host.app");
@@ -145,6 +157,374 @@ test("autocreated scheme probes, builds and changes use the same ordered build a
   assert.match(await preview({ xcodebuildArgs: [] }), /rebuild needed: yes/);
   assert.match(await preview({}, join(s.repo, "Client")), /rebuild needed: yes/);
   assert.equal((await s.ok("build", { xcodebuildArgs: flags })).details.skipped, true);
+});
+
+test("external xcconfig files and their includes invalidate a retained build", async t => {
+  const s = await session(t);
+  const flags = ["-xcconfig", join(s.root, "Overrides.xcconfig")];
+  const options = { project: "../Host.xcodeproj", scheme: "Host", xcodebuildArgs: flags };
+  const shared = join(s.root, "Shared.xcconfig");
+  await writeFile(flags[1], '#include "Shared.xcconfig"\nSETTING = 1\n');
+  await writeFile(shared, "OTHER = 1\n");
+  await s.ok("build", options);
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "reusable");
+  await writeFile(shared, "OTHER = 2\n");
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "stale");
+  await s.ok("build", options);
+  const previous = process.env.XCODE_XCCONFIG_FILE;
+  try {
+    process.env.XCODE_XCCONFIG_FILE = shared;
+    assert.equal((await s.ok("buildStatus", options)).details.buildState, "stale");
+  } finally {
+    if (previous === undefined) delete process.env.XCODE_XCCONFIG_FILE;
+    else process.env.XCODE_XCCONFIG_FILE = previous;
+  }
+  await writeFile(flags[1], '#include? "Missing.xcconfig"\nSETTING = 1\n');
+  assert.match((await s.ok("build", options)).content[0].text, /build was not cached.*Missing\.xcconfig/);
+});
+
+async function configurePodsWorkspace(s) {
+  await s.write("Client/Host.xcodeproj/project.pbxproj", "{}");
+  await s.write("Client/Podfile", "fixture\n");
+  await s.write("Client/Podfile.lock", "synced\n");
+  await writeFile(join(s.root, "require-pods"), "");
+  await s.write("Client/Host.xcworkspace/contents.xcworkspacedata",
+    '<Workspace><FileRef location="group:Host.xcodeproj"/><FileRef location="group:Pods/Pods.xcodeproj"/></Workspace>');
+  await s.cli("pod", `fs.mkdirSync('Pods/Pods.xcodeproj', { recursive: true });
+fs.writeFileSync('Pods/Pods.xcodeproj/project.pbxproj', '{}');
+fs.copyFileSync('Podfile.lock', 'Pods/Manifest.lock');`);
+}
+
+test("an absolute Pods reference under a workspace alias is repaired only for the selected directory", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  const alias = join(s.root, "linked client");
+  await symlink(join(s.repo, "Client"), alias);
+  const workspace = "Client/Host.xcworkspace/contents.xcworkspacedata";
+  const reference = dir => `<Workspace><FileRef location="absolute:${join(dir, "Pods/Pods.xcodeproj")}"/></Workspace>`;
+  await s.write(workspace, reference(alias));
+  const options = { workspace: join(s.repo, "Client/Host.xcworkspace"), scheme: "Host" };
+  await s.ok("build", options);
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "reusable");
+
+  const project = join(s.repo, "Client/Pods/Pods.xcodeproj");
+  await rm(project, { recursive: true });
+  const stale = await s.ok("buildStatus", options);
+  assert.equal(stale.details.buildState, "stale");
+  assert.equal(stale.details.podInstallNeeded, true);
+  assert.match((await s.ok("changes", options)).content[0].text, /pod install needed: yes/);
+  await s.ok("build", options);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 2);
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "reusable");
+
+  const other = join(s.root, "other client");
+  await mkdir(other);
+  await s.write(workspace, reference(other));
+  await rm(project, { recursive: true });
+  assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, false);
+});
+
+test("automatic scheme discovery runs after generating missing Pods", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  const result = await s.ok("build");
+  assert.equal(result.details.target.scheme, "Host");
+  const calls = (await s.calls()).filter(call => call.name !== "xcrun");
+  assert.equal(calls[0].name, "pod");
+  assert.ok(calls[1].args.includes("-list"));
+  await rm(join(s.repo, "Client/Pods/Pods.xcodeproj"), { recursive: true });
+  await s.ok("build");
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 2);
+  await writeFile(join(s.root, "remove-pods-during-discovery"), "");
+  const preview = await s.ok("buildStatus");
+  assert.equal(preview.details.buildState, "stale");
+  assert.equal(preview.details.podInstallNeeded, true);
+  await s.ok("build");
+  await writeFile(join(s.root, "remove-pods-during-discovery"), "");
+  const launch = await s.invoke("launch");
+  assert.equal(launch.isError, true);
+  assert.match(launch.content[0].text, /Missing Pods project.*during scheme discovery/);
+  assert.ok((await s.calls()).every(call => call.name !== "xcrun" || !call.args.includes("install")));
+});
+
+test("Pods removed during the dependency rescan prevent reuse and device installation", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  const config = join(s.root, "Override.xcconfig");
+  const options = { xcodebuildArgs: ["-xcconfig", config] };
+  await writeFile(config, "SETTING = 1\n");
+  await s.ok("build", options);
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "reusable");
+
+  let readsUntilRemoval = 0;
+  const original = fs.promises.readFile;
+  const hook = t.mock.method(fs.promises, "readFile", async (path, ...args) => {
+    const data = await original(path, ...args);
+    if (path === config && readsUntilRemoval > 0 && --readsUntilRemoval === 0) {
+      await rm(join(s.repo, "Client/Pods/Pods.xcodeproj"), { recursive: true });
+    }
+    return data;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+
+  // The second read is the dependency scan following automatic scheme discovery.
+  readsUntilRemoval = 2;
+  const preview = await s.ok("buildStatus", options);
+  assert.equal(preview.details.buildState, "stale");
+  assert.equal(preview.details.podInstallNeeded, true);
+  await s.ok("build", options);
+  readsUntilRemoval = 2;
+  const launch = await s.invoke("launch", options);
+  assert.equal(launch.isError, true);
+  assert.match(launch.content[0].text, /Missing Pods project.*during scheme discovery/);
+  assert.ok((await s.calls()).every(call => call.name !== "xcrun" || !call.args.includes("install")));
+});
+
+test("a disappearing selected Podfile blocks install without clearing the prior Pods baseline", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  await s.write("Podfile", "parent fixture\n");
+  const options = { scheme: "Host" };
+  await s.ok("build", options);
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "reusable");
+
+  const podfile = join(s.repo, "Client/Podfile");
+  const savedPodfile = join(s.root, "selected-Podfile");
+  const original = fs.promises.stat;
+  let armed = true;
+  const hook = t.mock.method(fs.promises, "stat", async (path, ...args) => {
+    const info = await original(path, ...args);
+    if (armed && path === podfile) {
+      armed = false;
+      await fs.promises.rename(podfile, savedPodfile);
+    }
+    return info;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+
+  const podCalls = (await s.calls()).filter(call => call.name === "pod").length;
+  const attempt = await s.invoke("build", options);
+  assert.equal(attempt.isError, true);
+  assert.match(attempt.content[0].text, /Podfile/i);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, podCalls);
+  await fs.promises.rename(savedPodfile, podfile);
+  const restored = await s.ok("buildStatus", options);
+  assert.equal(restored.details.buildState, "reusable");
+  assert.equal(restored.details.podInstallNeeded, false);
+});
+
+test("both previews report a disappearing Podfile without changing the installation", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  const options = { scheme: "Host" };
+  await s.ok("build", options);
+  const podfile = join(s.repo, "Client/Podfile");
+  const saved = join(s.root, "saved-Podfile");
+  let armed = false;
+  const original = fs.promises.stat;
+  const hook = t.mock.method(fs.promises, "stat", async (path, ...args) => {
+    const info = await original(path, ...args);
+    if (armed && path === podfile) {
+      armed = false;
+      await fs.promises.rename(podfile, saved);
+    }
+    return info;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+
+  for (const [action, selection] of [["changes", options], ["buildStatus", options], ["buildStatus", {}]]) {
+    armed = true;
+    const reply = await s.invoke(action, selection);
+    await fs.promises.rename(saved, podfile);
+    assert.ok(!reply.isError, reply.content[0].text);
+    assert.match(reply.content[0].text, /Podfile unavailable/);
+    if (action === "buildStatus") {
+      assert.equal(reply.details.buildState, "stale");
+      assert.equal(reply.details.podInstallNeeded, false);
+    } else {
+      assert.match(reply.content[0].text, /rebuild needed: yes/);
+      assert.match(reply.content[0].text, /pod install needed: no/);
+    }
+  }
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "reusable");
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 1);
+});
+
+test("an identical Manifest.lock replacement during post-install scanning is not saved as that installation", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  await s.cli("pod", `fs.mkdirSync('Pods/Pods.xcodeproj', { recursive: true });
+fs.writeFileSync('Pods/Pods.xcodeproj/project.pbxproj', '{}');
+fs.copyFileSync('Podfile.lock', 'Pods/Manifest.lock');
+fs.writeFileSync(root + '/pod-exited', '');`);
+  const manifest = join(s.repo, "Client/Pods/Manifest.lock");
+  const podfileLock = join(s.repo, "Client/Podfile.lock");
+  const replacement = `${manifest}.replacement`;
+  const original = fs.promises.readFile;
+  let replaced = false;
+  const hook = t.mock.method(fs.promises, "readFile", async (path, ...args) => {
+    const data = await original(path, ...args);
+    if (!replaced && path === podfileLock && fs.existsSync(join(s.root, "pod-exited"))) {
+      replaced = true;
+      const content = await original(manifest, "utf8");
+      await writeFile(replacement, content);
+      await fs.promises.rename(replacement, manifest);
+    }
+    return data;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+
+  const options = { scheme: "Host" };
+  const interrupted = await s.invoke("build", options);
+  assert.equal(interrupted.isError, true);
+  assert.match(interrupted.content[0].text, /manifest|installation changed/i);
+  const preview = await s.ok("buildStatus", options);
+  assert.equal(preview.details.podInstallNeeded, true);
+
+  await s.ok("build", options);
+  const recovered = await s.ok("buildStatus", options);
+  assert.equal(recovered.details.podInstallNeeded, false);
+  assert.equal(recovered.details.buildState, "reusable");
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 2);
+});
+
+test("a manifest replaced while inspecting the generated project invalidates install and cached reuse", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  const project = join(s.repo, "Client/Pods/Pods.xcodeproj/project.pbxproj");
+  const manifest = join(s.repo, "Client/Pods/Manifest.lock");
+  let replace = true;
+  let armOnApp;
+  const originalOpen = fs.promises.open;
+  const openHook = t.mock.method(fs.promises, "open", async (path, ...args) => {
+    const file = await originalOpen(path, ...args);
+    if (replace && path === project) {
+      replace = false;
+      await fs.promises.copyFile(manifest, `${manifest}.new`);
+      await fs.promises.rename(`${manifest}.new`, manifest);
+    }
+    return file;
+  });
+  const originalReaddir = fs.promises.readdir;
+  const dirHook = t.mock.method(fs.promises, "readdir", async (path, ...args) => {
+    const entries = await originalReaddir(path, ...args);
+    if (path === armOnApp) {
+      armOnApp = undefined;
+      replace = true;
+    }
+    return entries;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { openHook.mock.restore(); dirHook.mock.restore(); syncBuiltinESMExports(); });
+
+  const options = { scheme: "Host" };
+  const first = await s.invoke("build", options);
+  assert.equal(first.isError, true, first.content[0].text);
+  assert.match(first.content[0].text, /Manifest\.lock|Pods installation changed/i);
+  assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, true);
+  armOnApp = (await s.ok("build", options)).details.appPath;
+  const preview = await s.ok("buildStatus", options);
+  assert.equal(preview.details.buildState, "stale");
+  assert.equal(preview.details.podInstallNeeded, true);
+  armOnApp = (await s.ok("build", options)).details.appPath;
+  const launch = await s.invoke("launch", options);
+  assert.equal(launch.isError, true, launch.content[0].text);
+  assert.ok((await s.calls()).every(call => call.name !== "xcrun" || !call.args.includes("install")));
+});
+
+test("Pods removed during cached product validation invalidate status and block cached launch", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  const options = { scheme: "Host" };
+  const first = await s.ok("build", options);
+  let cachedApp = first.details.appPath;
+  const podsProject = join(s.repo, "Client/Pods/Pods.xcodeproj");
+  const original = fs.promises.readdir;
+  let armed = true;
+  const hook = t.mock.method(fs.promises, "readdir", async (path, ...args) => {
+    const entries = await original(path, ...args);
+    if (armed && path === cachedApp) {
+      armed = false;
+      await rm(podsProject, { recursive: true });
+    }
+    return entries;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+
+  const stale = await s.ok("buildStatus", options);
+  assert.equal(stale.details.buildState, "stale");
+  assert.equal(stale.details.podInstallNeeded, true);
+  const changes = (await s.ok("changes", options)).content[0].text;
+  assert.match(changes, /rebuild needed: yes/);
+  assert.match(changes, /pod install needed: yes/);
+
+  cachedApp = (await s.ok("build", options)).details.appPath;
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "reusable");
+  armed = true;
+  const managedLaunch = await s.invoke("launch", options);
+  assert.equal(managedLaunch.isError, true);
+  assert.match(managedLaunch.content[0].text, /Missing Pods project.*verifying the cached app/);
+  cachedApp = (await s.ok("build", options)).details.appPath;
+  const podCalls = (await s.calls()).filter(call => call.name === "pod").length;
+  armed = true;
+  const launch = await s.invoke("launch", { ...options, installPods: false });
+  assert.equal(launch.isError, true);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, podCalls);
+  assert.ok((await s.calls()).every(call => call.name !== "xcrun" || !call.args.includes("install")));
+
+  await s.ok("build", options);
+  const recovered = await s.ok("buildStatus", options);
+  assert.equal(recovered.details.buildState, "reusable");
+  assert.equal(recovered.details.podInstallNeeded, false);
+});
+
+test("a source edit during scheme discovery invalidates cached builds", async t => {
+  const s = await session(t);
+  await s.write("Client/Host.xcodeproj/project.pbxproj", "{}");
+  await s.ok("build");
+  assert.equal((await s.ok("buildStatus")).details.buildState, "reusable");
+  await writeFile(join(s.root, "edit-during-discovery"), "");
+  assert.equal((await s.ok("buildStatus")).details.buildState, "stale");
+});
+
+test("an unsupported workspace reference disables reuse without blocking an explicit build", async t => {
+  const s = await session(t);
+  await s.write("Client/Host.xcworkspace/contents.xcworkspacedata",
+    '<Workspace><FileRef location="unsupported:Helper.xcodeproj"/></Workspace>');
+  for (const file of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await s.write(`Client/${file}`, "synced\n");
+  const options = { scheme: "Host", installPods: false };
+  const build = await s.ok("build", options);
+  assert.match(build.content[0].text, /build was not cached.*Unsupported workspace reference/);
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "missing");
+  assert.ok((await s.calls()).every(call => call.name !== "pod"));
+});
+
+test("a missing Pods project is repaired alongside unsupported workspace references", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  const options = { scheme: "Host" };
+  await s.ok("build", options);
+  const workspace = "Client/Host.xcworkspace/contents.xcworkspacedata";
+  const project = join(s.repo, "Client/Pods/Pods.xcodeproj");
+  const pods = '<FileRef location="group:Pods/Pods.xcodeproj"/>';
+  const helper = '<FileRef location="unsupported:Helper.xcodeproj"/>';
+  await rm(project, { recursive: true });
+  await s.write(workspace, `<Workspace><Group location="unsupported:Vendor">${pods}</Group></Workspace>`);
+  assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, false);
+
+  for (const refs of [helper + pods, pods + helper]) {
+    await s.write(workspace, `<Workspace>${refs}</Workspace>`);
+    await rm(project, { recursive: true, force: true });
+    assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, true);
+    const build = await s.ok("build", options);
+    assert.match(build.content[0].text, /build was not cached.*Unsupported workspace reference/);
+    assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, false);
+  }
 });
 
 test("build uses the invocation's nearest config and an explicit project replaces its workspace", async t => {

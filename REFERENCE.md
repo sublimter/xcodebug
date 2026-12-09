@@ -12,12 +12,10 @@ USB. Install with `npm install -g xcodebug@1.2.8` or, from a source checkout,
 discovery as the agent's build action. Each invocation runs a build and installs
 its product on the device selected for that build.
 
-Build products stay in the selected Xcode DerivedData directory until installation.
-Another build can replace the same `.app` during this interval, so a successful
-CLI exit can correspond to the other build's product. Run build-and-install
-workflows sharing that output directory sequentially, including those started
-from agent sessions or Xcode. To keep build outputs separate, configure distinct
-`derivedDataPath` locations in `.xcodebug.json`.
+Each invocation saves its finished `.app` in a private directory under the log
+directory before installing it. Subsequent builds can reuse Xcode intermediates
+while the install reads its own saved product. Concurrent installs of the same
+bundle on one device can still replace each other on the device.
 
 | Option | Effect |
 |---|---|
@@ -465,22 +463,44 @@ Every `build` and `launch` first inspects the working tree with
    `.log`, `.ips`, `.patch`, `.diff`) - so what a run leaves in the tree does
    not trigger a build. A run that writes files of other types into the
    repository, such as JSON results, does.
-2. **A source file added to or removed from a pod**, including either side of
-   a rename, forces `pod install --no-repo-update` first. The generated Pods
-   project enumerates sources using the repo's own podspec `source_files` globs.
-   After an install in this session, changes to the parsed `source_files`
-   globs also trigger installation, even when all matching paths already exist.
-   Committing only already applied source-list changes in the same session does
-   not repeat `pod install`. A newly committed source-list change or an undo on
-   disk still regenerates the source list.
-3. **`Podfile.lock` out of step with `Pods/Manifest.lock`** also forces
-   `pod install`. That mismatch fails every target's "[CP] Check Pods
-   Manifest.lock" phase with an error the user cannot act on from a build log.
+2. **An added, removed or renamed local pod source file** forces `pod install
+   --no-repo-update`. xcodebug compares Git-visible source paths matched by
+   top-level podspecs' literal `source_files` globs, including multiline arrays
+   and a path on the line after `=`.
+   Changes to those rules also trigger installation. Staging or committing paths
+   that Pods already includes leaves the applied source list unchanged.
+3. **An out-of-sync lockfile or missing installation record** also triggers
+   installation. Even matching lockfiles cannot establish which local source
+   paths were included in the generated Pods project. On the first automatic
+   build of a Git workspace, xcodebug installs once to establish that record.
+   It shares the record across clients under `~/.xcodebug/pods/`.
 
-`pod install` only ever runs in the directory that holds the container's own
-`Podfile` (the workspace's parent). If there is none, the step is skipped and
-the reason is reported - it never searches elsewhere, because that could
-reinstall a different project's pods.
+`pod install` pins `--project-directory` to the locked directory and checks the
+selected filename inside CocoaPods. If the required `Podfile` disappears, the
+install stops before CocoaPods can evaluate a sibling `Podfile.rb` as the entry
+point. A present `Podfile` can still load its helper normally. If it disappears
+during a preview, `changes` and `buildStatus` report the invalidated build.
+xcodebug processes working with that directory share a system file lock through
+Pods preparation, Xcode queries and compilation. An active CocoaPods or Xcode
+command keeps the lock if the xcodebug host exits. Automatic builds verify the
+source list and update Pods before probing for a scheme. In a Git workspace,
+failure to verify the source list stops the build. xcodebug records the install
+only if the manifest it observed at command completion still matches the path
+after inspecting the generated project. A replacement during verification
+requires a new install. An
+install changes the reuse fingerprint for all schemes using those Pods.
+After scanning dependencies, xcodebug checks the default `Pods/Pods.xcodeproj`
+referenced by the workspace even when the lockfiles match. References through
+directory aliases identify the same project. A confirmed missing project
+triggers installation even if a separate reference cannot be resolved.
+If workspace inspection fails, Xcode can still build
+an explicitly selected scheme, but xcodebug will not cache that build. Before
+reusing a cached app, xcodebug rechecks Pods after traversing the app bundle.
+If Pods change during scheme discovery or this final check, rerun the build to
+prepare the workspace again. During upgrades, the directory lock coordinates with
+older clients while their host is alive. Finish active runs and restart old
+clients before relying on crash recovery across clients.
+
 4. **No change** since this session last built the same scheme, configuration
    and device reuses that build, for `launch` as well as `build`, instead of
    rebuilding for minutes. The app is still installed and launched. Pass
@@ -496,8 +516,10 @@ reinstall a different project's pods.
      manifests with SwiftPM and tracks linked resources and sources, even when
      they live outside Git. Xcode resolves remote packages during the build.
      If local manifests or inputs cannot be read, the build is not reused;
-   - the built `.app` is as that build left it. Xcode, or an `xcodebuild` in
-     another terminal, writes the same product path.
+   - the same readable `-xcconfig` and `XCODE_XCCONFIG_FILE` inputs in the same
+     roles and order, with the same literal includes, including files outside
+     Git. Unresolved includes disable reuse;
+   - the same Pods installation and saved `.app` contents.
 
    A build during which the tree changed is not reused, and its reply says so.
 
@@ -519,8 +541,8 @@ rebuild needed: yes
 pod install needed: no
 ```
 
-Automatic `pod install` for new files runs once per change set per Podfile
-directory, not on every run. Set `installPods=false` to skip it deliberately.
+Set `installPods=false` to skip automatic installation. Builds using this
+option still coordinate with other xcodebug processes using the same Pods.
 
 ## One-shot: `/xcodebug <what to verify>`
 
@@ -574,6 +596,8 @@ launch for each device. A bare `restart` replays the most recent launch even
 after its capture stops. Pass `restart device=<id>` when several devices are
 active. With one remembered launch, a different explicit `device` replays the
 same recipe on the resolved device.
+Restart uses the effective environment of the previous launch, including its
+profile. An explicit `environment` on restart replaces that environment.
 The shell line a launch carried with `command=` is remembered too, and `restart`
 runs it again after the relaunch - that is what closes the edit → restart → test
 loop. Pass a new `command="..."` to override it, or `command=""` to clear it so
@@ -689,6 +713,8 @@ successful "run finished". Two things about the capture are reported when they
 happened, because either one changes what the log means: that it was no longer
 capturing when the command finished (with the reason, or the last line logged),
 and that a console reattach relaunched the app during the run.
+If `launch` or `restart` loses the capture before the attached command starts,
+the tool reports the capture failure and any available crash report.
 
 `await command="npm test" captureId=<id> successMatch="sync completed"
 failureMatch="sync failed"` requires a running capture. Both patterns are

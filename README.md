@@ -87,7 +87,7 @@ Build and pod-install logs use owner-only file permissions. Preparing a run
 also restricts an existing log directory to its owner. The final `logs/xcodebug`
 directory must be owned by the current user and must be a directory without a symbolic link.
 See the [terminal examples](GUIDE.md#terminal-build-and-install) and
-[CLI options and shared build output guidance](REFERENCE.md#standalone-cli).
+[CLI options and build product locations](REFERENCE.md#standalone-cli).
 
 ## pi/omp extension
 

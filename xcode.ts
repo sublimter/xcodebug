@@ -198,6 +198,7 @@ export async function buildForDevice(
       options.onProgress?.("build · resolving App product");
       const settings = await runCommand("xcodebuild", query, {
         cwd: options.cwd, timeoutMs: 120_000, maxBytes: 4_000_000, signal: options.signal,
+        workspaceLock: "hold",
       });
       let values: Record<string, unknown>;
       let appPath: string;
@@ -255,6 +256,7 @@ export async function buildForDevice(
         timeoutMs: options.timeoutMs,
         maxBytes: 12_000_000,
         signal: options.signal,
+        workspaceLock: "hold",
         onChunk: (stream, chunk) => {
           diagnostics[stream].update(chunk);
           if (!onProgress) return;

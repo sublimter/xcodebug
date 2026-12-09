@@ -8,10 +8,12 @@
  * Pod membership is derived from the repo's own podspecs (`source_files`
  * globs), so it follows whatever layout the podspec declares.
  */
-import { lstat, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { lstat, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { delimiter, dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { prepareLogDirectory, runCommand } from "./exec.ts";
-import { swiftPMInputs } from "./project.ts";
+import { missingPodsProject, swiftPMInputs } from "./project.ts";
 
 const SOURCE_EXTENSIONS = new Set([
   ".swift", ".h", ".m", ".mm", ".c", ".cc", ".cpp", ".metal",
@@ -59,8 +61,10 @@ export interface ChangeReport {
   removedComponentFiles: Array<ChangedFile & { pods: string[] }>;
   /** Pods whose file list changed and therefore need `pod install`. */
   podsNeedingInstall: string[];
-  /** Parsed local podspec source_files rules, when Git status was available. */
-  podSourceRules?: string;
+  /** Identity of the current Git-visible local pod source list, when requested. */
+  podSourceList?: string;
+  /** The Git-visible Pod source list could not be verified. */
+  podSourceError?: string;
   /** Stable hash of the relevant change set; equal hashes mean "no change since". */
   fingerprint: string;
   needsBuild: boolean;
@@ -138,30 +142,21 @@ export function globToRegExp(glob: string): RegExp {
 }
 
 async function readPodspec(podspecPath: string): Promise<{ name?: string; globs: string[] }> {
-  let content = "";
-  try {
-    content = await readFile(podspecPath, "utf8");
-  } catch {
-    return { globs: [] };
-  }
+  const content = await readFile(podspecPath, "utf8");
   const nameMatch = /(?:spec|s)\.name\s*=\s*["']([^"']+)["']/.exec(content);
   const globs: string[] = [];
   // source_files may be assigned per subspec; collect every occurrence.
-  for (const match of content.matchAll(/source_files\s*=\s*\[?\s*([^\n\]]+)/g)) {
-    for (const literal of match[1].matchAll(/["']([^"']+)["']/g)) {
-      globs.push(literal[1]);
+  for (const match of content.matchAll(/^[ \t]*\w+(?:\.\w+)*\.source_files[ \t]*=[ \t]*(?:\r?\n\s*(?=["'\[]))?(\[(?:[^"'#\]]|"[^"\r\n]*"|'[^'\r\n]*'|#[^\r\n]*)*\]|[^\r\n]*)/gm)) {
+    for (const literal of match[1].matchAll(/"([^"\r\n]*)"|'([^'\r\n]*)'|#[^\r\n]*/g)) {
+      const path = literal[1] ?? literal[2];
+      if (path) globs.push(path);
     }
   }
   return { name: nameMatch?.[1], globs };
 }
 
 export async function loadPods(repoRoot: string): Promise<PodEntry[]> {
-  let entries: import("node:fs").Dirent[];
-  try {
-    entries = await readdir(repoRoot, { withFileTypes: true });
-  } catch {
-    return [];
-  }
+  const entries = await readdir(repoRoot, { withFileTypes: true });
   const pods: PodEntry[] = [];
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".podspec")) continue;
@@ -177,31 +172,28 @@ function podsForPath(path: string, pods: PodEntry[]): string[] {
   return pods.filter((pod) => pod.globs.some((pattern) => pattern.test(path))).map((pod) => pod.pod);
 }
 
-export interface PodSourceChange {
-  path: string;
-  deleted: boolean;
-  pods: string[];
-}
-
-/** Tracked source-list changes from the installed baseline to the working tree. */
-export async function podSourceChangesSince(repoRoot: string, head: string): Promise<PodSourceChange[] | undefined> {
-  const diff = await runCommand(
-    "git", ["diff", "--no-renames", "--diff-filter=AD", "--name-status", "-z", head, "--"],
-    { cwd: repoRoot, timeoutMs: 30_000, maxBytes: 8_000_000 },
-  );
-  if (diff.code !== 0 || diff.timedOut || diff.truncated) return undefined;
-  if (!diff.stdout) return [];
-
-  const pods = await loadPods(repoRoot);
-  const records = diff.stdout.split("\0");
-  const changes: PodSourceChange[] = [];
-  for (let i = 0; i + 1 < records.length; i += 2) {
-    const path = records[i + 1];
-    if (!isRelevant(path) || !isSource(path)) continue;
-    const matched = podsForPath(path, pods);
-    if (matched.length > 0) changes.push({ path, deleted: records[i] === "D", pods: matched });
+async function podSourceList(repoRoot: string, pods: PodEntry[], changed: ChangedFile[]): Promise<string> {
+  const rules = pods.map(({ podspec, pod, globs }) => [podspec, pod, globs.map(glob => glob.source).sort()] as const)
+    .sort(([left], [right]) => left.localeCompare(right));
+  const globs = pods.flatMap(pod => pod.globs);
+  const paths = new Set<string>();
+  if (globs.length) {
+    const result = await runCommand("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+      { cwd: repoRoot, timeoutMs: 30_000, maxBytes: 16_000_000 });
+    if (result.code !== 0 || result.timedOut || result.truncated) throw new Error("Cannot enumerate local pod sources.");
+    for (const path of result.stdout.split("\0")) {
+      if (isSource(path) && isRelevant(path) && globs.some(glob => glob.test(path))) paths.add(path);
+    }
+    for (const file of changed) {
+      if (!file.deleted || !paths.has(file.path)) continue;
+      const present = await lstat(join(repoRoot, file.path)).then(info => !info.isDirectory(), error => {
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+        throw error;
+      });
+      if (!present) paths.delete(file.path);
+    }
   }
-  return changes;
+  return createHash("sha256").update(JSON.stringify([rules, [...paths].sort()])).digest("hex");
 }
 
 /**
@@ -350,10 +342,10 @@ async function readGitStatus(repoRoot: string): Promise<{ ok: boolean; records: 
  */
 export async function checkPodLockSync(
   containerPath: string,
-): Promise<{ synced: boolean; podfileDir: string; reason: string } | undefined> {
+): Promise<{ synced: boolean; podfileDir: string; reason: string; manifestIdentity?: string; inspectionError?: string } | undefined> {
   const dir = dirname(resolve(containerPath));
   try {
-    await stat(join(dir, "Podfile"));
+    if (!(await stat(join(dir, "Podfile"))).isFile()) return undefined;
   } catch {
     return undefined;
   }
@@ -368,26 +360,89 @@ export async function checkPodLockSync(
     return { synced: false, podfileDir: dir, reason: "Podfile.lock is missing" };
   }
   let manifest: string;
+  let manifestIdentity: string;
   try {
-    manifest = await readFile(manifestPath, "utf8");
+    const file = await open(manifestPath, "r");
+    try {
+      const info = await file.stat({ bigint: true });
+      manifest = await file.readFile("utf8");
+      manifestIdentity = podManifestIdentity(info);
+    } finally {
+      await file.close();
+    }
   } catch {
     return { synced: false, podfileDir: dir, reason: "Pods/Manifest.lock is missing (pod install has not run)" };
   }
-  if (lock === manifest) return { synced: true, podfileDir: dir, reason: "Podfile.lock matches Pods/Manifest.lock" };
-  return { synced: false, podfileDir: dir, reason: "Podfile.lock differs from Pods/Manifest.lock" };
+  if (lock !== manifest) return { synced: false, podfileDir: dir, reason: "Podfile.lock differs from Pods/Manifest.lock" };
+  let inspectionError: string | undefined;
+  if (containerPath.endsWith(".xcworkspace")) {
+    try {
+      const missing = await missingPodsProject(resolve(containerPath));
+      if (missing) return { synced: false, podfileDir: dir, reason: `Missing Pods project: ${missing}` };
+    } catch (error) {
+      inspectionError = `Cannot inspect the Pods project: ${(error as Error).message}`;
+    }
+  }
+  // An open descriptor keeps the old inode alive when another installer replaces the pathname.
+  const current = await stat(manifestPath, { bigint: true }).catch(() => undefined);
+  if (!current || podManifestIdentity(current) !== manifestIdentity) {
+    return { synced: false, podfileDir: dir, reason: "Pods/Manifest.lock changed or disappeared during verification" };
+  }
+  return { synced: true, podfileDir: dir, reason: "Podfile.lock matches Pods/Manifest.lock", manifestIdentity, inspectionError };
+}
+
+function podManifestIdentity(info: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }): string {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+}
+
+async function xcconfigSignatures(cwd: string, args: readonly string[]): Promise<string[]> {
+  const paths: string[] = [];
+  const override = process.env.XCODE_XCCONFIG_FILE;
+  const environmentPath = override ? resolve(cwd, override) : undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "-xcconfig" || arg.startsWith("-xcconfig=")) {
+      const value = arg === "-xcconfig" ? args[++i] : arg.slice("-xcconfig=".length);
+      if (!value) throw new Error("Cannot fingerprint an empty -xcconfig path.");
+      paths.push(resolve(cwd, value));
+    }
+  }
+  const entryPoints = JSON.stringify(["xcconfig entry points", paths, environmentPath]);
+  if (environmentPath) paths.push(environmentPath);
+  const seen = new Set<string>();
+  const signatures: string[] = [];
+  for (const path of paths) {
+    if (seen.has(path)) continue;
+    if (seen.size === 128) throw new Error("Cannot fingerprint more than 128 xcconfig files.");
+    seen.add(path);
+    if (!(await stat(path)).isFile()) throw new Error(`Cannot fingerprint non-file xcconfig ${path}.`);
+    const file = await readFile(path);
+    signatures.push(JSON.stringify([path, createHash("sha256").update(file).digest("hex")]));
+    for (const [, directive] of file.toString("utf8").replace(/^\uFEFF/, "").matchAll(/^[ \t]*#[ \t]*include\b\??[ \t]*(.*)$/gm)) {
+      const included = /^"([^"\r\n]+)"\s*(?:\/\/.*)?$/.exec(directive)?.[1];
+      if (!included || /\$[({]/.test(included)) throw new Error(`Cannot fingerprint an xcconfig include in ${path}.`);
+      paths.push(resolve(dirname(path), included));
+    }
+  }
+  return [entryPoints, ...signatures.sort()];
 }
 
 /**
  * `containerPath` is resolved from `cwd` when relative and adds the selected
  * workspace's SwiftPM pins, direct local packages and external pods.
  */
-export async function detectChanges(cwd: string, containerPath?: string): Promise<ChangeReport> {
-  const root = await runCommand("git", ["rev-parse", "--show-toplevel"], { cwd, timeoutMs: 30_000 });
-  if (root.code !== 0) {
+export async function detectChanges(cwd: string, containerPath?: string, options: {
+  extraArgs?: readonly string[]; podSources?: boolean; podGeneration?: string;
+} = {}): Promise<ChangeReport> {
+  const root = await runCommand("/usr/bin/env", ["LC_ALL=C", "git", "rev-parse", "--show-toplevel"], { cwd, timeoutMs: 30_000 });
+  if (root.code !== 0 || root.timedOut || root.truncated) {
+    const noRepo = root.code === 128 && !root.timedOut && !root.truncated && root.stderr.startsWith("fatal: not a git repository (");
+    const reason = noRepo ? "not a git repository" : (root.stderr || root.stdout).trim().slice(0, 300) || "git rev-parse failed";
     return {
       repoRoot: cwd,
       unavailable: true,
-      reason: "not a git repository",
+      reason,
+      podSourceError: options.podSources && !noRepo ? reason : undefined,
       changed: [],
       newComponentFiles: [],
       removedComponentFiles: [],
@@ -402,7 +457,8 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
     return {
       repoRoot,
       unavailable: true,
-      reason: status.reason ?? "git status failed",
+      reason: status.reason || "git status failed",
+      podSourceError: options.podSources ? status.reason || "git status failed" : undefined,
       changed: [],
       newComponentFiles: [],
       removedComponentFiles: [],
@@ -434,7 +490,11 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
     });
   }
 
-  const pods = await loadPods(repoRoot);
+  let podSourceError: string | undefined;
+  const pods = await loadPods(repoRoot).catch(error => {
+    if (options.podSources) podSourceError = (error as Error).message;
+    return [];
+  });
   const newComponentFiles: Array<ChangedFile & { pods: string[] }> = [];
   const removedComponentFiles: Array<ChangedFile & { pods: string[] }> = [];
   const podsNeedingInstall = new Set<string>();
@@ -457,6 +517,11 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
   const externalPods = containerPath ? await outsidePodDirs(containerPath, repoRoot, cwd) : [];
   let dependencySignatures: string[] = [];
   let reason: string | undefined;
+  let sourceList: string | undefined;
+  if (options.podSources && podSourceError === undefined) {
+    try { sourceList = await podSourceList(repoRoot, pods, changed); }
+    catch (error) { podSourceError = (error as Error).message; }
+  }
   try {
     const inputs = containerPath ? await swiftPMInputs(resolve(cwd, containerPath)) : undefined;
     const localPackages = new Set(inputs?.packages);
@@ -467,11 +532,13 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
       return `${dir}:${signature ?? "unreadable"}`;
     }));
     if (inputs?.resolved !== undefined) dependencySignatures.push(`Package.resolved:${inputs.resolved}`);
+    dependencySignatures.push(...await xcconfigSignatures(cwd, options.extraArgs ?? []));
   } catch (error) {
     reason = (error as Error).message;
   }
+  reason = podSourceError ?? reason;
   const fingerprint = hashString(
-    [tree ?? "no commit", ...signatures.sort(), ...dependencySignatures].join("\n"),
+    [tree ?? "no commit", ...signatures.sort(), ...dependencySignatures, options.podGeneration ?? ""].join("\n"),
   );
 
   return {
@@ -483,9 +550,8 @@ export async function detectChanges(cwd: string, containerPath?: string): Promis
     newComponentFiles,
     removedComponentFiles,
     podsNeedingInstall: [...podsNeedingInstall].sort(),
-    podSourceRules: JSON.stringify(pods.map(({ podspec, pod, globs }) =>
-      [podspec, pod, globs.map(glob => glob.source).sort()] as const,
-    ).sort(([left], [right]) => left.localeCompare(right))),
+    podSourceList: sourceList,
+    podSourceError,
     fingerprint,
     needsBuild: reason !== undefined || changed.length > 0,
   };
@@ -498,6 +564,7 @@ export interface PodInstallOutcome {
   durationMs: number;
   exitCode: number;
   timedOut: boolean;
+  manifestIdentity?: string;
 }
 
 export async function runPodInstall(
@@ -506,17 +573,34 @@ export async function runPodInstall(
 ): Promise<PodInstallOutcome> {
   const started = Date.now();
   await prepareLogDirectory(dirname(options.logFile));
-  const result = await runCommand("pod", ["install", "--no-repo-update"], {
-    cwd: podfileDir,
+  const selectedPodfileDir = resolve(podfileDir);
+  const args = ["install", "--no-repo-update", `--project-directory=${selectedPodfileDir}`];
+  const rubyDirectory = dirname(fileURLToPath(new URL("./bin/xcodebug_podfile.rb", import.meta.url)));
+  const result = await runCommand("pod", args, {
+    cwd: selectedPodfileDir,
+    env: {
+      XCODEBUG_PODFILE_DIRECTORY: selectedPodfileDir,
+      RUBYLIB: [rubyDirectory, process.env.RUBYLIB].filter(Boolean).join(delimiter),
+      RUBYOPT: [process.env.RUBYOPT, "-rxcodebug_podfile"].filter(Boolean).join(" "),
+    },
     timeoutMs: options.timeoutMs,
     maxBytes: 12_000_000,
     signal: options.signal,
+    workspaceLock: "hold",
   });
+  let manifestIdentity: string | undefined;
+  if (result.code === 0) {
+    try {
+      manifestIdentity = podManifestIdentity(await stat(join(selectedPodfileDir, "Pods", "Manifest.lock"), { bigint: true }));
+    } catch {
+      // The caller rejects an installation whose manifest cannot be verified.
+    }
+  }
   const durationMs = Date.now() - started;
   const dropped = result.truncated
     ? "[xcodebug] output exceeded the size cap; the beginning was dropped and this log keeps the tail.\n\n"
     : "";
-  const output = `$ pod install --no-repo-update (cwd ${podfileDir})\n\n${dropped}${result.stdout}\n${result.stderr}`;
+  const output = `$ pod ${args.map(arg => JSON.stringify(arg)).join(" ")} (cwd ${selectedPodfileDir})\n\n${dropped}${result.stdout}\n${result.stderr}`;
   await writeFile(options.logFile, output, { mode: 0o600 });
   const ok = result.code === 0;
   return {
@@ -525,6 +609,7 @@ export async function runPodInstall(
     logFile: options.logFile,
     exitCode: result.code,
     timedOut: result.timedOut,
+    manifestIdentity,
     message: ok
       ? `pod install succeeded in ${(durationMs / 1000).toFixed(1)}s`
       : `pod install failed (exit ${result.code})\n${output.trim().split("\n").slice(-25).join("\n")}`,

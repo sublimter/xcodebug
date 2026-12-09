@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { lstat, lutimes, mkdtemp, open, readdir, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, lutimes, mkdtemp, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { homedir, type as osType } from "node:os";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { prepareLogDirectory, runCommand } from "./exec.ts";
+import { prepareLogDirectory, runCommand, withCommandLock } from "./exec.ts";
 
 const CACHE_BUDGET = 20 * 1024 ** 3;
 
@@ -189,6 +190,58 @@ export async function withBuildCache<T>(directory: string, signal: AbortSignal |
       await lutimes(products, now, now).catch(() => {});
     }
   }, { onWait });
+}
+
+export interface PodWorkspace {
+  directory: string;
+  stateFile: string;
+}
+
+export async function withPodWorkspace<T>(containerPath: string | undefined, signal: AbortSignal | undefined,
+  work: (workspace?: PodWorkspace) => Promise<T>, onWait?: () => void): Promise<T> {
+  if (!containerPath) return work();
+  const directory = dirname(containerPath);
+  try { if (!(await stat(join(directory, "Podfile"))).isFile()) return work(); }
+  catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return work();
+    throw error;
+  }
+  const canonical = await realpath(directory);
+  const stateRoot = join(homedir(), ".xcodebug", "pods");
+  const key = createHash("sha256").update(canonical).digest("hex");
+  const root = join(stateRoot, key);
+  await prepareLogDirectory(stateRoot);
+  await prepareLogDirectory(root);
+  const path = join(root, "workspace.lock");
+  const lock = await open(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  try {
+    const info = await lock.stat();
+    if (!info.isFile() || (info.mode & 0o077) !== 0 || (process.getuid && info.uid !== process.getuid())) {
+      throw new Error(`Cannot trust the Pods workspace lock: ${path}`);
+    }
+    return await withCommandLock(lock.fd, async () => {
+      const linux = osType() === "Linux";
+      const command = linux ? "/usr/bin/flock" : "/usr/bin/lockf";
+      const flags = linux ? ["-E", "75"] : ["-s"];
+      const nonblocking = linux ? ["-n"] : ["-t", "0"];
+      const acquire = (mode: string[]) => runCommand(command, [...flags, ...mode, "3"], {
+        signal, timeoutMs: 0, workspaceLock: "acquire",
+      });
+      let result = await acquire(onWait ? nonblocking : []);
+      if (result.code === 75 && onWait) {
+        onWait();
+        result = await acquire([]);
+      }
+      signal?.throwIfAborted();
+      if (result.code !== 0) throw new Error(`Cannot acquire the Pods workspace lock (${result.code}): ${path}${result.stderr ? `\n${result.stderr.trim()}` : ""}`);
+      // Closing our descriptor releases the lock only after its last inheriting child also closes it.
+      // Older clients still coordinate through the directory lock.
+      return withCacheLock(root, signal, () => work({ directory: canonical, stateFile: join(root, "sources") }),
+        { onWait, startTime: await lockOwnerStartTime(process.pid, signal) });
+    });
+  } finally {
+    await lock.close();
+  }
 }
 
 async function withCacheLock<T>(root: string, signal: AbortSignal | undefined, work: () => Promise<T>, options: {

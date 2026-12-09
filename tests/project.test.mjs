@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { detectContainer, readConfig, resolveProjectDirectory, withContainer } from "../project.ts";
+import { detectContainer, missingPodsProject, readConfig, resolveProjectDirectory, withContainer } from "../project.ts";
 
 async function fixture(t, files = {}) {
   const root = await mkdtemp(join(tmpdir(), "xcodebug-project-test-"));
@@ -17,6 +17,33 @@ async function fixture(t, files = {}) {
   }
   return root;
 }
+
+test("an absolute alias identifies missing Pods after removal of the entire Pods directory", async (t) => {
+  const root = await fixture(t, {
+    "Client/App.xcworkspace": null,
+    "Client/Pods/Pods.xcodeproj/project.pbxproj": "{}",
+  });
+  const workspace = join(root, "Client/App.xcworkspace");
+  const alias = join(root, "Alias");
+  await symlink(join(root, "Client"), alias);
+  await writeFile(join(workspace, "contents.xcworkspacedata"),
+    `<Workspace><FileRef location="absolute:${join(alias, "Pods/Pods.xcodeproj")}"/></Workspace>`);
+  assert.equal(await missingPodsProject(workspace), undefined);
+  await rm(join(root, "Client/Pods"), { recursive: true });
+  assert.equal(await missingPodsProject(workspace), join(root, "Client/Pods/Pods.xcodeproj"));
+});
+
+test("absolute Pods references respect the filesystem's case handling for workspace directories", async (t) => {
+  const root = await fixture(t, { "Client/App.xcworkspace": null });
+  const caseSensitive = await mkdir(join(root, "client")).then(() => true, error => {
+    assert.equal(error.code, "EEXIST");
+    return false;
+  });
+  const workspace = join(root, "Client/App.xcworkspace");
+  await writeFile(join(workspace, "contents.xcworkspacedata"),
+    `<Workspace><FileRef location="absolute:${join(root, "client/Pods/Pods.xcodeproj")}"/></Workspace>`);
+  assert.equal(await missingPodsProject(workspace), caseSensitive ? undefined : join(root, "Client/Pods/Pods.xcodeproj"));
+});
 
 test("a single plain project is found from a source subdirectory", async (t) => {
   const root = await fixture(t, { "App.xcodeproj": null, "Sources/UI": null });

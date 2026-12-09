@@ -6,7 +6,8 @@
  * OS_ACTIVITY_DT_MODE=YES, which bridges the app's stdout/stderr plus os_log —
  * the same surface Xcode's debug console shows. No jailbreak, no debugger.
  */
-import { lstat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 // `import type` is erased at compile time, so this specifier never reaches the
@@ -26,10 +27,11 @@ import { readHistoricalLogs } from "./historical-logs.ts";
 import { describeDevices, diagnoseDevices, installedAppPath, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
 import { asRecord, asString, lastLines, prepareLogDirectory, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
 import { buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
-import { checkPodLockSync, describeChanges, detectChanges, directorySignature, podSourceChangesSince, runPodInstall, type ChangeReport, type PodSourceChange } from "./changes.ts";
+import { checkPodLockSync, describeChanges, detectChanges, directorySignature, hashString, runPodInstall, type ChangeReport } from "./changes.ts";
+import { withPodWorkspace, type PodWorkspace } from "./build-cache.ts";
 import { clearArchives, pruneLogs } from "./archive.ts";
 import { exportDiagnostics } from "./diagnostic-export.ts";
-import { detectContainer, readConfigDetails, withContainer, type ProjectConfig } from "./project.ts";
+import { detectContainer, projectBuildArgs, readConfigDetails, selectContainer, withContainer, type ProjectConfig } from "./project.ts";
 import { submitFeedback } from "./feedback.ts";
 import { availabilityError, platformNotice, shellUnavailable } from "./platform.ts";
 
@@ -87,12 +89,6 @@ interface SessionState {
    */
   builds: Map<string, { fingerprint: string; gitHead?: string; appPath: string; product: string; logFile: string; bundleId?: string; executable?: string }>;
   lastPrunedAt?: number;
-  /** Podfile directory -> Git baseline, source rules, and file changes applied by the last install. */
-  installedPodFiles: Map<string, {
-    gitHead?: string;
-    sourceRules?: string;
-    files: Map<string, { path: string; present: boolean | undefined }>;
-  }>;
   /** console capture id -> parallel syslog capture id. */
   companions: Map<string, string>;
   /** capture id -> timestamp of the last line seen by the push loop. */
@@ -322,7 +318,8 @@ type ResultPhase = "diagnose" | "device" | "project" | "changes" | "podInstall" 
 type ActionTarget = Pick<Partial<BuildTarget>, "workspace" | "project" | "scheme" | "configuration"> & {
   device?: string; deviceId?: string; udid?: string; bundleId?: string; appPath?: string; captureId?: string; processName?: string;
 };
-type ActionContext = { phase?: ResultPhase; target: ActionTarget; restart?: LaunchRecipe; device?: DeviceInfo };
+type ActionContext = { phase?: ResultPhase; target: ActionTarget; restart?: LaunchRecipe; device?: DeviceInfo;
+  launchResult?: Capture["launchResult"] };
 
 function phaseForAction(action: ToolParams["action"]): ResultPhase {
   if (action === "devices") return "device";
@@ -410,7 +407,6 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     pushTimers: new Map(),
     pushCursors: new Map(),
     builds: new Map(),
-    installedPodFiles: new Map(),
     companions: new Map(),
     lastLineAt: new Map(),
     silenceNotified: new Set(),
@@ -1224,148 +1220,146 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     return device;
   };
 
-  /**
-   * Decide what must happen before a device run.
-   *
-   * - New file inside a pod: `pod install` first (once per change set), because
-   *   the generated Pods project will not compile a file it never saw.
-   * - Any build-relevant change: rebuild and relaunch.
-   * - `force`: rebuild regardless of the fingerprint.
-   */
+  type PodIssue = { reason: string; installNeeded: boolean };
+
   const prepareRun = async (ctx: ExtensionContext, options: {
-    /** Project root the change detection is anchored to. */
     root: string;
-    force?: boolean;
     installPods?: boolean;
     timeoutSeconds?: number;
     signal?: AbortSignal;
     onUpdate?: (text: string) => void;
-    /** The .xcworkspace/.xcodeproj this run targets; anchors the Podfile lookup. */
     containerPath?: string;
-    /** Which of this session's builds would be reused; without one, a build is always needed. */
-    buildKey?: string;
+    extraArgs?: readonly string[];
+    workspace?: PodWorkspace;
     preview?: boolean;
-  }): Promise<{ report: ChangeReport; needsBuild: boolean; podInstall?: string; podInstallNeeded?: boolean; podInstallFailure?: { exitCode: number; timedOut: boolean; logFile: string }; notes: string[] }> => {
-    let report = await detectChanges(options.root, options.containerPath);
-    const notes: string[] = [];
-    let podInstallNote: string | undefined;
-
-    const podFilesOf = (r: ChangeReport, delta?: PodSourceChange[]) => {
-      const files = new Map<string, string>();
-      const groups = delta === undefined ? [r.newComponentFiles, r.removedComponentFiles]
-        : [delta, r.newComponentFiles.filter(file => file.untracked)];
-      for (const changes of groups) {
-        for (const file of changes) {
-          const path = join(r.repoRoot, file.path);
-          files.set(JSON.stringify([path, file.deleted, file.pods]), path);
-        }
+  }): Promise<{
+    report: ChangeReport;
+    notes: string[];
+    rescan: () => Promise<{ report: ChangeReport; podIssue?: PodIssue }>;
+    recheckPods?: () => Promise<PodIssue | undefined>;
+    podInstallNeeded?: boolean;
+    podInstall?: string;
+    podInstallFailure?: { exitCode: number; timedOut: boolean; logFile: string };
+  }> => {
+    const { workspace, containerPath, signal } = options;
+    const baseline = workspace ? await readFile(workspace.stateFile, "utf8").catch(error => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    }) : "";
+    const [previousGeneration, installedSources, installedManifest] = baseline.split("\n");
+    let generation = previousGeneration;
+    const podSources = workspace !== undefined && options.installPods !== false;
+    const podContainer = workspace && containerPath ? join(workspace.directory, basename(containerPath)) : undefined;
+    const readLocks = () => podContainer ? checkPodLockSync(podContainer) : undefined;
+    const scan = async () => {
+      const report = await detectChanges(options.root, containerPath, {
+        extraArgs: options.extraArgs, podSources, podGeneration: generation,
+      });
+      // Sample Pods after Git, SwiftPM and xcconfig inputs so a removal during the scan is visible.
+      const locks = await readLocks();
+      if (locks?.manifestIdentity && !report.unavailable) {
+        report.fingerprint = hashString(`${report.fingerprint}:${locks.manifestIdentity}`);
       }
-      return files;
+      const reason = locks?.inspectionError ?? (workspace && (!locks || (!podSources && !locks.synced))
+        ? locks?.reason ?? "Podfile unavailable" : undefined);
+      if (reason) {
+        report.unavailable = true;
+        report.needsBuild = true;
+        report.reason ??= reason;
+      }
+      return { report, locks };
     };
-    const sourcePresent = (path: string): Promise<boolean | undefined> => lstat(path).then(
-      info => !info.isDirectory(),
-      (error: NodeJS.ErrnoException) => error.code === "ENOENT" || error.code === "ENOTDIR" ? false : undefined,
-    );
-
-    // A lock/manifest mismatch breaks every target's "Check Pods Manifest.lock"
-    // phase with an error the user cannot act on from a build log, so it forces
-    // pod install regardless of which files changed.
-    const lockCheck =
-      options.installPods === false || !options.containerPath
-        ? undefined
-        : await checkPodLockSync(resolve(options.root, options.containerPath));
-    const podfileDir = lockCheck?.podfileDir;
-    let podFilesNeedInstall = false;
-    const lockNeedsInstall = lockCheck !== undefined && !lockCheck.synced;
-    if (options.installPods !== false && !lockNeedsInstall) {
-      const installed = podfileDir === undefined ? undefined : state.installedPodFiles.get(podfileDir);
-      const sourceRulesChanged = installed !== undefined && installed.sourceRules !== report.podSourceRules;
-      const baseline = installed?.gitHead;
-      const headChanged = installed !== undefined && baseline !== report.gitHead;
-      // A clean status can hide committed files that were never applied to Pods.
-      const delta = !sourceRulesChanged && headChanged && baseline && report.gitHead
-        ? await podSourceChangesSince(report.repoRoot, baseline) : undefined;
-      const current = sourceRulesChanged || (headChanged && delta === undefined) ? undefined : podFilesOf(report, delta);
-      const files = installed?.files;
-      podFilesNeedInstall = current === undefined;
-      if (current) {
-        for (const key of current.keys()) {
-          if (files?.has(key)) continue;
-          podFilesNeedInstall = true;
-          break;
+    let { report, locks } = await scan();
+    const podChange = (checked: typeof locks): PodIssue | undefined => {
+      const reason = !checked?.synced ? checked?.reason ?? "Podfile unavailable"
+        : checked.manifestIdentity !== locks?.manifestIdentity ? "Pods installation changed" : undefined;
+      return reason ? { reason, installNeeded: podSources && checked !== undefined } : undefined;
+    };
+    const rescan = async () => {
+      const { report, locks: checked } = await scan();
+      const podIssue = podSources ? podChange(checked) : undefined;
+      locks = checked;
+      return { report, podIssue };
+    };
+    const notes: string[] = [];
+    let podInstall: string | undefined;
+    if (podSources && !locks) {
+      if (options.preview) return { report, notes, rescan };
+      throw new Error(`Podfile unavailable in ${workspace.directory}. Run again to resolve the workspace.`);
+    }
+    if (report.podSourceError) {
+      return { report, notes, rescan };
+    }
+    const why = locks && !locks.synced ? locks.reason
+      : report.podSourceList === undefined ? undefined
+      : !installedManifest ? "no recorded Pods installation"
+      : installedManifest !== locks?.manifestIdentity ? "Pods installation changed outside xcodebug"
+      : installedSources !== report.podSourceList ? "pod source list changed" : undefined;
+    if (workspace && podSources && why) {
+      if (options.preview) return { report, podInstallNeeded: true, notes, rescan };
+      options.onUpdate?.(`pod install (${why})…`);
+      const appliedSources = report.podSourceList;
+      generation = randomUUID();
+      const saveState = async (sources = "", manifest = "") => {
+        const temporary = `${workspace.stateFile}.${generation}`;
+        try {
+          await writeFile(temporary, `${generation}\n${sources}\n${manifest}\n`, { mode: 0o600, flag: "wx" });
+          await rename(temporary, workspace.stateFile);
+        } finally {
+          await rm(temporary, { force: true });
         }
-        // A commit can also hide an undo; compare the paths no longer in the delta.
-        if (!podFilesNeedInstall && files && files.size > current.size) {
-          for (const [key, { path, present }] of files) {
-            if (current.has(key)) continue;
-            if (present === undefined || await sourcePresent(path) !== present) {
-              podFilesNeedInstall = true;
-              break;
-            }
-          }
-        }
+      };
+      if (!(await stat(join(workspace.directory, "Podfile"))).isFile()) {
+        throw new Error(`Podfile unavailable in ${workspace.directory}.`);
       }
+      // Invalidate the old generation even if CocoaPods stops midway through writing its project.
+      await saveState();
+      const outcome = await runPodInstall(workspace.directory, {
+        timeoutMs: (options.timeoutSeconds ?? 900) * 1000,
+        signal,
+        logFile: join(logDir(ctx), `pod-install-${timestamp()}-${generation}.log`),
+      });
+      signal?.throwIfAborted();
+      const { exitCode, timedOut, logFile } = outcome;
+      podInstall = `${outcome.message}\nlog: ${logFile}`;
+      if (!outcome.ok) return { report, podInstall, podInstallFailure: { exitCode, timedOut, logFile }, notes, rescan };
+      ({ report, locks } = await scan());
+      let invalid = report.podSourceError;
+      if (!locks?.synced) {
+        invalid = locks?.reason ?? "Podfile or lock files unavailable after pod install";
+      } else if (!outcome.manifestIdentity || locks.manifestIdentity !== outcome.manifestIdentity) {
+        invalid = "Pods/Manifest.lock changed or was unavailable during post-install verification";
+      } else if (!invalid && appliedSources !== report.podSourceList) {
+        invalid = "pod source list changed during pod install";
+      }
+      if (invalid) return { report, podInstall: `${podInstall}\n${invalid}`,
+        podInstallFailure: { exitCode, timedOut, logFile }, notes, rescan };
+      if (report.podSourceList !== undefined) await saveState(report.podSourceList, outcome.manifestIdentity);
+    } else if (!workspace && options.installPods !== false && report.podsNeedingInstall.length) {
+      notes.push(`pod install skipped: no Podfile beside ${containerPath ?? "the container"} (source list changed in ${report.podsNeedingInstall.join(", ")})`);
     }
 
-    if (podFilesNeedInstall || lockNeedsInstall) {
-      // pod install only runs in the directory that owns this container's
-      // Podfile. Searching elsewhere risks reinstalling another project's pods.
-      if (options.preview && podfileDir) {
-        return { report, needsBuild: true, podInstallNeeded: true, notes };
+    const recheckPods = async () => {
+      const checked = await readLocks();
+      const change = podChange(checked);
+      if (change && podSources && !options.preview) {
+        throw new Error(`${change.reason} while verifying the cached app. Run again to prepare the workspace before building.`);
       }
-      if (!podfileDir) {
-        notes.push(
-          `pod install skipped: no Podfile beside ${options.containerPath ?? "the container"} ` +
-            `(${podFilesNeedInstall ? `source list changed in ${report.podsNeedingInstall.join(", ")}` : "Podfile.lock out of sync"})`,
-        );
-      } else {
-        const why = lockNeedsInstall
-          ? (lockCheck?.reason ?? "Podfile.lock out of sync")
-          : "pod source list changed";
-        options.onUpdate?.(`pod install (${why})…`);
-        const sourceRules = report.podSourceRules;
-        const outcome = await runPodInstall(podfileDir, {
-          timeoutMs: (options.timeoutSeconds ?? 900) * 1000,
-          signal: options.signal,
-          logFile: join(logDir(ctx), `pod-install-${timestamp()}.log`),
-        });
-        podInstallNote = `${outcome.message}\nlog: ${outcome.logFile}`;
-        if (!outcome.ok) {
-          const { exitCode, timedOut, logFile } = outcome;
-          return { report, needsBuild: false, podInstall: podInstallNote, podInstallFailure: { exitCode, timedOut, logFile }, notes };
-        }
-        // pod install rewrites Podfile.lock and the Pods project, so re-read the
-        // tree: storing the pre-install fingerprint would make the next launch
-        // think the pods are still stale and install them again.
-        report = await detectChanges(options.root, options.containerPath);
-        const installed = new Map<string, { path: string; present: boolean | undefined }>();
-        for (const [key, path] of podFilesOf(report)) {
-          installed.set(key, { path, present: await sourcePresent(path) });
-        }
-        state.installedPodFiles.set(podfileDir, { gitHead: report.gitHead, sourceRules, files: installed });
+      return change ?? (checked?.inspectionError ? { reason: checked.inspectionError, installNeeded: false } : undefined);
+    };
+    return { report, podInstall, notes, rescan, recheckPods: workspace ? recheckPods : undefined };
+  };
 
-        // The install is only meaningful if the lock actually converged. Re-check
-        // rather than trusting the pre-install verdict.
-        if (options.containerPath) {
-          const after = await checkPodLockSync(resolve(options.root, options.containerPath));
-          if (after && !after.synced) {
-            podInstallNote += `\nwarning: Podfile.lock is still out of sync after pod install (${after.reason})`;
-          }
-        }
-      }
+  const checkBuild = async (gate: Awaited<ReturnType<typeof prepareRun>>, key?: string, force?: boolean) => {
+    const built = key === undefined ? undefined : state.builds.get(key);
+    if (force || gate.podInstallNeeded || gate.report.unavailable || !built || built.fingerprint !== gate.report.fingerprint) {
+      return { gate, needsBuild: true };
     }
-
-    // A build is reused only when it was made of this target, from this tree,
-    // and its product is still what the build left behind: Xcode, or a raw
-    // xcodebuild in another terminal, writes the same DerivedData path.
-    const built = options.buildKey === undefined ? undefined : state.builds.get(options.buildKey);
-    const needsBuild =
-      options.force === true ||
-      report.unavailable ||
-      built?.fingerprint !== report.fingerprint ||
-      (await directorySignature(built.appPath)) !== built.product;
-
-    return { report, needsBuild, podInstall: podInstallNote, notes };
+    const product = await directorySignature(built.appPath);
+    const issue = await gate.recheckPods?.();
+    if (!issue) return { gate, needsBuild: product !== built.product };
+    const report = { ...gate.report, unavailable: true, needsBuild: true, reason: issue.reason };
+    return { gate: { ...gate, report, podInstallNeeded: issue.installNeeded }, needsBuild: true };
   };
 
   /**
@@ -1379,17 +1373,17 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
   const rememberBuild = async (
     key: string,
     before: ChangeReport,
-    root: string,
-    containerPath: string | undefined,
+    rescan: Awaited<ReturnType<typeof prepareRun>>["rescan"],
     outcome: BuildOutcome,
   ): Promise<string | undefined> => {
     if (!outcome.appPath) return undefined;
-    const after = before.unavailable ? before : await detectChanges(root, containerPath);
+    const product = before.unavailable ? undefined : await directorySignature(outcome.appPath);
+    const { report: after, podIssue } = product === undefined ? { report: before, podIssue: undefined } : await rescan();
+    if (podIssue) return `build was not cached because Pods changed (${podIssue.reason})`;
     if (after.unavailable) return `build was not cached because change detection was unavailable (${after.reason ?? "unknown"})`;
     if (after.fingerprint !== before.fingerprint) {
       return "the working tree changed while this was building, so the next run builds again instead of reusing it";
     }
-    const product = await directorySignature(outcome.appPath);
     if (product === undefined) return undefined;
     state.builds.set(key, {
       fingerprint: after.fingerprint,
@@ -1401,6 +1395,76 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       executable: outcome.executable,
     });
     return undefined;
+  };
+
+  const prepareProduct = async (ctx: ExtensionContext, root: string, config: ProjectConfig, params: ToolParams,
+    device: DeviceInfo, execution: ActionContext, signal?: AbortSignal, onUpdate?: ActionUpdate) => {
+    const selected = await selectContainer(root, config, params);
+    const containerPath = selected.workspace ?? selected.project;
+    return withPodWorkspace(containerPath, signal, async workspace => {
+      const extraArgs = projectBuildArgs(config, params);
+      execution.phase = "changes";
+      let gate = await prepareRun(ctx, {
+        root, containerPath, workspace, extraArgs,
+        installPods: params.installPods, timeoutSeconds: params.timeoutSeconds,
+        signal, preview: params.action === "buildStatus",
+        onUpdate: text => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
+      });
+      if (gate.report.podSourceError && params.action !== "buildStatus") {
+        const failure: ActionResult = {
+          content: [{ type: "text", text: `Cannot verify the Pods source list: ${gate.report.podSourceError}` }],
+          details: { report: gate.report },
+          isError: true,
+        };
+        return { failure };
+      }
+      if (gate.podInstallFailure) {
+        execution.phase = "podInstall";
+        const failure: ActionResult = {
+          content: [{ type: "text", text: `${gate.podInstall}\n\n${describeChanges(gate.report)}` }],
+          details: { report: gate.report, ...gate.podInstallFailure },
+          isError: true,
+        };
+        return { failure };
+      }
+      execution.phase = "project";
+      const target = await withContainer(root, config, params, selected);
+      if (params.scheme === undefined && config.scheme === undefined && !gate.podInstallNeeded && !gate.report.podSourceError) {
+        execution.phase = "changes";
+        const { report, podIssue } = await gate.rescan();
+        const sourcesChanged = report.podSourceList !== gate.report.podSourceList;
+        if (params.action !== "buildStatus") {
+          if (report.podSourceError) throw new Error(`Cannot verify the Pods source list: ${report.podSourceError}`);
+          const reason = podIssue?.reason ?? (sourcesChanged ? "The Pods source list changed" : undefined);
+          if (reason) throw new Error(`${reason} during scheme discovery. Run again to update Pods before building.`);
+        }
+        gate = { ...gate, report, podInstallNeeded: podIssue?.installNeeded ?? sourcesChanged };
+      }
+      recordBuildTarget(execution.target, target);
+      const key = buildKeyOf(target, device, root);
+      execution.phase = "build";
+      const cached = state.builds.get(key);
+      const preview = params.action === "buildStatus";
+      const decision = await checkBuild(gate, key, params.force || (params.action === "launch" && params.build === true));
+      gate = decision.gate;
+      const { needsBuild } = decision;
+      let outcome: BuildOutcome | undefined;
+      let notRemembered: string | undefined;
+      let cleared: string | undefined;
+      if (!preview && needsBuild) {
+        setRunPhase(`building ${target.scheme} for ${device.name}`);
+        state.builds.delete(key);
+        outcome = await buildForDevice(target, device, {
+          logDir: logDir(ctx), cwd: root, signal, timeoutMs: (params.timeoutSeconds ?? 0) * 1000,
+          onProgress: text => setRunPhase(text), onReminder: text => ctx.ui.notify(text, "warning"),
+        });
+        if (outcome.ok) {
+          notRemembered = await rememberBuild(key, gate.report, gate.rescan, outcome);
+          cleared = await clearArchiveBeforeNewRun(ctx);
+        }
+      }
+      return { target, gate, cached, outcome, notRemembered, cleared, needsBuild, product: state.builds.get(key)?.product };
+    }, () => setRunPhase("build · waiting for this workspace's Pods"));
   };
 
   /**
@@ -1622,23 +1686,32 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     if (action === "changes") {
       execution.phase = "changes";
       let buildKey: string | undefined;
-      let containerPath: string | undefined;
+      let selected: Awaited<ReturnType<typeof selectContainer>> | undefined;
       let unresolved: string | undefined;
+      let extraArgs = params.xcodebuildArgs ?? params.extraArgs ?? config.xcodebuildArgs ?? config.extraArgs;
       try {
-        const target = await withContainer(projectRoot, config, params);
-        containerPath = target.workspace ?? target.project;
-        recordBuildTarget(resolved, target);
-        const device = await resolveDeviceParam(params.device ?? config.device);
-        recordDevice(resolved, device);
-        buildKey = buildKeyOf(target, device, projectRoot);
+        selected = await selectContainer(projectRoot, config, params);
       } catch (error) {
         unresolved = (error as Error).message;
-        const detected = await detectContainer(projectRoot);
-        containerPath ??= params.workspace ?? params.project ?? config.workspace ?? config.project ?? detected.workspace ?? detected.project;
       }
-      const gate = await prepareRun(ctx, {
-        root: projectRoot, containerPath: containerPath && resolve(projectRoot, containerPath),
-        buildKey, force: params.force, installPods: params.installPods, preview: true,
+      const detected = selected ?? await detectContainer(projectRoot);
+      const containerPath = detected.workspace ?? detected.project;
+      const { gate, needsBuild } = await withPodWorkspace(containerPath, signal, async workspace => {
+        if (selected) {
+          try {
+            const target = await withContainer(projectRoot, config, params, selected);
+            extraArgs = target.extraArgs;
+            recordBuildTarget(resolved, target);
+            const device = await resolveDeviceParam(params.device ?? config.device);
+            recordDevice(resolved, device);
+            buildKey = buildKeyOf(target, device, projectRoot);
+          } catch (error) {
+            unresolved = (error as Error).message;
+          }
+        }
+        const gate = await prepareRun(ctx, { root: projectRoot, containerPath, workspace, extraArgs,
+          installPods: params.installPods, preview: true, signal });
+        return checkBuild(gate, buildKey, params.force);
       });
       const { report } = gate;
       const lastBuilt = buildKey === undefined ? undefined : state.builds.get(buildKey)?.fingerprint;
@@ -1646,8 +1719,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         describeChanges(report),
         `fingerprint: ${report.fingerprint}`,
         `last build for this target: ${lastBuilt ?? "(none)"}`,
-        `rebuild needed: ${gate.needsBuild ? "yes" : "no"}`,
-        `pod install needed: ${gate.podInstallNeeded ? "yes" : "no"}`,
+        `rebuild needed: ${needsBuild ? "yes" : "no"}`,
+        `pod install needed: ${report.podSourceError ? "unknown" : gate.podInstallNeeded ? "yes" : "no"}`,
         ...gate.notes,
       ];
       if (unresolved) lines.push(`no reusable target resolved: ${unresolved}`);
@@ -1670,26 +1743,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       const device = await resolveDeviceParam(params.device ?? config.device);
       recordDevice(resolved, device);
       execution.phase = "project";
-      const target = await withContainer(projectRoot, config, params);
-      recordBuildTarget(resolved, target);
-      execution.phase = "changes";
-      const buildKey = buildKeyOf(target, device, projectRoot);
-      const containerPath = target.workspace ?? target.project;
-      const gate = await prepareRun(ctx, {
-        root: projectRoot,
-        force: params.force,
-        installPods: params.installPods,
-        timeoutSeconds: params.timeoutSeconds,
-        signal,
-        containerPath,
-        buildKey,
-        preview: action === "buildStatus",
-        onUpdate: (text) => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
-      });
+      const prepared = await prepareProduct(ctx, projectRoot, config, params, device, execution, signal, onUpdate);
+      if (prepared.failure) return prepared.failure;
+      const { target, gate, cached: built, outcome, notRemembered, needsBuild } = prepared;
       if (action === "buildStatus") {
-        execution.phase = "build";
-        const built = state.builds.get(buildKey);
-        const buildState = built ? (gate.needsBuild ? "stale" : "reusable") : "missing";
+        const buildState = built ? (needsBuild ? "stale" : "reusable") : "missing";
         Object.assign(resolved, { appPath: built?.appPath, bundleId: built?.bundleId });
         return {
           content: [{ type: "text", text: [
@@ -1698,20 +1756,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
             ...(gate.report.unavailable ? [describeChanges(gate.report)] : []),
           ].join("\n") }],
           details: { buildState, fingerprint: gate.report.fingerprint, builtFingerprint: built?.fingerprint,
-            gitHead: built?.gitHead, podInstallNeeded: gate.podInstallNeeded === true, logFile: built?.logFile },
+            gitHead: built?.gitHead, podInstallNeeded: gate.report.podSourceError ? undefined : gate.podInstallNeeded === true,
+            podSourceError: gate.report.podSourceError, logFile: built?.logFile },
         };
       }
-      if (gate.podInstallFailure) {
-        execution.phase = "podInstall";
-        return {
-          content: [{ type: "text", text: `${gate.podInstall}\n\n${describeChanges(gate.report)}` }],
-          details: { report: gate.report, ...gate.podInstallFailure },
-          isError: true,
-        };
-      }
-      execution.phase = "build";
-      if (!gate.needsBuild) {
-        const built = state.builds.get(buildKey);
+      if (!outcome) {
         Object.assign(resolved, { appPath: built?.appPath, bundleId: built?.bundleId });
         const summary =
           gate.report.changed.length === 0
@@ -1722,25 +1771,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           details: { report: gate.report, skipped: true, logFile: built?.logFile },
         };
       }
-      setRunPhase(`building ${target.scheme} for ${device.name}`);
-      // Forgotten before the build, not after: one that fails can leave the
-      // product half rewritten, which is no longer the build that was remembered.
-      state.builds.delete(buildKey);
-      const outcome = await buildForDevice(target, device, {
-        logDir: logDir(ctx),
-        cwd: projectRoot,
-        // Several frames a second: repaint one line instead of emitting messages.
-        onProgress: (text) => setRunPhase(text),
-        onReminder: text => ctx.ui.notify(text, "warning"),
-        timeoutMs: (params.timeoutSeconds ?? 0) * 1000,
-        signal,
-      });
       Object.assign(resolved, { appPath: outcome.appPath, bundleId: outcome.bundleId });
-      let notRemembered: string | undefined;
-      if (outcome.ok) {
-        notRemembered = await rememberBuild(buildKey, gate.report, projectRoot, containerPath, outcome);
-        await clearArchiveBeforeNewRun(ctx);
-      }
       const prefix = gate.podInstall ? `${gate.podInstall}\n` : "";
       return {
         content: [{ type: "text", text: `${prefix}${outcome.summary}${notRemembered ? `\nnote: ${notRemembered}` : ""}\nlog: ${outcome.logFile}` }],
@@ -1830,102 +1861,57 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       let bundleId = params.bundleId ?? config.bundleId;
       let executable: string | undefined;
 
-      // Every run re-checks the working tree: new files in a pod need
-      // `pod install`, and any build-relevant change needs a fresh build.
-      // An explicit appPath means "use this app as-is". Only build when the
-      // caller also asked for it; otherwise a missing scheme must not block.
-      const explicitApp = params.appPath !== undefined;
-      const wantsBuild = params.build === true || params.force === true;
-      // Resolve the container up front: the Podfile that governs this run lives
-      // beside it, so the pod gate must not search from an arbitrary cwd.
-      const launchTarget = explicitApp && !wantsBuild ? undefined : await withContainer(projectRoot, config, params);
-      if (launchTarget) recordBuildTarget(resolved, launchTarget);
-      execution.phase = "changes";
-      const buildKey = launchTarget ? buildKeyOf(launchTarget, device, projectRoot) : undefined;
-      const containerPath = launchTarget ? (launchTarget.workspace ?? launchTarget.project) : undefined;
-      const gate = await prepareRun(ctx, {
-        root: projectRoot,
-        force: params.force,
-        installPods: explicitApp && !wantsBuild ? false : params.installPods,
-        timeoutSeconds: params.timeoutSeconds,
-        signal,
-        containerPath,
-        buildKey,
-        onUpdate: (text) => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
-      });
-      const notes = [...gate.notes];
-      if (gate.podInstall) notes.push(gate.podInstall);
-
-      if (gate.podInstallFailure) {
-        execution.phase = "podInstall";
+      const prebuilt = appPath !== undefined && params.build !== true && params.force !== true;
+      if (prebuilt) execution.phase = "changes";
+      const prepared = prebuilt ? undefined : await prepareProduct(ctx, projectRoot, config, params, device, execution, signal, onUpdate);
+      if (prepared?.failure) return prepared.failure;
+      const launchTarget = prepared?.target;
+      const report = prepared?.gate.report ?? await detectChanges(projectRoot);
+      const notes = prepared?.gate.notes ?? [];
+      if (prepared?.gate.podInstall) notes.push(prepared.gate.podInstall);
+      const build = prepared?.outcome;
+      const reused = build === undefined ? prepared?.cached : undefined;
+      if (build && !build.ok) {
         return {
-          content: [{ type: "text", text: `${gate.podInstall}\n\n${describeChanges(gate.report)}` }],
-          details: { report: gate.report, ...gate.podInstallFailure },
+          content: [{ type: "text", text: `${notes.join("\n")}\n${build.summary}\nlog: ${build.logFile}` }],
+          details: build,
           isError: true,
         };
       }
-
-      // Rebuild when the tree changed, when this session has not built this
-      // target yet, when the caller asked for a build, or when force is set.
-      // `needsBuild` false means the gate found this target's build still good.
-      const reused = buildKey === undefined || gate.needsBuild || wantsBuild ? undefined : state.builds.get(buildKey);
-      const mustBuild = launchTarget !== undefined && buildKey !== undefined && reused === undefined;
-      let buildLog = reused?.logFile;
-      if (mustBuild) {
-        execution.phase = "build";
-        setRunPhase(`building ${launchTarget.scheme} for ${device.name}`);
-        // Forgotten before the build, for the reason `build` gives.
-        state.builds.delete(buildKey);
-        const build = await buildForDevice(launchTarget, device, {
-          logDir: logDir(ctx),
-          cwd: projectRoot,
-          onProgress: (text) => setRunPhase(text),
-          onReminder: text => ctx.ui.notify(text, "warning"),
-          timeoutMs: (params.timeoutSeconds ?? 0) * 1000,
-          signal,
-        });
-        if (!build.ok) {
-          return {
-            content: [{ type: "text", text: `${notes.join("\n")}\n${build.summary}\nlog: ${build.logFile}` }],
-            details: build,
-            isError: true,
-          };
-        }
-        buildLog = build.logFile;
-        const notRemembered = await rememberBuild(buildKey, gate.report, projectRoot, containerPath, build);
-        const cleared = await clearArchiveBeforeNewRun(ctx);
-        if (cleared) notes.push(cleared);
-        appPath = build.appPath;
-        bundleId = build.bundleId ?? bundleId;
-        executable = build.executable;
+      const product = build ?? reused;
+      if (product) {
+        appPath = product.appPath;
+        bundleId = product.bundleId ?? bundleId;
+        executable = product.executable;
+      }
+      if (build) {
+        if (prepared?.cleared) notes.push(prepared.cleared);
         notes.push(build.summary);
-        if (notRemembered) notes.push(`note: ${notRemembered}`);
+        if (prepared?.notRemembered) notes.push(`note: ${prepared.notRemembered}`);
         if (!appPath) throw new Error(`Build succeeded but the product path is unknown.\nlog: ${build.logFile}`);
       } else if (reused) {
-        appPath = reused.appPath;
-        bundleId = reused.bundleId ?? bundleId;
-        executable = reused.executable;
-        notes.push(`reusing this session's build (nothing changed since fingerprint ${gate.report.fingerprint}; force=true rebuilds)\napp: ${appPath}`);
+        notes.push(`reusing this session's build (nothing changed since fingerprint ${report.fingerprint}; force=true rebuilds)\napp: ${appPath}`);
       }
 
       if (!appPath) throw new Error("launch requires appPath, or a scheme to build.");
       resolved.appPath = appPath;
       execution.phase = "install";
-      const { repoRoot, gitHead, fingerprint } = gate.report;
+      const { repoRoot, gitHead, fingerprint } = report;
       const runIdentity: RunIdentity = {
         projectRoot: repoRoot, gitHead, fingerprint, udid: device.udid,
         build: {
-          source: mustBuild ? "built" : reused ? "reused" : "prebuilt",
+          source: build ? "built" : reused ? "reused" : "prebuilt",
           appPath, scheme: launchTarget?.scheme, workspace: launchTarget?.workspace, project: launchTarget?.project,
-          configuration: launchTarget?.configuration, logFile: buildLog,
-          product: buildKey ? state.builds.get(buildKey)?.product : undefined,
-          gitHead: mustBuild ? gitHead : reused?.gitHead,
-          fingerprint: mustBuild ? fingerprint : reused?.fingerprint,
+          configuration: launchTarget?.configuration, logFile: product?.logFile,
+          product: prepared?.product,
+          gitHead: build ? gitHead : reused?.gitHead,
+          fingerprint: build ? fingerprint : reused?.fingerprint,
         },
       };
       executable ??= params.processName ?? (await readBundleExecutable(appPath));
       const resolvedBundleId = bundleId ?? (await readBundleIdentifier(appPath));
       if (!resolvedBundleId) throw new Error("launch requires bundleId (or an appPath whose Info.plist carries one).");
+      const environment = execution.restart ? params.environment : { ...config.environment, ...params.environment };
 
       // The instance this launch is about to replace, read before the install
       // because installing over a running app can end it already. The pid
@@ -1985,13 +1971,14 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         args: consoleLaunchArgs(device, resolvedBundleId, {
           args: params.args ?? config.args,
           terminateExisting: params.terminateExisting !== false,
-          environment: { ...(config.environment ?? {}), ...(params.environment ?? {}) },
+          environment,
         }),
       });
       resolved.captureId = capture.id;
       startingConsoles.add(capture);
       await startCapture(capture, signal, runIdentity);
       if (capture.stoppedByUser) throw new Error(`Capture ${capture.id} stopped during startup.`);
+      execution.launchResult = capture.launchResult;
       state.captures.set(capture.id, capture);
       state.focusedCapture = capture;
       watchExit(capture, device);
@@ -2072,7 +2059,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         processName: executable,
         goal: params.goal,
         args: params.args ?? config.args,
-        environment: { ...(config.environment ?? {}), ...(params.environment ?? {}) },
+        environment,
         device: deviceKey,
         scheme: launchTarget?.scheme ?? params.scheme ?? config.scheme,
         workspace: launchTarget?.workspace ?? params.workspace ?? (params.project === undefined ? config.workspace : undefined),
@@ -2136,7 +2123,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
             "next: xcodebug action=logs (cursor is tracked per capture), or action=wait match=\"...\"",
           ].join("\n"),
         }],
-        details: { capture: capture.status(), report: gate.report, built: mustBuild, logFile: capture.logFile },
+        details: { capture: capture.status(), report, built: build !== undefined, logFile: capture.logFile },
       };
     }
 
@@ -2457,6 +2444,23 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       return { ...primary, details: resultDetails, ranCommand: false };
     }
     signal?.throwIfAborted();
+    if (params.action === "launch" || params.action === "restart") {
+      const capture = state.captures.get(execution.target.captureId ?? "");
+      if (!capture || !capture.running || capture.processExited || capture.stoppedByUser || capture.status().error ||
+        capture.launchResult !== execution.launchResult) {
+        if (capture) {
+          stopCapture(capture, false);
+          await waitForCrashReport(capture, signal);
+          signal?.throwIfAborted();
+        }
+        return {
+          content: [{ type: "text", text: `The launch capture ended or changed before the command could start${capture ? whyEnded(capture) : ""}. The command was not started.\nlog: ${capture?.logFile ?? resultDetails.logFile ?? "unavailable"}` }],
+          details: { ...resultDetails, phase: "capture", verdict: capture?.crashReport ? "app_crashed" : "capture_unavailable",
+            terminationReason: capture?.terminationReason, crashReport: capture?.crashReport },
+          isError: true, ranCommand: false,
+        };
+      }
+    }
     state.uiCtx = ctx;
     setRunPhase(`command: ${command}`);
     const captureId = execution.target.captureId ?? params.captureId;

@@ -140,6 +140,7 @@ async function session(t) {
     result_file=''
     while [ $# -gt 1 ]; do
       [ "$1" = "--json-output" ] && result_file="$2"
+      [ "$1" = "-e" ] && printf '%s\\n' "$2" >> "$root/launch-environments"
       shift
     done
     if [ -f "$root/fail-launch" ]; then
@@ -464,6 +465,22 @@ test("launch reports the failed stage and never starts the appended command", { 
   assert.equal(await s.count("command-ran"), 0);
 });
 
+test("an app that exits during startup never starts the attached command", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  await s.flag("slow-table");
+  await s.flag("die");
+  await s.flag("crash-pid", "4001");
+  await s.flag("crash-name", "Probe-2026-11-19-101010.ips");
+  const result = await s.call({ action: "launch", ...s.prebuilt,
+    command: `: > '${join(s.root, "command-ran")}'` });
+  assert.equal(result.isError, true);
+  assert.equal(result.details.phase, "capture");
+  assert.equal(result.details.verdict, "app_crashed");
+  assert.match(result.content[0].text, /command was not started/);
+  assert.match(result.details.terminationReason, /scene-create watchdog/);
+  assert.equal(await s.count("command-ran"), 0);
+});
+
 test("native launch reports an appended command verdict", { timeout: 10_000 }, async t => {
   const s = await session(t);
   await s.native(`launch appPath="${s.app}" device=test-udid push=off command="exit 7"`);
@@ -500,6 +517,20 @@ test("restart uses the original directory for config, build and the replayed com
   for (const trace of [join(s.root, "builds"), commands]) {
     assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), [original, original]);
   }
+});
+
+test("restart replays the effective profile environment and accepts an explicit replacement", async t => {
+  const s = await session(t);
+  await writeFile(join(s.repo, ".xcodebug.json"), JSON.stringify({
+    environment: { TOP_LEVEL_ONLY: "default" },
+    profiles: { qa: { environment: { QA: "enabled", SHARED: "profile" } } },
+  }));
+  await s.ok({ action: "launch", ...s.built, profile: "qa", environment: { SHARED: "explicit" } });
+  await s.ok({ action: "restart" });
+  await s.ok({ action: "restart", environment: {} });
+  const environments = (await readFile(join(s.root, "launch-environments"), "utf8")).trim().split("\n").map(JSON.parse);
+  const effective = { OS_ACTIVITY_DT_MODE: "YES", QA: "enabled", SHARED: "explicit" };
+  assert.deepEqual(environments, [effective, effective, { OS_ACTIVITY_DT_MODE: "YES" }]);
 });
 
 test("captures and restart recipes stay isolated by physical device", { timeout: 20_000 }, async t => {
@@ -592,7 +623,7 @@ test("pod source moves regenerate the selected workspace once per file-list chan
   await writeFile(join(s.root, "bin", "pod"), `#!/bin/sh\necho installed >> '${join(s.root, "pod-installs")}'\n`, { mode: 0o755 });
   await mkdir(join(s.repo, "Pods"));
   await mkdir(join(s.repo, "Classes"));
-  await writeFile(join(s.repo, "Probe.podspec"), 's.name = "Probe"\ns.source_files = "Classes/**/*"\n');
+  await writeFile(join(s.repo, "Probe.podspec"), 's.name = "Probe"\ns.source_files =\n  "Classes/**/*"\n');
   await mkdir(join(s.repo, "Extras"));
   await writeFile(join(s.repo, "Extras", "Existing.swift"), "// outside the original source_files\n");
   for (const name of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, name), "synced\n");
@@ -637,7 +668,7 @@ test("pod source moves regenerate the selected workspace once per file-list chan
   await writeFile(join(s.repo, "Classes", "Applied.swift"), "// applied source\n");
   await s.ok({ action: "build", ...s.built });
   assert.equal(await s.count("pod-installs"), 6);
-  const expandedSpec = 's.name = "Probe"\ns.source_files = ["Classes/**/*", "Extras/**/*"]\n';
+  const expandedSpec = 's.name = "Probe"\ns.source_files = [\n  "Classes/**/*",\n  "Extras/**/*",\n]\n';
   await writeFile(join(s.repo, "Probe.podspec"), expandedSpec);
   s.git("add", "Probe.podspec", "Classes/Applied.swift");
   s.git("commit", "-qm", "include existing source in the Pod");
@@ -648,6 +679,40 @@ test("pod source moves regenerate the selected workspace once per file-list chan
   await writeFile(join(s.repo, "Probe.podspec"), `${expandedSpec}s.summary = "Updated summary"\n`);
   await s.ok({ action: "build", ...s.built });
   assert.equal(await s.count("pod-installs"), 7, "metadata edits do not change source_files");
+});
+
+test("an unreadable Pods source list blocks build and launch", async t => {
+  const s = await session(t);
+  await mkdir(join(s.repo, "Pods"));
+  for (const name of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, name), "synced\n");
+  await writeFile(join(s.repo, "Probe.podspec"), 's.name = "Probe"\ns.source_files = "*.swift"\n');
+  const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  await writeFile(join(s.root, "bin", "git"), `#!/bin/sh\n[ "$1" = ls-files ] && exit 42\nexec '${git}' "$@"\n`, { mode: 0o755 });
+  for (const action of ["build", "launch"]) {
+    const result = await s.call({ action, ...s.built });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /Cannot verify the Pods source list.*Cannot enumerate local pod sources/);
+  }
+  assert.equal(await s.count("builds"), 0);
+  assert.equal(await s.count("installs"), 0);
+  await s.ok({ action: "build", ...s.built, installPods: false });
+});
+
+test("updating Pods invalidates builds for every scheme, even if the Git tree and lockfiles stay the same", async t => {
+  const s = await session(t);
+  await writeFile(join(s.root, "bin", "pod"), `#!/bin/sh\necho installed >> '${join(s.root, "pod-installs")}'\n`, { mode: 0o755 });
+  await mkdir(join(s.repo, "Pods"));
+  for (const file of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, file), "synced\n");
+  const other = { ...s.built, scheme: "Other" };
+  for (const target of [s.built, other]) await s.ok({ action: "build", ...target, installPods: false });
+  assert.equal(await s.count("pod-installs"), 0);
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.podInstallNeeded, true);
+  await s.ok({ action: "build", ...s.built });
+  assert.equal(await s.count("builds"), 3);
+  assert.equal((await s.ok({ action: "buildStatus", ...other, installPods: false })).details.buildState, "stale");
+  await s.ok({ action: "build", ...other });
+  assert.equal(await s.count("builds"), 4);
+  assert.equal(await s.count("pod-installs"), 1);
 });
 
 test("stop cancels an executing command even when no capture exists", { timeout: 20_000 }, async t => {

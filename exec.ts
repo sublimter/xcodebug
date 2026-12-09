@@ -44,11 +44,20 @@ export interface CommandOptions {
   timeoutMs?: number;
   maxBytes?: number;
   signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
+  /** Pass the workspace lock to lockf or retain it in a shell while a command runs. */
+  workspaceLock?: "acquire" | "hold";
   /** Called as output arrives, before the final buffered result is returned. */
   onChunk?: (stream: "stdout" | "stderr", chunk: string) => void;
 }
 
 const commandSignals = new AsyncLocalStorage<AbortSignal>();
+const commandLockFd = new AsyncLocalStorage<number>();
+
+/** Keep a workspace lock open in subprocesses even if their host exits. */
+export function withCommandLock<T>(fd: number, work: () => T): T {
+  return commandLockFd.run(fd, work);
+}
 
 /** Include subprocesses started by nested discovery/config helpers in the action's cancellation. */
 export function withCommandSignal<T>(signal: AbortSignal, work: () => T): T {
@@ -96,7 +105,16 @@ export function runCommand(
     // leaves it running, and `close` then never fires because the pipes are
     // still open - the promise would hang forever and the runner would outlive
     // the cancelled run.
-    const child = spawn(command, args, { cwd, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const lockFd = options.workspaceLock === undefined ? undefined : commandLockFd.getStore();
+    if (lockFd !== undefined && options.workspaceLock === "hold") {
+      args = ["-c", '"$@" 3>&-; exit "$?"', "xcodebug", command, ...args];
+      command = "/bin/sh";
+    }
+    const child = spawn(command, args, {
+      cwd, detached: true,
+      env: options.env ? { ...process.env, ...options.env } : undefined,
+      stdio: lockFd === undefined ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", lockFd],
+    });
     const killTree = (signal: NodeJS.Signals = "SIGKILL"): void => {
       const pid = child.pid;
       if (pid === undefined) return;

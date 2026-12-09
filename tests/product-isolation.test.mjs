@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { createHash, randomUUID } from "node:crypto";
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -94,10 +95,12 @@ if (args.includes('-showBuildSettings')) {
     fs.chmodSync(snapshot,0o500);
   }
   if (fs.existsSync(path.join(root,'hold-build'))) {
+    fs.writeFileSync(path.join(root,'build-active'),'');
     fs.writeFileSync(path.join(root,'build.pid'),String(process.pid));
     const timer = setInterval(() => {
       if (!fs.existsSync(path.join(root,'release-build'))) return;
       clearInterval(timer);
+      fs.unlinkSync(path.join(root,'build-active'));
       console.log('compiled '+marker);
       console.log('** BUILD SUCCEEDED **');
     },10);
@@ -151,8 +154,9 @@ else if (args.includes('install')) {
   process.env.PATH = `${bin}:${previousPath}`;
   let tool;
   const hooks = new Map();
+  let status;
   xcodebug({ registerTool(value) { tool = value; }, registerCommand() {}, sendMessage() {}, on(name, handler) { hooks.set(name, handler); } });
-  const context = { cwd: repo, agentDir: agent, hasUI: false, ui: { notify() {}, setStatus() {}, setWidget() {} } };
+  const context = { cwd: repo, agentDir: agent, hasUI: true, ui: { notify() {}, setStatus(_key, value) { status = value; }, setWidget() {} } };
   const call = args => tool.execute("fixture", { push: "off", dualChannel: false, ...args }, undefined, undefined, context);
   const children = [];
   t.after(async () => {
@@ -168,7 +172,7 @@ else if (args.includes('install')) {
       await rm(root, { recursive: true, force: true });
     }
   });
-  const cli = () => {
+  const startCli = () => {
     const child = spawn("bun", [new URL("../cli.ts", import.meta.url).pathname], {
       cwd: repo, env: { ...process.env, XCODEBUG_AGENT_DIR: agent },
     });
@@ -180,8 +184,9 @@ else if (args.includes('install')) {
       child.once("close", code => resolve({ code, stdout, stderr }));
     });
     children.push({ child, done });
-    return done;
+    return { child, done };
   };
+  const cli = () => startCli().done;
   const logs = join(agent, "logs", "xcodebug");
   const build = (marker = "BUILD_A", signal) => buildForDevice({ project: join(repo, "Probe.xcodeproj"), scheme: "Probe",
     configuration: "Debug", derivedDataPath: join(root, "cache"), extraArgs: [`MARKER=${marker}`] }, DEVICE,
@@ -189,7 +194,7 @@ else if (args.includes('install')) {
   const flag = name => writeFile(join(root, name), "");
   const snapshots = async () => (await readdir(logs, { withFileTypes: true }))
     .filter(entry => entry.isDirectory() && entry.name.startsWith(".xcodebug-products-")).map(entry => entry.name).sort();
-  return { root, repo, shared, logs, call, cli, build, flag, snapshots };
+  return { root, repo, shared, logs, call, cli, startCli, build, flag, snapshots, git, script, status: () => status };
 }
 
 test("same-target builds serialize their shared cache and retain separate apps and logs", async t => {
@@ -232,6 +237,108 @@ test("same-target builds serialize their shared cache and retain separate apps a
     await assert.rejects(access(product.app), { code: "ENOENT" });
   }
   assert.equal(await readFile(join(s.shared, "Probe"), "utf8"), "SHARED_BUILD");
+});
+
+test("separate processes coordinate one Pods workspace and notice clean committed source changes", { timeout: 20_000 }, async t => {
+  const s = await fixture(t);
+  await mkdir(join(s.repo, "Pods"));
+  for (const file of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, file), "synced\n");
+  await writeFile(join(s.repo, "Probe.podspec"), 's.name = "Probe"\ns.source_files = [\n  "*.swift",\n]\n');
+  await s.script("pod", `
+if (fs.existsSync(path.join(root, 'build-active'))) process.exit(42);
+const sources = fs.readdirSync(process.cwd()).filter(name => name.endsWith('.swift')).sort();
+fs.appendFileSync(path.join(root, 'pod-installs'), JSON.stringify(sources) + '\\n');`);
+  s.git("add", "-A");
+  s.git("commit", "-qm", "pod fixture");
+  await s.flag("hold-build");
+  const first = s.cli();
+  let second;
+  try {
+    await present(join(s.root, "build.pid"));
+    await writeFile(join(s.repo, "New.swift"), "// new committed source\n");
+    s.git("add", "New.swift");
+    s.git("commit", "-qm", "add pod source");
+    assert.equal(s.git("status", "--porcelain").toString(), "");
+    await rm(join(s.root, "hold-build"));
+    second = s.call({ action: "build", scheme: "Other" });
+    for (let i = 0; i < 100 && !s.status()?.includes("waiting for this workspace's Pods"); i++) await delay(20);
+    assert.match(s.status() ?? "", /waiting for this workspace's Pods/);
+    assert.equal((await present(join(s.root, "pod-installs"))).trim(), '["Source.swift"]');
+  } finally {
+    await s.flag("release-build");
+  }
+  const cliBuild = await first;
+  assert.equal(cliBuild.code, 0, cliBuild.stderr);
+  const agentBuild = await second;
+  assert.equal(agentBuild.isError, false, agentBuild.content[0].text);
+  const third = await s.cli();
+  assert.equal(third.code, 0, third.stderr);
+  const installs = (await present(join(s.root, "pod-installs"))).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(installs, [["Source.swift"], ["New.swift", "Source.swift"]]);
+});
+
+test("a surviving Xcode build keeps Pods locked after its CLI is killed", { timeout: 20_000 }, async t => {
+  const s = await fixture(t);
+  await mkdir(join(s.repo, "Pods"));
+  for (const file of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, file), "synced\n");
+  await s.script("pod", "process.exit(0);");
+  await s.flag("hold-build");
+  const { child, done } = s.startCli();
+  let next;
+  try {
+    const pid = Number(await present(join(s.root, "build.pid")));
+    assert.equal(child.kill("SIGKILL"), true);
+    assert.equal((await done).code, null);
+    process.kill(pid, 0);
+    await rm(join(s.root, "hold-build"));
+    next = s.call({ action: "build", scheme: "Other" });
+    for (let i = 0; i < 100 && !s.status()?.includes("waiting for this workspace's Pods"); i++) await delay(20);
+    assert.match(s.status() ?? "", /waiting for this workspace's Pods/);
+    assert.equal((await present(join(s.root, "settings-entries.jsonl"))).trim().split("\n").length, 1);
+  } finally {
+    await s.flag("release-build");
+  }
+  const result = await next;
+  assert.equal(result.isError, false, result.content[0].text);
+});
+
+test("Pods builds wait for a live legacy owner and do not pass the file lock to background jobs", { timeout: 15_000 }, async t => {
+  const s = await fixture(t);
+  await mkdir(join(s.repo, "Pods"));
+  for (const file of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, file), "synced\n");
+  await s.script("pod", `
+const { spawn } = require('node:child_process');
+let fd = 'ignore';
+try { if (fs.fstatSync(3).isFile()) fd = 3; } catch {}
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: ['ignore', 'ignore', 'ignore', fd] });
+fs.writeFileSync(path.join(root, 'pod-background.pid'), String(child.pid));
+child.unref();`);
+  const key = createHash("sha256").update(await realpath(s.repo)).digest("hex");
+  const state = join(homedir(), ".xcodebug", "pods", key);
+  const legacy = join(state, "lock");
+  await mkdir(legacy, { recursive: true, mode: 0o700 });
+  const owner = join(legacy, `owner-${randomUUID()}.json`);
+  await writeFile(owner, JSON.stringify({ kind: "xcodebug.build-cache-lock", version: 1, pid: process.pid }), { mode: 0o600 });
+  const building = s.call({ action: "build" });
+  try {
+    for (let i = 0; i < 100 && !s.status()?.includes("waiting for this workspace's Pods"); i++) await delay(20);
+    assert.match(s.status() ?? "", /waiting for this workspace's Pods/);
+    await assert.rejects(access(join(s.root, "pod-background.pid")), { code: "ENOENT" });
+  } finally {
+    await rm(owner);
+  }
+  const result = await building;
+  assert.equal(result.isError, false, result.content[0].text);
+  const pid = Number(await present(join(s.root, "pod-background.pid")));
+  try {
+    process.kill(pid, 0);
+    const status = await s.call({ action: "buildStatus" });
+    assert.equal(status.details.buildState, "reusable");
+    process.kill(pid, 0);
+  } finally {
+    process.kill(pid, "SIGKILL");
+    await rm(state, { recursive: true, force: true });
+  }
 });
 
 test("different build targets can complete while another target's cache is held", async t => {

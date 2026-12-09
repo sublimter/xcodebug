@@ -1,4 +1,5 @@
-import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { userInfo } from "node:os";
 import type { BuildTarget } from "./xcode.ts";
@@ -198,7 +199,9 @@ function selectedContainer(value: ProjectOptions, cwd: string, source: string): 
 
 type ResolvedSelection = Pick<BuildTarget, "workspace" | "project"> & { source: string };
 
-async function selection(cwd: string, config: ProjectConfig, params: ProjectOptions): Promise<ResolvedSelection> {
+export async function selectContainer(cwd: string, config: ProjectConfig, params: ProjectOptions): Promise<ResolvedSelection> {
+  validateOptions(params, "Parameters");
+  validateOptions(config, ".xcodebug.json");
   const chosen = selectedContainer(params, cwd, "explicit") ?? selectedContainer(config, cwd, "config");
   if (chosen) return chosen;
   const found = await detectContainer(cwd);
@@ -222,7 +225,7 @@ const XCODE_QUERY_TIMEOUT = 120_000;
 
 async function xcodeJSON(chosen: ResolvedSelection, args: string[], cwd: string, timeoutMs: number): Promise<unknown> {
   const flags = chosen.workspace ? ["-workspace", chosen.workspace] : ["-project", chosen.project!];
-  const result = await runCommand("xcodebuild", [...flags, ...args, "-json"], { cwd, timeoutMs });
+  const result = await runCommand("xcodebuild", [...flags, ...args, "-json"], { cwd, timeoutMs, workspaceLock: "hold" });
   if (result.code !== 0 || result.timedOut || result.truncated) {
     throw new Error(`xcodebuild ${args.join(" ")} ${result.timedOut ? `timed out after ${timeoutMs / 1000}s` : `exited ${result.code}`} ` +
       `${result.truncated ? "(output truncated) " : ""}: ${(result.stderr || result.stdout).trim().slice(0, 500)}`);
@@ -253,12 +256,13 @@ async function readOptionalFile(path: string): Promise<string | undefined> {
   }
 }
 
-async function workspaceReferences(workspace: string, includePackages = false): Promise<string[]> {
-  const xml = await readOptionalFile(join(workspace, "contents.xcworkspacedata"));
-  if (xml === undefined) return [];
-  const container = dirname(workspace);
-  const groups = [container];
+async function readWorkspaceReferences(workspace: string, includePackages = false): Promise<{ references: Set<string>; error?: Error }> {
   const references = new Set<string>();
+  const xml = await readOptionalFile(join(workspace, "contents.xcworkspacedata"));
+  if (xml === undefined) return { references };
+  const container = dirname(workspace);
+  const groups: (string | undefined)[] = [container];
+  let error: Error | undefined;
   const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
   for (const match of xml.matchAll(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\/?(?:Group|FileRef)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/g)) {
     const tag = match[0];
@@ -272,7 +276,10 @@ async function workspaceReferences(workspace: string, includePackages = false): 
     }
     const group = tag.startsWith("<Group");
     const attribute = /\blocation\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(tag);
-    if (!attribute && !group) throw new Error(`Missing workspace reference location in ${workspace}.`);
+    if (!attribute && !group) {
+      error ??= new Error(`Missing workspace reference location in ${workspace}.`);
+      continue;
+    }
     const location = (attribute?.[1] ?? attribute?.[2] ?? "group:").replace(
       /&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (_, entity: string) =>
         entity.startsWith("#") ? String.fromCodePoint(parseInt(entity.slice(entity[1] === "x" ? 2 : 1), entity[1] === "x" ? 16 : 10)) : entities[entity],
@@ -282,19 +289,64 @@ async function workspaceReferences(workspace: string, includePackages = false): 
     const colon = location.indexOf(":");
     const kind = colon < 0 ? "group" : location.slice(0, colon);
     const path = colon < 0 ? location : location.slice(colon + 1);
+    let base = kind === "group" ? groups.at(-1) : container;
     if (!["group", "container", "absolute"].includes(kind) || (kind === "absolute" && !isAbsolute(path))) {
       if (!group && !project) continue;
-      throw new Error(`Unsupported workspace reference ${location} in ${workspace}.`);
+      error ??= new Error(`Unsupported workspace reference ${location} in ${workspace}.`);
+      base = undefined;
     }
-    const resolved = resolve(kind === "group" ? groups.at(-1)! : container, path);
+    const resolved = base === undefined ? undefined : resolve(base, path);
     if (group) {
       if (!/\/\s*>$/.test(tag)) groups.push(resolved);
-    } else {
+    } else if (resolved !== undefined) {
       references.add(resolved);
     }
   }
   if (groups.length !== 1) throw new Error(`Unbalanced workspace groups in ${workspace}.`);
+  return { references, error };
+}
+
+async function workspaceReferences(workspace: string, includePackages = false): Promise<string[]> {
+  const { references, error } = await readWorkspaceReferences(workspace, includePackages);
+  if (error) throw error;
   return [...references];
+}
+
+async function referencesPodsDirectory(references: Set<string>, directory: string): Promise<boolean> {
+  let workspaceDirectory;
+  for (const reference of references) {
+    const parent = dirname(dirname(reference));
+    if (reference !== join(parent, "Pods", "Pods.xcodeproj")) continue;
+    // The generated project and its Pods directory may both be absent.
+    const candidate = await stat(parent, { bigint: true }).catch(error => {
+      if (missing(error)) return undefined;
+      throw error;
+    });
+    if (!candidate?.isDirectory()) continue;
+    workspaceDirectory ??= await stat(directory, { bigint: true });
+    if (candidate.dev === workspaceDirectory.dev && candidate.ino === workspaceDirectory.ino) return true;
+  }
+  return false;
+}
+
+export async function missingPodsProject(workspace: string): Promise<string | undefined> {
+  const directory = dirname(workspace);
+  const project = join(directory, "Pods", "Pods.xcodeproj");
+  const { references, error } = await readWorkspaceReferences(workspace);
+  if (references.has(project) || await referencesPodsDirectory(references, directory)) {
+    const path = join(project, "project.pbxproj");
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(cause => {
+      if (missing(cause)) return undefined;
+      throw cause;
+    });
+    if (!file) return project;
+    try {
+      if (!(await file.stat()).isFile()) throw new Error(`Not a regular file: ${path}`);
+    } finally {
+      await file.close();
+    }
+  }
+  if (error) throw error;
 }
 
 async function localPackagePaths(project: string): Promise<string[]> {
@@ -491,7 +543,16 @@ async function resolveScheme(chosen: ResolvedSelection, cwd: string, configurati
     `${candidates.length ? `: ${candidates.map(({ scheme }) => scheme).join(", ")}` : ""}; pass scheme=... .`);
 }
 
-export async function withContainer(cwd: string, config: ProjectConfig, params: ProjectOptions & { timeoutSeconds?: number }): Promise<ResolvedTarget> {
+export function projectBuildArgs(config: ProjectConfig, params: ProjectOptions): string[] | undefined {
+  const extraArgs = params.xcodebuildArgs ?? params.extraArgs ?? config.xcodebuildArgs ?? config.extraArgs;
+  if (extraArgs?.some(arg => /^-derivedDataPath(?:=|$)/.test(arg))) {
+    throw new Error("Use derivedDataPath instead of passing -derivedDataPath in xcodebuildArgs.");
+  }
+  return extraArgs;
+}
+
+export async function withContainer(cwd: string, config: ProjectConfig, params: ProjectOptions & { timeoutSeconds?: number },
+  selected?: ResolvedSelection): Promise<ResolvedTarget> {
   validateOptions(params, "Parameters");
   validateOptions(config, ".xcodebug.json");
   if (params.timeoutSeconds !== undefined &&
@@ -500,14 +561,11 @@ export async function withContainer(cwd: string, config: ProjectConfig, params: 
     throw new Error(`Parameters timeoutSeconds must be a positive finite number no greater than ${MAX_COMMAND_TIMEOUT_MS / 1000}.`);
   }
   const timeoutMs = params.timeoutSeconds === undefined ? XCODE_QUERY_TIMEOUT : params.timeoutSeconds * 1000;
-  const chosen = await selection(cwd, config, params);
+  const chosen = selected ?? await selectContainer(cwd, config, params);
   const configuration = params.configuration ?? config.configuration ?? "Debug";
   const dataPath = params.derivedDataPath ?? config.derivedDataPath;
   const derivedDataPath = dataPath ? resolve(cwd, dataPath) : undefined;
-  const extraArgs = params.xcodebuildArgs ?? params.extraArgs ?? config.xcodebuildArgs ?? config.extraArgs;
-  if (extraArgs?.some(arg => /^-derivedDataPath(?:=|$)/.test(arg))) {
-    throw new Error("Use derivedDataPath instead of passing -derivedDataPath in xcodebuildArgs.");
-  }
+  const extraArgs = projectBuildArgs(config, params);
   const scheme = params.scheme ?? config.scheme ?? await resolveScheme(chosen, cwd, configuration, extraArgs ?? [], timeoutMs, derivedDataPath);
   return {
     ...chosen, scheme, configuration,
