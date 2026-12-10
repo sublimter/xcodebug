@@ -7,7 +7,8 @@
  * the same surface Xcode's debug console shows. No jailbreak, no debugger.
  */
 import { randomUUID } from "node:crypto";
-import { readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 // `import type` is erased at compile time, so this specifier never reaches the
@@ -22,13 +23,13 @@ import { Capture, DIAGNOSTIC_LINE, type LogLine } from "./capture.ts";
 import { appendEvidenceNote, clipBytes, coverageForInterval, evidenceLocation, formatEvidenceLines, formatLogLines } from "./log-output.ts";
 import { checkRunEvidence, waitForEvidence } from "./log-wait.ts";
 import { runtimeVersion } from "./version.ts";
-import { commandIdentity, pruneRunHistory, RunHistory, runHistoryResult, type RunIdentity } from "./history.ts";
+import { commandIdentity, pruneRunHistory, RunHistory, runHistoryResult, savedBuildRuns, type RunIdentity } from "./history.ts";
 import { readHistoricalLogs } from "./historical-logs.ts";
 import { describeDevices, diagnoseDevices, installedAppPath, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
 import { asRecord, asString, lastLines, prepareLogDirectory, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
-import { buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
+import { buildCacheDirectory, buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
 import { checkPodLockSync, describeChanges, detectChanges, directorySignature, hashString, runPodInstall, type ChangeReport } from "./changes.ts";
-import { withPodWorkspace, type PodWorkspace } from "./build-cache.ts";
+import { readBuildReceipt, writeBuildReceipt, withPodWorkspace, type CachedBuild, type PodWorkspace } from "./build-cache.ts";
 import { clearArchives, pruneLogs } from "./archive.ts";
 import { exportDiagnostics } from "./diagnostic-export.ts";
 import { detectContainer, projectBuildArgs, readConfigDetails, selectContainer, withContainer, type ProjectConfig } from "./project.ts";
@@ -82,12 +83,10 @@ interface SessionState {
   pushTimers: Map<string, ReturnType<typeof setInterval>>;
   pushCursors: Map<string, number>;
   /**
-   * What this session built, per target and device: the tree each build was made
-   * from, and its product as the build left it. A map, because one session
-   * debugs several apps and the build of one says nothing about another. The
-   * last entry is the most recent build.
+   * The latest verified build per target and device. Private receipts restore
+   * this map in a new session; the source and saved App are checked again.
    */
-  builds: Map<string, { fingerprint: string; gitHead?: string; appPath: string; product: string; logFile: string; bundleId?: string; executable?: string }>;
+  builds: Map<string, CachedBuild>;
   lastPrunedAt?: number;
   /** console capture id -> parallel syslog capture id. */
   companions: Map<string, string>;
@@ -1361,6 +1360,75 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     return { report, podInstall, notes, rescan, recheckPods: workspace ? recheckPods : undefined };
   };
 
+  let toolchain: Promise<{ signature: string; buildVersion?: string }> | undefined;
+  const buildToolchain = () => toolchain ??= runCommand("xcodebuild", ["-version"], {
+    timeoutMs: 15_000, maxBytes: 4096, workspaceLock: "hold",
+  }).then(result => {
+    if (result.code !== 0 || result.timedOut || result.truncated) throw new Error("Cannot verify the Xcode toolchain for build reuse.");
+    const version = result.stdout.trim();
+    return { signature: JSON.stringify([version, process.env.DEVELOPER_DIR ?? "", process.env.TOOLCHAINS ?? ""]),
+      buildVersion: /^Build version ([^\r\n]+)/m.exec(version)?.[1] };
+  }).catch(error => { toolchain = undefined; throw error; });
+
+  const persistBuild = async (store: { logDir: string; key: string }, build: CachedBuild): Promise<string | undefined> => {
+    try {
+      await writeBuildReceipt(store.logDir, store.key, build, (await buildToolchain()).signature);
+      const now = new Date();
+      await utimes(dirname(build.appPath), now, now);
+    } catch (error) {
+      return `Could not refresh the build receipt; a new session may rebuild: ${(error as Error).message}`;
+    }
+  };
+
+  const restoreBuild = async (ctx: ExtensionContext, key: string, receiptKey: string, target: BuildTarget,
+    device: DeviceInfo, cache: string, report: ChangeReport): Promise<void> => {
+    if (state.builds.has(key) || report.unavailable) return;
+    const receipt = await readBuildReceipt(logDir(ctx), receiptKey);
+    const legacy = receipt === undefined ? savedBuildRuns(logDir(ctx)) : undefined;
+    if (!receipt?.build && !legacy?.length) return;
+    const logRoot = await realpath(logDir(ctx));
+    const ownedApp = (path: string) => dirname(dirname(path)) === logRoot && path.endsWith(".app") &&
+      /^\.xcodebug-products-[a-zA-Z0-9]{6}$/.test(basename(dirname(path)));
+    if (receipt !== undefined) {
+      if (receipt.build && ownedApp(receipt.build.appPath) && receipt.toolchain === (await buildToolchain()).signature) {
+        state.builds.set(key, receipt.build);
+      }
+      return;
+    }
+    if (process.env.TOOLCHAINS) return;
+    let buffer: Buffer | undefined;
+    for (const run of legacy ?? []) {
+      const build = run.build;
+      if (!build?.fingerprint || !build.product || !build.logFile || !ownedApp(build.appPath) ||
+          run.projectRoot !== report.repoRoot || (run.udid ?? run.deviceId) !== (device.udid ?? device.id) ||
+          build.workspace !== target.workspace || build.project !== target.project || build.scheme !== target.scheme ||
+          build.configuration !== target.configuration || build.fingerprint !== report.fingerprint) continue;
+      try {
+        if (await realpath(dirname(build.logFile)) !== logRoot) continue;
+        const file = await open(build.logFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        let header: string;
+        try {
+          if (!(await file.stat()).isFile()) continue;
+          buffer ??= Buffer.alloc(16_384);
+          const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+          header = buffer.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0];
+        } finally { await file.close(); }
+        const data = target.derivedDataPath ? join(target.derivedDataPath, basename(cache)) : join(cache, "DerivedData");
+        if (!header.includes(`-derivedDataPath ${data} `) || !header.includes(`SYMROOT=${join(cache, "Products")} `)) continue;
+        const version = (await buildToolchain()).buildVersion;
+        if (!version) continue;
+        const stamp = await runCommand("/usr/libexec/PlistBuddy", ["-c", "Print :DTXcodeBuild", join(build.appPath, "Info.plist")], { timeoutMs: 15_000 });
+        if (stamp.code !== 0 || stamp.stdout.trim() !== version) continue;
+        state.builds.set(key, { fingerprint: build.fingerprint, product: build.product, appPath: build.appPath,
+          logFile: build.logFile, gitHead: build.gitHead, bundleId: run.bundleId || undefined,
+          executable: await readBundleExecutable(build.appPath) });
+        return;
+      } catch (error) {
+        if (!["ENOENT", "ENOTDIR", "ELOOP", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      }
+    }
+  };
+
   const checkBuild = async (gate: Awaited<ReturnType<typeof prepareRun>>, key?: string, force?: boolean) => {
     const built = key === undefined ? undefined : state.builds.get(key);
     if (force || gate.podInstallNeeded || gate.report.unavailable || !built || built.fingerprint !== gate.report.fingerprint) {
@@ -1386,6 +1454,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     before: ChangeReport,
     rescan: Awaited<ReturnType<typeof prepareRun>>["rescan"],
     outcome: BuildOutcome,
+    store: { logDir: string; key: string },
   ): Promise<string | undefined> => {
     if (!outcome.appPath) return undefined;
     const product = before.unavailable ? undefined : await directorySignature(outcome.appPath);
@@ -1405,7 +1474,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       bundleId: outcome.bundleId,
       executable: outcome.executable,
     });
-    return undefined;
+    return persistBuild(store, state.builds.get(key)!);
   };
 
   const prepareProduct = async (ctx: ExtensionContext, root: string, config: ProjectConfig, params: ToolParams,
@@ -1453,6 +1522,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       }
       recordBuildTarget(execution.target, target);
       const key = buildKeyOf(target, device, root);
+      const cache = await buildCacheDirectory(target, device, root, logDir(ctx));
+      const store = { logDir: logDir(ctx), key: JSON.stringify([key, cache]) };
+      if (!params.force && !(params.action === "launch" && params.build === true)) {
+        await restoreBuild(ctx, key, store.key, target, device, cache, gate.report);
+      }
       execution.phase = "build";
       const cached = state.builds.get(key);
       const preview = params.action === "buildStatus";
@@ -1465,14 +1539,19 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       if (!preview && needsBuild) {
         setRunPhase(`building ${target.scheme} for ${device.name}`);
         state.builds.delete(key);
+        await writeBuildReceipt(store.logDir, store.key);
         outcome = await buildForDevice(target, device, {
           logDir: logDir(ctx), cwd: root, signal, timeoutMs: (params.timeoutSeconds ?? 0) * 1000,
           onProgress: text => setRunPhase(text), onReminder: text => ctx.ui.notify(text, "warning"),
         });
         if (outcome.ok) {
-          notRemembered = await rememberBuild(key, gate.report, gate.rescan, outcome);
+          notRemembered = await rememberBuild(key, gate.report, gate.rescan, outcome, store);
           cleared = await clearArchiveBeforeNewRun(ctx);
         }
+      }
+      if (!preview && !needsBuild && cached) {
+        const warning = await persistBuild(store, cached);
+        if (warning) gate.notes.push(warning);
       }
       return { target, gate, cached, outcome, notRemembered, cleared, needsBuild, product: state.builds.get(key)?.product };
     }, () => setRunPhase("build · waiting for this workspace's Pods"));
@@ -1697,6 +1776,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     if (action === "changes") {
       execution.phase = "changes";
       let buildKey: string | undefined;
+      let buildSelection: { target: BuildTarget; device: DeviceInfo } | undefined;
       let selected: Awaited<ReturnType<typeof selectContainer>> | undefined;
       let unresolved: string | undefined;
       let extraArgs = params.xcodebuildArgs ?? params.extraArgs ?? config.xcodebuildArgs ?? config.extraArgs;
@@ -1716,12 +1796,18 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
             const device = await resolveDeviceParam(params.device ?? config.device);
             recordDevice(resolved, device);
             buildKey = buildKeyOf(target, device, projectRoot);
+            buildSelection = { target, device };
           } catch (error) {
             unresolved = (error as Error).message;
           }
         }
         const gate = await prepareRun(ctx, { root: projectRoot, containerPath, workspace, extraArgs,
           installPods: params.installPods, preview: true, signal });
+        if (buildSelection && buildKey) {
+          const { target, device } = buildSelection;
+          const cache = await buildCacheDirectory(target, device, projectRoot, logDir(ctx));
+          await restoreBuild(ctx, buildKey, JSON.stringify([buildKey, cache]), target, device, cache, gate.report);
+        }
         return checkBuild(gate, buildKey, params.force);
       });
       const { report } = gate;
@@ -1778,7 +1864,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
             ? "nothing changed"
             : `${gate.report.changed.length} changed file(s), but they are unchanged`;
         return {
-          content: [{ type: "text", text: `build skipped: ${summary} since this session's last successful build (fingerprint ${gate.report.fingerprint}; pass force=true to rebuild)` }],
+          content: [{ type: "text", text: `build skipped: ${summary} since the last verified successful build (fingerprint ${gate.report.fingerprint}; pass force=true to rebuild)` }],
           details: { report: gate.report, skipped: true, logFile: built?.logFile },
         };
       }
@@ -1901,7 +1987,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         if (prepared?.notRemembered) notes.push(`note: ${prepared.notRemembered}`);
         if (!appPath) throw new Error(`Build succeeded but the product path is unknown.\nlog: ${build.logFile}`);
       } else if (reused) {
-        notes.push(`reusing this session's build (nothing changed since fingerprint ${report.fingerprint}; force=true rebuilds)\napp: ${appPath}`);
+        notes.push(`reusing verified build (nothing changed since fingerprint ${report.fingerprint}; force=true rebuilds)\napp: ${appPath}`);
       }
 
       if (!appPath) throw new Error("launch requires appPath, or a scheme to build.");
@@ -2551,7 +2637,13 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       return runActionThenCommand(params, ctx, callerSignal, onUpdate);
     }
     if (params.action !== "stop") {
-      return admitOperation(signal => runActionThenCommand(params, ctx, signal, onUpdate), callerSignal);
+      return admitOperation(signal => {
+        if (params.action === "launch" || params.action === "build" || params.action === "restart") {
+          state.uiCtx = ctx;
+          setRunPhase(`${params.action} · preparing`);
+        }
+        return runActionThenCommand(params, ctx, signal, onUpdate);
+      }, callerSignal);
     }
 
     callerSignal?.throwIfAborted();
@@ -2592,7 +2684,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       "Build/install/launch an iOS app on a physical device and stream its Xcode-console output into this session. " +
       "Actions: devices, changes, build, install, launch, syslog, logs, wait, history, status, stop, terminate, doctor, restart, await, feedback. " +
       "build and launch first check the working tree: any source change rebuilds, and a new file inside a pod runs " +
-      "pod install first. An unchanged tree reuses this session's build (force=true overrides). " +
+      "pod install first. An unchanged tree reuses a verified saved build across sessions (force=true overrides). " +
       "launch restarts the app and captures stdout/stderr + os_log (no jailbreak, no LLDB). " +
       "syslog attaches to an already-running app without restarting it. " +
       "stop cancels this session's executing and queued operations, then stops captures, even with no capture yet. " +

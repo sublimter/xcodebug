@@ -119,16 +119,16 @@ test('actions that paint nothing do not start the display', async ($, on) => {
   expect(reads).toBe(0)
 })
 
-test('a quiet action that carries a command shows its phase, then stops', async ($, on) => {
+test('the band shows command progress, then capture status, logs and idle', async ($, on) => {
   const clock = mock.clock(on)
   let snapshot: Display = { rows: [] }
   let reads = 0
   let finish: (result: unknown) => void = () => {}
   on('session.start', () => ({ cwd: '/work' }))
   on('tool.call', () => new Promise(resolve => { finish = resolve }))
-  let footer: string | undefined
-  on('ui.status', ($, e) => {
-    footer = e.text
+  let statusWrites = 0
+  on('ui.status', () => {
+    statusWrites += 1
     return { value: undefined }
   })
   on('mcp.call', () => {
@@ -143,25 +143,51 @@ test('a quiet action that carries a command shows its phase, then stops', async 
   const call = $.tool.call({ tool: TOOL, action: 'changes', command: 'sleep 3' })
   const ui = await $.ui.mount(BAND)
   await clock.advance(1000)
-  expect(footer).toBe('command: sleep 3')
-  expect(await ui.find({ type: 'Text', text: /command: sleep 3/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'command: sleep 3' })).toBeDefined()
+  snapshot = { rows: [], status: 'command still running' }
+  await clock.advance(1000)
+  expect(await ui.find({ type: 'Text', text: 'command still running' })).toBeDefined()
   snapshot = { rows: [], status: 'capturing · waiting for App logs' }
   finish({ result: {} })
   await call
   await clock.advance(1000)
-  expect(footer).toBe('capturing · waiting for App logs')
-  expect(await ui.find({ type: 'Text', text: /waiting for App logs/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'capturing · waiting for App logs' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'command: sleep 3' })).toBeUndefined()
   snapshot = { rows: ['first App log'], status: 'capturing' }
   await clock.advance(1000)
-  expect(footer).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: 'first App log' })).toBeDefined()
   snapshot = { rows: [] }
   await clock.advance(1000)
-  expect(footer).toBeUndefined()
+  expect(statusWrites).toBe(0)
   expect(await ui.find({ type: 'Text', text: 'first App log' })).toBeUndefined()
-  expect(reads).toBe(4)
+  expect(reads).toBe(5)
   await clock.advance(5000)
-  expect(reads).toBe(4)
+  expect(reads).toBe(5)
+})
+
+test('a folded band appends progress to the prompt hint and leaves logs folded', async ($, on) => {
+  const clock = mock.clock(on)
+  let snapshot: Display = { rows: [], status: 'build · ZeppDevice · compiling' }
+  on('session.start', () => ({ cwd: '/work' }))
+  on('mcp.call', () => reply(snapshot))
+  on('ui.render', { component: 'PromptHint' }, ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return Text({ children: [e.props.tail ?? ''] })
+  })
+  await $.session.start(START)
+  await clock.advance(1000)
+  const hint = { ...BAND, component: 'PromptHint', props: { hint: 'Native hint', tail: 'Existing tail' } } as const
+  const foldedBand = await $.ui.mount({ ...BAND, props: { isCollapsed: true } })
+  const footer = await $.ui.mount(hint)
+  expect(await footer.find({ type: 'Text', text: 'Existing tail · build · ZeppDevice · compiling' })).toBeDefined()
+  snapshot = { rows: ['first App log'], status: 'capturing' }
+  await clock.advance(1000)
+  expect(await footer.find({ type: 'Text', text: 'Existing tail' })).toBeDefined()
+  expect(await foldedBand.find({ type: 'Text', text: 'first App log' })).toBeDefined()
+  await $.ui.mount(BAND)
+  snapshot = { rows: [], status: 'build · ZeppDevice · compiling' }
+  await clock.advance(1000)
+  expect(await footer.find({ type: 'Text', text: 'Existing tail' })).toBeDefined()
 })
 
 test('a failed UI read removes stale logs and recovers on the next timer', async ($, on) => {

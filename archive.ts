@@ -18,7 +18,7 @@ import { constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, rm, rmdir, stat, unlink, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { runCommand, timestamp } from "./exec.ts";
-import { pruneBuildCaches } from "./build-cache.ts";
+import { BUILD_RECEIPT_NAME, pruneBuildCaches } from "./build-cache.ts";
 
 export interface ArchiveResult {
   ok: boolean;
@@ -242,7 +242,7 @@ export async function pruneLogs(logDir: string, maxAgeMs: number, signal?: Abort
     const launchResult = name.startsWith(".xcodebug-launch-") && name.length > ".xcodebug-launch-".length;
     const diagnostics = DIAGNOSTIC_DIRECTORY.test(name);
     const products = PRODUCT_DIRECTORY.test(name);
-    if (!OWN_LOG.test(name) && !launchResult && !diagnostics && !products) continue;
+    if (!OWN_LOG.test(name) && !BUILD_RECEIPT_NAME.test(name) && !launchResult && !diagnostics && !products) continue;
     const path = join(logDir, name);
     try {
       if (launchResult) await pruneLaunchResult(path, cutoff);

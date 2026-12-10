@@ -135,11 +135,12 @@ function readPrivateJSON(path: string, maxBytes = 128 * 1024): { value: unknown;
   }
 }
 
-function readRecord(dir: string, id: string): { run: RunRecord; info: Stats } | undefined {
+function readRecord(dir: string, id: string, metadataOnly = false): { run: RunRecord; info: Stats } | undefined {
   const entry = readPrivateJSON(join(dir, `${id}.json`));
   const run = entry?.value;
   if (!entry || !Check(RecordSchema, run) || run.captureId !== id || run.ownerPid <= 0 || run.ownerPid > 0x7fffffff ||
       Math.abs(run.startedAt) > 8.64e15) return undefined;
+  if (metadataOnly) return { run, info: entry.info };
   if (run.command && run.command.endedAt !== undefined && run.command.verdict === undefined) {
     try {
       const extension = readPrivateJSON(join(dir, `${id}.verdict.json`))?.value;
@@ -228,6 +229,22 @@ export function pruneRunHistory(logDir: string, maxAgeMs: number): void {
 
 function removeIfPresent(path: string): void {
   try { unlinkSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+}
+
+/** Build recovery needs metadata, not potentially large evidence indexes or live process checks. */
+export function savedBuildRuns(logDir: string): RunRecord[] {
+  const dir = runDirectory(logDir);
+  if (!dir) return [];
+  const runs: RunRecord[] = [];
+  for (const file of readdirSync(dir, { withFileTypes: true })) {
+    const id = RECORD_NAME.exec(file.name)?.[1];
+    if (!file.isFile() || !id) continue;
+    try {
+      const run = readRecord(dir, id, true)?.run;
+      if (run?.role === "primary" && run.build?.source !== "prebuilt" && run.build?.product) runs.push(run);
+    } catch { /* An unreadable old record cannot establish a reusable build. */ }
+  }
+  return runs.sort(newestFirst);
 }
 
 export function runHistoryResult(logDir: string, query: HistoryQuery): { text: string; runs: RunRecord[] } {

@@ -63,15 +63,15 @@ the npm package with Bun on `PATH`. Connect a physical iOS device over USB befor
 running the project command.
 
 ```bash
-npm install -g xcodebug@1.2.9
+npm install -g xcodebug@latest
 cd /path/to/ios-project
 xcodebug
 ```
 
 The command reads `.xcodebug.json` when available and discovers the project
 target and device from the current directory.
-It builds the app, installs it on the selected device, and exits. Each invocation
-runs a build, with Xcode reusing existing build products where possible. Open the
+It checks the current inputs, builds only when needed, installs the verified App,
+and exits. Matching saved products can be reused in a new session. Open the
 installed app on the device when ready. For AI log debugging, use your client's
 in-session xcodebug entry point to launch or attach a capture.
 
@@ -156,18 +156,19 @@ later in an interactive terminal. For an existing manual setup, see
 In your project session, run `/xcodebug:xcodebug launch scheme=MyApp` for
 Marketplace, or `/xcodebug launch scheme=MyApp` for manual setup.
 
-During build, install, launch, and the rebuild within `restart`, the Mod shows
-the current phase and elapsed time below the prompt. When the operation ends,
-the band above the prompt shows the latest four App log lines once available.
-A confirmed capture with no App logs yet shows its status below the prompt.
-Bridge reconnect diagnostics remain available through `logs` without opening the band.
+The Mod shows the current phase and elapsed time in one row above the prompt
+during build, install and launch. Once capture starts, that row shows capture
+status until App logs arrive. The band then shows the latest four App log lines.
+If you collapse the band in the terminal, progress moves to the prompt hint.
+Bridge reconnect diagnostics remain available through `logs`.
 
-The status and band refresh once a second between and during turns, then clear
-when no operation or capture is running. When the Mod starts, it checks the current
+The band refreshes once a second between and during turns, then clears when no
+operation or capture is running. When the Mod starts, it checks the current
 MCP connection once and resumes polling if there is active work. A new Claude
 session does not inherit an old server's captures. Read-only and cleanup
 actions do not start polling unless they carry a `command`. Build progress shows
-observed Xcode activity. Use `logs` or `wait` to give the model log evidence.
+the selected scheme and observed Xcode activity. Use `logs` or `wait` to give
+the model log evidence.
 
 The Mod calls the read-only `xcodebug_ui` tool on the existing connection once
 when a display starts. That in-memory read bypasses the action queue, so a
@@ -222,6 +223,11 @@ If a symlink and `..` make the path ambiguous, pass the resolved directory.
 
 The [live footer](#codex-live-display-experimental) is optional. Verified with
 Codex CLI 0.172.0.
+
+Selecting this plugin in the `$` tool picker does not enable or select the live footer.
+Enable `tui_extensions_statusline` and choose `xcodebug_marketplace / xcodebug_ui` in
+`/statusline` (manual MCP: `xcodebug / xcodebug_ui`). The CLI options below enable and
+select it for one session without changing `config.toml`.
 
 ### Long builds in Codex
 
@@ -300,10 +306,18 @@ Re-enable the standalone Claude Mod if you disabled it.
 
 ## Codex live display (experimental)
 
-The optional footer requires Codex CLI and app server 0.171.0 or later. Enable
-`features.tui_extensions_statusline` in your Codex configuration, or pass
-`--enable tui_extensions_statusline` for one session. Marketplace leaves the
-provider selection unchanged.
+The optional footer requires a Codex CLI and app server that expose
+`tui_extensions_statusline` and MCP status-line providers; a version number alone
+does not guarantee support. Check `codex features list` and
+`codex app-server daemon version` before enabling it. This integration was exercised
+with Codex CLI 0.174.0; the local CLI and app server 0.175.0 also expose the feature.
+Enable `features.tui_extensions_statusline` in your configuration, or pass
+`--enable tui_extensions_statusline` for one session. Marketplace installation
+leaves provider selection unchanged.
+
+Only the interactive `codex` TUI draws this footer; `codex exec` does not.
+The selected provider must expose `xcodebug_ui` on the same MCP connection used
+for the device operation. `doctor` alone starts no operation or capture.
 
 If your running app server is too old, finish active tasks and captures before
 running `codex app-server daemon update --from-cli --yes`, then
@@ -315,9 +329,9 @@ provider**, then select `xcodebug_marketplace / xcodebug_ui` for Marketplace or
 `xcodebug / xcodebug_ui` for a manual installation. A project-level override of
 the same MCP server name can make the provider unavailable.
 
-Codex 0.171.0 has a five-second provider discovery deadline. If the global MCP
-inventory stalls, the picker can show only the default provider even though
-xcodebug itself is available. Specify the provider directly for one session:
+Codex CLI 0.171.0 has a five-second provider-discovery deadline. In that version,
+if the global MCP inventory stalls, the picker can show only the default provider
+even though xcodebug is available. Specify the provider directly for one session:
 
 ```bash
 # Marketplace (for manual installs, use server="xcodebug" instead)

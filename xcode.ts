@@ -157,6 +157,15 @@ async function canonicalBuildPath(path: string): Promise<string> {
   }
 }
 
+export async function buildCacheDirectory(target: BuildTarget, device: DeviceInfo, cwd: string, logDir: string): Promise<string> {
+  const logRoot = await canonicalBuildPath(logDir);
+  const key = createHash("sha256").update(JSON.stringify([
+    "isolated-derived-data-v1", targetFlags(target), await realpath(cwd), device.udid ?? device.id,
+    ...(target.derivedDataPath ? [logRoot] : []),
+  ])).digest("hex");
+  return join(logRoot, ".xcodebug-build-cache", key);
+}
+
 export async function buildForDevice(
   target: BuildTarget,
   device: DeviceInfo,
@@ -171,18 +180,16 @@ export async function buildForDevice(
   },
 ): Promise<BuildOutcome> {
   const started = Date.now();
+  const reportProgress = (text: string) => options.onProgress?.(`scheme ${target.scheme} · ${text}`);
+  reportProgress("build · preparing");
   await prepareLogDirectory(options.logDir);
 
   options.signal?.throwIfAborted();
   const directory = await mkdtemp(join(await realpath(options.logDir), ".xcodebug-products-"));
   const logFile = join(options.logDir, `build-${target.scheme.replace(/[\\/]/g, "_")}-${timestamp()}-${basename(directory).slice(-6)}.log`);
   const logRoot = dirname(directory);
-  const key = createHash("sha256").update(JSON.stringify([
-    "isolated-derived-data-v1",
-    targetFlags(target), await realpath(options.cwd), device.udid ?? device.id,
-    ...(target.derivedDataPath ? [logRoot] : []),
-  ])).digest("hex");
-  const cache = join(logRoot, ".xcodebug-build-cache", key);
+  const cache = await buildCacheDirectory(target, device, options.cwd, logRoot);
+  const key = basename(cache);
   let saved = false;
   let outcome: BuildOutcome | undefined;
   try {
@@ -195,7 +202,7 @@ export async function buildForDevice(
       const flags = [...targetFlags({ ...target, derivedDataPath }), `SYMROOT=${products}`, `BUILD_DIR=${products}`,
         `OBJROOT=${objectRoot}`];
       const query = [...flags, "-destination", destination(device), "-showBuildSettings", "-json"];
-      options.onProgress?.("build · resolving App product");
+      reportProgress("build · resolving App product");
       const settings = await runCommand("xcodebuild", query, {
         cwd: options.cwd, timeoutMs: 120_000, maxBytes: 4_000_000, signal: options.signal,
         workspaceLock: "hold",
@@ -246,7 +253,7 @@ export async function buildForDevice(
       const tracker = new BuildProgressTracker();
       // One per stream: each is split into lines on its own.
       const diagnostics = { stdout: new BuildDiagnostics(), stderr: new BuildDiagnostics() };
-      const onProgress = options.onProgress;
+      const onProgress = options.onProgress ? reportProgress : undefined;
       let progressTimer: ReturnType<typeof setTimeout> | undefined;
       const reminder = "Build has run for one hour and is still running. Use xcodebug stop to cancel it.";
       let reminded = false;
@@ -291,7 +298,7 @@ export async function buildForDevice(
       const durationMs = Date.now() - started;
       if (result.code !== 0) {
         const final = tracker.finish("failed");
-        options.onProgress?.(formatProgress(final));
+        reportProgress(formatProgress(final));
         const reason = result.timedOut
           ? `build timed out (budget ${options.timeoutMs / 1000}s; elapsed ${(durationMs / 1000).toFixed(1)}s)`
           : `build failed (exit ${result.code})`;
@@ -317,13 +324,13 @@ export async function buildForDevice(
         };
       }
       try {
-        options.onProgress?.("build · saving App product");
+        reportProgress("build · saving App product");
         const [executable, bundleId] = await Promise.all([
           readPlistValue(appPath, "CFBundleExecutable"), readPlistValue(appPath, "CFBundleIdentifier"),
         ]);
         const savedApp = await saveBuildProduct(appPath, products, directory, options.signal);
         options.signal?.throwIfAborted();
-        options.onProgress?.(formatProgress(tracker.finish("done")));
+        reportProgress(formatProgress(tracker.finish("done")));
         options.signal?.throwIfAborted();
         saved = true;
         return {
@@ -334,11 +341,11 @@ export async function buildForDevice(
         };
       } catch (error) {
         options.signal?.throwIfAborted();
-        options.onProgress?.(formatProgress(tracker.finish("failed")));
+        reportProgress(formatProgress(tracker.finish("failed")));
         return { ok: false, logFile, durationMs, exitCode: result.code, timedOut: false,
           summary: `Cannot preserve the built iOS app: ${(error as Error).message}${reminderNote}` };
       }
-    }, () => options.onProgress?.("build · waiting for this target's product cache"));
+    }, () => reportProgress("build · waiting for this target's product cache"));
     return outcome;
   } finally {
     if (!saved) {

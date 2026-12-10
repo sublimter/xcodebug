@@ -453,6 +453,7 @@ async function schemeVisibility(container: string, username: string): Promise<Ma
 async function shownSchemes(chosen: ResolvedSelection, listed: string[]): Promise<{ shown: string[]; projectNames: Set<string> }> {
   const projects = chosen.project ? [chosen.project] : await workspaceReferences(chosen.workspace!);
   const projectNames = new Set<string>();
+  const available = new Set(listed);
   const username = userInfo().username;
   const visibility = new Map<string, boolean>();
   let managed = false;
@@ -461,7 +462,12 @@ async function shownSchemes(chosen: ResolvedSelection, listed: string[]): Promis
     if (!state) continue;
     managed = true;
     const name = basename(project, ".xcodeproj");
-    if (state.has(name)) projectNames.add(name);
+    if (state.has(name)) {
+      projectNames.add(name);
+      if (!available.has(name) && state.get(name) && await readScheme(project, username, name) !== undefined) {
+        available.add(name);
+      }
+    }
     for (const [name, shown] of state) visibility.set(name, visibility.get(name) === true || shown);
   }
   if (chosen.workspace) {
@@ -473,7 +479,8 @@ async function shownSchemes(chosen: ResolvedSelection, listed: string[]): Promis
   }
   // Only absent management metadata permits Xcode's default-visible scheme list.
   if (!managed) for (const project of projects) projectNames.add(basename(project, ".xcodeproj"));
-  return { shown: managed ? listed.filter((name) => visibility.get(name) === true) : listed, projectNames };
+  const shown = managed ? [...available].filter((name) => visibility.get(name) === true) : listed;
+  return { shown, projectNames };
 }
 
 function mainApp(settings: Record<string, unknown>): boolean {
@@ -506,12 +513,35 @@ export function appBuildSettings(value: unknown, scheme: string, discovery = fal
   return apps[0]?.buildSettings;
 }
 
+async function readScheme(container: string, username: string, scheme: string): Promise<string | undefined> {
+  if (basename(scheme) !== scheme) return undefined;
+  const file = `${scheme}.xcscheme`;
+  return await readOptionalFile(join(container, "xcuserdata", `${username}.xcuserdatad`, "xcschemes", file)) ??
+    await readOptionalFile(join(container, "xcshareddata", "xcschemes", file));
+}
+
+async function isHostedTestScheme(chosen: ResolvedSelection, scheme: string, app: Record<string, unknown>): Promise<boolean> {
+  const username = userInfo().username;
+  const project = chosen.project ?? asString(app.PROJECT_FILE_PATH);
+  for (const container of [chosen.workspace, project]) {
+    if (!container) continue;
+    const xml = await readScheme(container, username, scheme);
+    if (xml === undefined) continue;
+    for (const reference of xml.matchAll(/<BuildableReference\b[^>]*>/g)) {
+      const name = /\bBlueprintName\s*=\s*"([^"]+)"/.exec(reference[0])?.[1];
+      if (name === scheme && /\bBuildableName\s*=\s*"[^"]+\.xctest"/.test(reference[0])) return true;
+    }
+  }
+  return false;
+}
+
 async function resolveScheme(chosen: ResolvedSelection, cwd: string, configuration: string, extraArgs: string[], timeoutMs: number, derivedDataPath?: string): Promise<string> {
   const container = chosen.workspace ?? chosen.project!;
   const { shown, projectNames } = await shownSchemes(chosen, await listedSchemes(chosen, cwd, extraArgs, timeoutMs));
   const candidates: { scheme: string; app: Record<string, unknown> }[] = [];
   const flags = [...(derivedDataPath ? ["-derivedDataPath", derivedDataPath] : []), ...extraArgs];
   let probes = 0;
+  let preferredError: Error | undefined;
   for (const schemes of [shown.filter((name) => projectNames.has(name)), shown.filter((name) => !projectNames.has(name))]) {
     if (probes + schemes.length > MAX_SCHEME_PROBES) {
       throw new Error(`Cannot automatically inspect ${shown.length} shown schemes (limit ${MAX_SCHEME_PROBES}): ${shown.join(", ")}. Pass scheme=... .`);
@@ -522,12 +552,18 @@ async function resolveScheme(chosen: ResolvedSelection, cwd: string, configurati
       try {
         settings = await xcodeJSON(chosen, ["-scheme", scheme, "-configuration", configuration, ...flags,
           "-destination", "generic/platform=iOS", "-showBuildSettings"], cwd, timeoutMs);
-      } catch {
+      } catch (error) {
+        if (projectNames.has(scheme)) {
+          preferredError ??= new Error(`Could not verify preferred scheme ${scheme}: ${(error as Error).message}\nPass scheme=... to select explicitly.`);
+        }
         continue;
       }
       const app = appBuildSettings(settings, scheme, true);
-      if (app) candidates.push({ scheme, app });
+      if (app && (app.TARGET_NAME === scheme || !await isHostedTestScheme(chosen, scheme, app))) {
+        candidates.push({ scheme, app });
+      }
     }
+    if (preferredError) throw preferredError;
     if (candidates.length === 1) return candidates[0].scheme;
     if (candidates.length > 1) {
       const named = candidates.find(({ scheme, app }) => scheme === app.TARGET_NAME);

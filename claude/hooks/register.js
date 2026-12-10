@@ -16,7 +16,8 @@ const MAX_STALE_READS = 5;
 const QUIET_ACTIONS = new Set(['doctor', 'devices', 'changes', 'history', 'status', 'logs', 'wait', 'stop', 'terminate']);
 
 let rows = [];
-let shownStatus;
+let status;
+let collapsed = false;
 let polling = false;
 let timer;
 let calls = 0;
@@ -59,31 +60,28 @@ export function watch($, server) {
   timer ??= $.clock.every(POLL_MS, async () => {
     if (polling) return;
     polling = true;
-    let status;
     try {
       const snapshot = await readFile($) ?? await readServer($, server);
       if (!snapshot.live) throw new Error('Update the xcodebug MCP server and restart Claude Code');
-      rows = snapshot.live.rows ?? [];
-      status = rows.length === 0 ? snapshot.live.status : undefined;
+      const { rows: logRows, status: liveStatus } = snapshot.live;
+      status = logRows?.length ? undefined : liveStatus;
+      rows = logRows?.length ? logRows : status ? [status] : [];
       failures = 0;
     } catch (error) {
+      status = undefined;
       rows = ['Xcodebug · live display unavailable', String(error.message ?? error).slice(0, MAX_ERROR_CHARS)];
       failures += 1;
     } finally {
       polling = false;
     }
     // A call still in flight may not have painted its first status yet.
-    if (calls === 0 && ((!status && rows.length === 0) || failures >= MAX_FAILURES)) {
+    if (calls === 0 && (rows.length === 0 || failures >= MAX_FAILURES)) {
       timer?.cancel();
       timer = undefined;
       rows = [];
       failures = 0;
       // The next activity may meet a restarted server, with a file of its own.
       file = undefined;
-    }
-    if (status !== shownStatus) {
-      $.ui.status(status);
-      shownStatus = status;
     }
     $.ui.invalidate('ui.render');
   });
@@ -103,12 +101,19 @@ export async function trackTool($, e, next, server) {
 }
 
 export async function render($, e, next) {
+  if (e.surface === 'terminal') collapsed = e.props.isCollapsed === true;
   if (rows.length === 0) return next(e);
   const { Box, Text } = $.ui.resolve(e);
   return Box({
     flexDirection: 'column',
     children: rows.map(text => Text({ children: [text] })),
   });
+}
+
+export function renderHint($, e, next) {
+  if (e.surface !== 'terminal' || !collapsed || !status) return next(e);
+  const tail = e.props.tail ? `${e.props.tail} · ${status}` : status;
+  return next({ ...e, props: { ...e.props, tail } });
 }
 
 export function register(on) {
@@ -119,4 +124,5 @@ export function register(on) {
   });
   on('tool.call', { tool: ACTION_TOOL }, ($, e, next) => trackTool($, e, next, SERVER));
   on('ui.render', { component: 'AbovePrompt' }, ($, e, next) => render($, e, next));
+  on('ui.render', { component: 'PromptHint' }, ($, e, next) => renderHint($, e, next));
 }

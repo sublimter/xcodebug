@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import xcodebug from "../index.ts";
 import { pruneLogs } from "../archive.ts";
+import { BUILD_RECEIPT_NAME } from "../build-cache.ts";
 import { pullCrashReport } from "../devices.ts";
 import { readHistoricalLogs } from "../historical-logs.ts";
 import { mockPlatform, platformPreload } from "./platform-host.mjs";
@@ -25,7 +26,7 @@ const SECOND_DEVICE = { identifier: "second-device", properties: {
 } };
 const INFO_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Probe</string><key>CFBundleIdentifier</key><string>test.probe</string></dict></plist>
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Probe</string><key>CFBundleIdentifier</key><string>test.probe</string><key>DTXcodeBuild</key><string>Fixture</string></dict></plist>
 `;
 
 // One session of the real extension against a fake device. The device is a set
@@ -221,7 +222,7 @@ done
 build_output="$root/out"
 [ -n "$products" ] && build_output="$products/$configuration-iphoneos"
 case " $* " in
-  *" -version "*) echo "Xcode fake" ;;
+  *" -version "*) printf 'Xcode fake\\nBuild version %s\\n' "$(cat "$root/toolchain-version" 2>/dev/null || echo Fixture)" ;;
   *" -showBuildSettings "*)
     while [ -f "$root/hold-build-settings" ]; do /bin/sleep 0.05; done
     printf '[{"buildSettings":{"PRODUCT_TYPE":"com.apple.product-type.application","PLATFORM_NAME":"iphoneos","TARGET_BUILD_DIR":"%s","WRAPPER_NAME":"Probe.app","PRODUCT_BUNDLE_IDENTIFIER":"test.probe","OBJROOT":"%s"}}]\\n' "$build_output" "$objects" ;;
@@ -351,6 +352,7 @@ test("standalone CLI builds from cwd and installs the resulting app on the same 
   assert.equal(await s.count("launches"), 0);
 
   await s.flag("fail-build");
+  await writeFile(join(s.repo, "A.swift"), "// changed code with a compiler error\n");
   const failed = cli("--device", "test-device");
   assert.equal(failed.status, 1, failed.error?.message ?? failed.stdout);
   assert.match(failed.stderr, /fixture build failed/);
@@ -371,6 +373,60 @@ test("standalone CLI builds from cwd and installs the resulting app on the same 
   assert.match(invalid.stderr, /Choose either --workspace or --project/);
   assert.equal(await s.count("builds"), 3);
 });
+
+test("new CLI processes reuse verified products but reject changed toolchains, products and targets", { timeout: 30_000 }, async t => {
+  const s = await session(t);
+  await mkdir(join(s.repo, "Probe.xcodeproj"));
+  await writeFile(join(s.repo, ".xcodebug.json"), JSON.stringify({ project: "Probe.xcodeproj", scheme: "Probe" }));
+  const cli = (...args) => {
+    const result = spawnSync(process.execPath, ["--import", platformPreload,
+      fileURLToPath(new URL("../cli.ts", import.meta.url)), ...args], {
+      cwd: s.repo, env: { ...process.env, XCODEBUG_TEST_PLATFORM: "darwin", XCODEBUG_AGENT_DIR: s.context.agentDir },
+      encoding: "utf8", timeout: 10_000,
+    });
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    return result.stdout;
+  };
+  cli();
+  assert.match(cli(), /build skipped:/);
+  assert.equal(await s.count("builds"), 1);
+  assert.equal(await s.count("installs"), 2);
+  const installs = (await readFile(join(s.root, "installs"), "utf8")).trim().split("\n");
+  assert.equal(installs[0], installs[1], "both processes install the same saved App");
+  await s.flag("toolchain-version", "ChangedSDK");
+  const rebuilt = cli();
+  assert.match(rebuilt, /build succeeded/);
+  assert.equal(await s.count("builds"), 2);
+  const app = rebuilt.match(/^app: (.+)$/m)[1];
+  await writeFile(join(app, "Probe"), "tampered saved product");
+  assert.match(cli(), /build succeeded/);
+  assert.equal(await s.count("builds"), 3);
+  cli("--configuration", "Release");
+  assert.equal(await s.count("builds"), 4);
+  await writeFile(join(s.repo, "A.swift"), "// changed source\n");
+  assert.match(cli(), /build succeeded/);
+  assert.equal(await s.count("builds"), 5);
+});
+
+test("a fresh native runtime recovers a verified pre-receipt App without rebuilding", { timeout: 20_000 }, async t => {
+  const s = await session(t);
+  const first = await s.ok({ action: "launch", ...s.built });
+  await s.ok({ action: "stop" });
+  for (const name of await readdir(s.logs)) if (BUILD_RECEIPT_NAME.test(name)) await rm(join(s.logs, name));
+  let tool;
+  xcodebug({ cwd: s.repo, registerTool(value) { tool = value; }, on() {}, registerCommand() {}, sendMessage() {} });
+  const call = args => tool.execute("test-recovered", { push: "off", dualChannel: false, ...args }, undefined, undefined, s.context);
+  try {
+    const next = await call({ action: "launch", ...s.built });
+    assert.ok(!next.isError, next.content[0].text);
+    assert.match(next.content[0].text, /^reusing verified build /);
+    assert.equal(next.details.target.appPath, first.details.target.appPath);
+    assert.equal(await s.count("builds"), 1);
+    assert.equal(await s.count("installs"), 2);
+    assert.ok((await readdir(s.logs)).some(name => BUILD_RECEIPT_NAME.test(name)));
+  } finally { await call({ action: "stop" }); }
+});
+
 
 test("generated products in a project-local agent directory do not invalidate build reuse", async t => {
   const s = await session(t);
@@ -871,12 +927,49 @@ test("a session retries maintenance after the other sweep is cancelled", { timeo
   }
 });
 
+test("native launch paints preparation before configuration I/O and clears on cancellation or error", { timeout: 10_000 }, async t => {
+  const s = await session(t);
+  const config = join(s.repo, ".xcodebug.json");
+  await writeFile(config, "{}");
+  const reading = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const original = fs.promises.readFile;
+  const held = t.mock.method(fs.promises, "readFile", async (path, ...args) => {
+    if (path === config) { reading.resolve(); await resume.promise; }
+    return original(path, ...args);
+  });
+  syncBuiltinESMExports();
+  const launching = s.native(`launch device=${s.built.device} appPath="${s.app}" bundleId=test.probe dualChannel=false push=off`);
+  try {
+    await Promise.race([reading.promise, launching.then(() => assert.fail("configuration was never read"))]);
+    assert.match(s.uiState.status, /launch · preparing/);
+    assert.equal(s.uiState.widget, undefined);
+    const stopping = s.ok({ action: "stop" });
+    resume.resolve();
+    await Promise.all([launching, stopping]);
+    assert.equal(s.uiState.status, undefined);
+    assert.equal(await s.count("launches"), 0);
+    held.mock.restore();
+    syncBuiltinESMExports();
+    await writeFile(config, "invalid JSON");
+    await s.native("launch");
+    assert.equal(s.messages.at(-1).details.isError, true);
+    assert.equal(s.uiState.status, undefined);
+  } finally {
+    resume.resolve();
+    await launching;
+    held.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("native launch uses only the footer until confirmed app logs are available", { timeout: 20_000 }, async t => {
   const s = await session(t);
   await Promise.all(["hold-build-display", "hold-signing-display", "hold-build-settings", "hold-launch", "hold-app-log"].map(name => s.flag(name)));
   const launching = s.native(`launch device=${s.built.device} project="${s.built.project}" scheme=${s.built.scheme} dualChannel=false push=off`);
   try {
     await until(() => /resolving App product/.test(s.uiState.status ?? ""), "the App product query to reach the footer");
+    assert.ok(s.uiState.status.includes(`scheme ${s.built.scheme} · build · resolving App product`));
     assert.equal(s.uiState.widget, undefined);
     await rm(join(s.root, "hold-build-settings"));
     await until(() => /last task: signing · 1 task lines/.test(s.uiState.status ?? ""), "the signing task to reach the footer");
@@ -884,6 +977,7 @@ test("native launch uses only the footer until confirmed app logs are available"
     assert.equal(s.uiState.widget, undefined);
     await rm(join(s.root, "hold-signing-display"));
     await until(() => /last task: compiling · 2 task lines/.test(s.uiState.status ?? ""), "a later compile task to reach the footer");
+    assert.ok(s.uiState.status.includes(`scheme ${s.built.scheme} · build · last task: compiling`));
     assert.equal(s.uiState.widget, undefined);
     await rm(join(s.root, "hold-build-display"));
     await until(() => s.count("launches"), "devicectl to start");
@@ -1721,7 +1815,7 @@ test("device stop joins an unregistered launch startup without stopping another 
   }
 });
 
-test("launch reuses this session's build until the code or the product is no longer what was built", { timeout: 90_000 }, async t => {
+test("launch reuses verified builds until the code or product changes", { timeout: 90_000 }, async t => {
   const s = await session(t);
   const first = await s.text({ action: "launch", ...s.built });
   assert.match(first, /build succeeded/);
@@ -1729,7 +1823,7 @@ test("launch reuses this session's build until the code or the product is no lon
   assert.equal(await s.count("builds"), 1);
 
   const second = await s.text({ action: "launch", ...s.built });
-  assert.match(second, /^reusing this session's build /);
+  assert.match(second, /^reusing verified build /);
   assert.doesNotMatch(second, /already running/, "replacing its own previous instance is not news");
   assert.equal(await s.count("builds"), 1);
   assert.equal(await s.count("launches"), 2, "a reused build is still installed and launched");
@@ -1744,7 +1838,7 @@ test("launch reuses this session's build until the code or the product is no lon
   assert.match(await s.text({ action: "changes", ...s.built }), /\nrebuild needed: yes\n/);
   assert.match(await s.text({ action: "launch", ...s.built }), /build succeeded/);
   assert.equal(await s.count("builds"), 2);
-  assert.match(await s.text({ action: "launch", ...s.built }), /^reusing this session's build /);
+  assert.match(await s.text({ action: "launch", ...s.built }), /^reusing verified build /);
 
   // A different build's shared product cannot change this session's saved app.
   await writeFile(join(s.app, "Probe"), "rebuilt by someone else");
@@ -1769,7 +1863,7 @@ test("launch reuses this session's build until the code or the product is no lon
   assert.equal(await s.count("builds"), 5);
   assert.match(await s.text({ action: "launch", ...s.built }), /build succeeded/);
   assert.equal(await s.count("builds"), 6);
-  assert.match(await s.text({ action: "launch", ...s.built }), /^reusing this session's build /);
+  assert.match(await s.text({ action: "launch", ...s.built }), /^reusing verified build /);
   // The tree still differs from the last commit, and is what was built.
   assert.match(await s.text({ action: "changes", ...s.built }), /^1 build-relevant change\(s\)\n.*\nrebuild needed: no\n/s);
 });

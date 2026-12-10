@@ -44,7 +44,7 @@ async function main(signal: AbortSignal): Promise<number> {
     hasUI: false,
     ui: { notify() { console.error("Build is still running. Press Ctrl-C to cancel."); } },
   } as unknown as ExtensionToolContext;
-  console.log("xcodebug: building for a physical iOS device…");
+  console.log("xcodebug: checking inputs and saved product for a physical iOS device…");
   const build = await runTool("cli-build", { action: "build", ...selection }, signal, undefined, ctx);
   signal.throwIfAborted();
   const buildOutput = build.content.flatMap(item => item.type === "text" ? [item.text] : []).join("\n");

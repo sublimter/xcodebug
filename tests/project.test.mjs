@@ -184,6 +184,44 @@ test("automatic scheme discovery skips a probe failure and checks later schemes"
   assert.equal((await withContainer(root, {}, {})).scheme, "Runner");
 });
 
+test("a failed preferred app probe cannot silently fall through to a hosted test scheme", async (t) => {
+  const root = await fixture(t, {
+    [schemeManagementPath("App.xcodeproj")]: schemeManagement({ App: true, AppTests: true }),
+  });
+  const calls = await xcodebuildFixture(t, root, {
+    list: { project: { schemes: ["App", "AppTests"] } },
+    App: { code: 74, raw: "xcodebuild: error: unavailable\n" },
+    AppTests: [applicationSettings("App")],
+  });
+  await assert.rejects(withContainer(root, {}, {}), /Could not verify preferred scheme App:.*exited 74/);
+  assert.deepEqual(probedSchemes(await calls()), ["App"]);
+  assert.equal((await withContainer(root, {}, { scheme: "AppTests" })).scheme, "AppTests");
+});
+
+test("a test scheme that reports only its host in build settings is still excluded", async (t) => {
+  const root = await fixture(t, {
+    [schemeManagementPath("App.xcodeproj")]: schemeManagement({ Run: true, AppTests: true }),
+    "App.xcodeproj/xcshareddata/xcschemes/AppTests.xcscheme": appScheme("App",
+      '<BuildAction><BuildableReference BuildableName="AppTests.xctest" BlueprintName="AppTests" /></BuildAction>'),
+  });
+  await xcodebuildFixture(t, root, {
+    list: { project: { schemes: ["Run", "AppTests"] } },
+    Run: [applicationSettings("App")], AppTests: [applicationSettings("App")],
+  });
+  assert.equal((await withContainer(root, {}, {})).scheme, "Run");
+});
+
+test("a deleted project-name scheme recorded as shown does not block the app", async (t) => {
+  const root = await fixture(t, {
+    [schemeManagementPath("App.xcodeproj")]: schemeManagement({ App: true, Run: true }),
+  });
+  const calls = await xcodebuildFixture(t, root, {
+    list: { project: { schemes: ["Run"] } }, Run: [applicationSettings("App")],
+  });
+  assert.equal((await withContainer(root, {}, {})).scheme, "Run");
+  assert.deepEqual(probedSchemes(await calls()), ["Run"]);
+});
+
 test("a pure Swift package requires a host iOS app but a host may use SPM", async (t) => {
   const root = await fixture(t, { "Package.swift": "// swift-tools-version: 6.0", "Sources/Kit": null });
   await assert.rejects(withContainer(join(root, "Sources/Kit"), {}, { scheme: "Kit" }), /Package\.swift.*requires.*host iOS app/i);
@@ -254,7 +292,7 @@ test("a shown owning-project-name iOS app wins before probing other shown worksp
     "Apps/ZeppDevice.xcodeproj/xcshareddata/xcschemes/ZeppDevice.xcscheme": appScheme("ZeppDevice"),
   });
   const calls = await xcodebuildFixture(t, root, {
-    list: { workspace: { schemes: [...otherApps, "ZeppDevice"] } },
+    list: { workspace: { schemes: otherApps } },
     ...Object.fromEntries(otherApps.map((name) => [name, [applicationSettings(name)]])),
     ZeppDevice: [applicationSettings("ZeppDevice")],
   });

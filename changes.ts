@@ -15,6 +15,8 @@ import { fileURLToPath } from "node:url";
 import { prepareLogDirectory, runCommand } from "./exec.ts";
 import { missingPodsProject, swiftPMInputs } from "./project.ts";
 
+import { BUILD_RECEIPT_NAME } from "./build-cache.ts";
+
 const SOURCE_EXTENSIONS = new Set([
   ".swift", ".h", ".m", ".mm", ".c", ".cc", ".cpp", ".metal",
   ".storyboard", ".xib", ".strings", ".stringsdict", ".plist", ".json",
@@ -94,7 +96,7 @@ function isRelevant(path: string): boolean {
   // Agent state is not app source: a session file or skill under a config dir
   // must not trigger a device build.
   if (AGENT_STATE_DIRS.some((dir) => normalized.includes(`/${dir}/`))) return false;
-  if (path.split("/").some(segment => segment === ".xcodebug-build-cache" || PRODUCT_DIRECTORY.test(segment))) return false;
+  if (path.split("/").some(segment => segment === ".xcodebug-build-cache" || PRODUCT_DIRECTORY.test(segment) || BUILD_RECEIPT_NAME.test(segment))) return false;
   // Anything else git reports can feed the build: a Podfile.rb, an .xcconfig,
   // an image dropped into a folder the project takes whole. A build that is
   // reused must not be older than its inputs, so the list is of what is known
@@ -244,6 +246,7 @@ export async function directorySignature(root: string, kind: "product" | "source
           if (!skip) pending.push(path);
           continue;
         }
+        if (kind !== "product" && BUILD_RECEIPT_NAME.test(entry.name)) continue;
         if (kind === "package" && entry.isSymbolicLink()) {
           let target: string;
           try {
@@ -312,6 +315,8 @@ async function readGitStatus(repoRoot: string): Promise<{ ok: boolean; records: 
       ...AGENT_STATE_DIRS.flatMap((dir) => [`:!${dir}`, `:!*/${dir}`]),
       ":(glob,exclude)**/.xcodebug-build-cache/**",
       ":(glob,exclude)**/.xcodebug-products-" + "[a-zA-Z0-9]".repeat(6) + "/**",
+      ":(glob,exclude)**/.xcodebug-build-" + "[a-f0-9]".repeat(64) + ".json",
+      ":(glob,exclude)**/.xcodebug-build-" + "[a-f0-9]".repeat(64) + ".json.*.tmp",
     ],
     { cwd: repoRoot, timeoutMs: 60_000, maxBytes: 8_000_000 },
   );

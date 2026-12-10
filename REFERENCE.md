@@ -7,15 +7,15 @@ examples of running a test and reading its logs, see the [practical guide](GUIDE
 
 The terminal command `xcodebug` builds and installs from the current iOS project
 directory on macOS. It requires Bun on `PATH` and a physical device connected over
-USB. Install with `npm install -g xcodebug@1.2.9` or, from a source checkout,
+USB. Install with `npm install -g xcodebug@latest` or, from a source checkout,
 `npm install -g .`. The command uses `.xcodebug.json` defaults and the same target
-discovery as the agent's build action. Each invocation runs a build and installs
-its product on the device selected for that build.
+discovery as the agent's build action. It checks the inputs, reuses a verified
+saved product or builds when needed, then installs on the selected device.
 
-Each invocation saves its finished `.app` in a private directory under the log
-directory before installing it. Subsequent builds can reuse Xcode intermediates
-while the install reads its own saved product. Concurrent installs of the same
-bundle on one device can still replace each other on the device.
+Each completed build saves its `.app` in a private directory before installation.
+New sessions can reuse a matching saved App after checking the source, target,
+device, toolchain and product. Subsequent builds can reuse Xcode intermediates.
+Concurrent installs of the same bundle can still replace each other on the device.
 
 | Option | Effect |
 |---|---|
@@ -501,10 +501,10 @@ prepare the workspace again. During upgrades, the directory lock coordinates wit
 older clients while their host is alive. Finish active runs and restart old
 clients before relying on crash recovery across clients.
 
-4. **No change** since this session last built the same scheme, configuration
-   and device reuses that build, for `launch` as well as `build`, instead of
-   rebuilding for minutes. The app is still installed and launched. Pass
-   `force=true` to rebuild. "No change" means all of:
+4. **No change** since the last verified build of the same scheme, configuration,
+   build arguments and device reuses the saved App, including in a new session.
+   Private receipts also check the Xcode toolchain. The App is still installed
+   and launched. Pass `force=true` to rebuild. "No change" means all of:
    - the same committed code and the same uncommitted changes. A commit, pull or
      checkout rebuilds even though `git status` is clean again; `git add` alone
      does not;
@@ -858,8 +858,8 @@ session.
   the latest recognized Xcode activity, reported task lines and operation time,
   then shows when xcodebug is locating the App product. The widget above the
   editor opens when a live capture has App logs. The Claude Code
-  [live display Mod](README.md#claude-code-live-display) shows progress below
-  the prompt and opens its band above the prompt when App logs are available.
+  [live display Mod](README.md#claude-code-live-display) shows one progress row
+  above the prompt, then switches to live App logs when they are available.
   Codex can enable the [experimental status line](README.md#codex-live-display-experimental).
 - Native pushed log batches are **hidden from the transcript** (`display: false`)
   but delivered to the model, subject to the per-batch limit. MCP does not push

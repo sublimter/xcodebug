@@ -4,7 +4,7 @@ import { lstat, lutimes, mkdtemp, open, readdir, realpath, rename, rm, rmdir, st
 import { homedir, type as osType } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { prepareLogDirectory, runCommand, withCommandLock } from "./exec.ts";
+import { asRecord, asString, prepareLogDirectory, runCommand, withCommandLock } from "./exec.ts";
 
 const CACHE_BUDGET = 20 * 1024 ** 3;
 
@@ -191,6 +191,56 @@ export async function withBuildCache<T>(directory: string, signal: AbortSignal |
     }
   }, { onWait });
 }
+
+export interface CachedBuild {
+  fingerprint: string; appPath: string; product: string; logFile: string;
+  gitHead?: string; bundleId?: string; executable?: string;
+}
+
+export interface BuildReceipt { build?: CachedBuild; toolchain?: string }
+export const BUILD_RECEIPT_NAME = /^\.xcodebug-build-[a-f\d]{64}\.json(?:\.[a-f\d-]{36}\.tmp)?$/;
+
+function receiptAddress(logDir: string, key: string) {
+  const digest = createHash("sha256").update(key).digest("hex");
+  return { digest, path: join(logDir, `.xcodebug-build-${digest}.json`) };
+}
+
+/** Undefined means no receipt; an empty receipt prevents recovery of an invalidated older build. */
+export async function readBuildReceipt(logDir: string, key: string): Promise<BuildReceipt | undefined> {
+  const { path, digest } = receiptAddress(logDir, key);
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || (info.mode & 0o077) !== 0 || info.size > 64 * 1024 ||
+          (process.getuid && info.uid !== process.getuid())) return {};
+      const value = asRecord(JSON.parse(await file.readFile("utf8")));
+      const build = asRecord(value.build);
+      const fingerprint = asString(build.fingerprint), appPath = asString(build.appPath);
+      const product = asString(build.product), logFile = asString(build.logFile), toolchain = asString(value.toolchain);
+      if (value.version !== 1 || value.key !== digest || !fingerprint || !appPath || !product || !logFile || !toolchain) return {};
+      return { toolchain, build: { fingerprint, appPath, product, logFile,
+        gitHead: asString(build.gitHead), bundleId: asString(build.bundleId) || undefined,
+        executable: asString(build.executable) || undefined } };
+    } finally { await file.close(); }
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
+    if (error instanceof SyntaxError || ["ELOOP", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) return {};
+    throw error;
+  }
+}
+
+/** Omit build to invalidate a prior receipt before starting another build. */
+export async function writeBuildReceipt(logDir: string, key: string, build?: CachedBuild, toolchain?: string): Promise<void> {
+  await prepareLogDirectory(logDir);
+  const { path, digest } = receiptAddress(logDir, key);
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify({ version: 1, key: digest, build, toolchain }), { mode: 0o600, flag: "wx" });
+    await rename(temporary, path);
+  } finally { await rm(temporary, { force: true }); }
+}
+
 
 export interface PodWorkspace {
   directory: string;
