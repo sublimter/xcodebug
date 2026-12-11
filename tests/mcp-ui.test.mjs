@@ -8,11 +8,12 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { platformPreload } from "./platform-host.mjs";
 
-// Exercise the real stdio adapter and real child pipes; only device CLIs are fake.
+// Exercise real stdio and child pipes; device CLIs are fake and feedback cannot leave the fixture.
 test("UI snapshots show operation phases and resume live capture between actions", { timeout: 30_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "xcodebug-ui-test-"));
   const bin = join(root, "bin");
   await mkdir(bin);
+  await writeFile(join(bin, "gh"), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "gh fixture"; exit 0; fi\nprintf "Unexpected GitHub operation in UI fixture\\n" >&2\nexit 64\n', { mode: 0o755 });
   const device = { identifier: "test-device", properties: {
     hardware: { udid: "test-udid", reality: "physical" },
     connection: { state: "connected", transportType: "wired" }, state: { name: "Test" },
@@ -175,6 +176,41 @@ done
     }
     await assert.rejects(access(join(root, "build-started")), { code: "ENOENT" });
     await assert.rejects(access(join(root, "install-started")), { code: "ENOENT" });
+  });
+  await t.test("native command text preserves shell quoting and the explicitly selected directory", async () => {
+    const cwd = join(root, "native command project");
+    await mkdir(cwd);
+    const result = await request("tools/call", { name: "xcodebug_command", arguments: {
+      args: `status cwd='${cwd}' timeoutSeconds=2 command="pwd > command-cwd; printf '%s\\n' 'two words'"`, cwd: root,
+    } });
+    assert.ok(!result.isError, result.content[0].text);
+    assert.equal(result.structuredContent.action, "status");
+    assert.equal(result.structuredContent.exitCode, 0);
+    assert.match(result.structuredContent.text, /two words/);
+    assert.equal((await readFile(join(cwd, "command-cwd"), "utf8")).trim(), await realpath(cwd));
+  });
+  await t.test("native command JSON uses MCP nullable defaults without accepting invalid input", async () => {
+    const result = await request("tools/call", { name: "xcodebug_command", arguments: {
+      args: JSON.stringify({ action: "status", cwd: null, timeoutSeconds: null, command: "printf 'json-command-complete\\n'" }), cwd: root,
+    } });
+    assert.ok(!result.isError, result.content[0].text);
+    assert.match(result.structuredContent.text, /json-command-complete/);
+    for (const args of ["[]", "{", 'status context=0 command="touch forbidden-native"', "status typo=null", 'feedback title="Invalid command" command="touch forbidden-native"']) {
+      const rejected = await request("tools/call", { name: "xcodebug_command", arguments: { args, cwd: root } });
+      assert.equal(rejected.isError, true, args);
+      assert.match(rejected.content[0].text, /invalid arguments \(no action started\)/);
+    }
+    await assert.rejects(access(join(root, "forbidden-native")), { code: "ENOENT" });
+  });
+  await t.test("empty native command text attempts launch instead of querying status", async () => {
+    const config = join(root, ".xcodebug.json");
+    await writeFile(config, "{");
+    try {
+      const result = await request("tools/call", { name: "xcodebug_command", arguments: { args: "", cwd: root } });
+      assert.equal(result.isError, true);
+      assert.equal(result.structuredContent.action, "launch");
+      assert.match(result.structuredContent.text, /config|JSON/i);
+    } finally { await rm(config); }
   });
   await t.test("MCP rejects missing and non-directory cwd before discovering parent config", async () => {
     const config = join(root, ".xcodebug.json");
@@ -703,6 +739,31 @@ if (hold) {
   await request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "stop-test", version: "1" } });
   return { root, bin, child, replies, exited, request, action, alive, assertStopped };
 };
+
+test("native textual stop cancels both native and structured admitted work and settles children", { timeout: 30_000 }, async t => {
+  const { root, bin, action, request, alive, assertStopped } = await stopFixture(t);
+  const native = args => request("tools/call", { name: "xcodebug_command", arguments: { args, cwd: root } });
+  const running = native(`await command="'${join(bin, "long-command")}'"`);
+  const pids = await Promise.all([fixturePid(root, "command"), fixturePid(root, "command-child")]);
+  const invalid = await native('stop context=0 command="touch forbidden-native-stop"');
+  assert.equal(invalid.isError, true);
+  assert.ok(pids.every(alive), "invalid native stop must not interrupt owned children");
+  await assert.rejects(access(join(root, "forbidden-native-stop")), { code: "ENOENT" });
+  const scoped = await native('stop captureId=""');
+  assert.equal(scoped.isError, true);
+  const queued = action({ action: "await", command: `'${join(bin, "queued-command")}'` });
+  await request("tools/call", { name: "xcodebug_ui", arguments: {} });
+  const stopped = await native('{"action":"stop","captureId":null,"command":null}');
+  assert.ok(!stopped.isError, stopped.content[0].text);
+  assert.match(stopped.content[0].text, /cancel/i);
+  assert.equal((await running).isError, true);
+  assert.equal((await queued).isError, true);
+  await assertStopped(pids);
+  await assert.rejects(access(join(root, "queued.pid")), { code: "ENOENT" });
+  const next = await native('await command="printf usable-after-native-stop"');
+  assert.ok(!next.isError, next.content[0].text);
+  assert.match(next.structuredContent.text, /usable-after-native-stop/);
+});
 
 for (const operation of ["command", "build"]) {
   test(`bare stop interrupts a no-capture ${operation} and cancels admitted queued work`, { timeout: 30_000 }, async t => {

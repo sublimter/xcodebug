@@ -5,7 +5,7 @@
 Follow the [installation guide](README.md) for your client. The
 [reference](REFERENCE.md) covers settings and actions.
 
-Examples below use pi/omp's `/xcodebug` syntax and `xcodebug action=...`
+Examples below use `/xcodebug` syntax (pi/omp and the interactive Claude Mod) and `xcodebug action=...`
 tool-call notation. Use the same action and arguments with the agent entry point
 for [pi/omp](#piomp-extension), [Claude Code](#claude-code), or [Codex](#codex).
 A bare in-session invocation launches the app. Use `status` to inspect an existing
@@ -72,8 +72,9 @@ for workspace overrides, fallback behavior and probe limits.
 /xcodebug feedback title="Log read timed out" body="Steps and actual error"
 ```
 
-Native command text uses `action key=value ...`. JSON parameter objects are for
-structured tool/MCP calls, not stringified native slash-command text.
+Native command text uses `action key=value ...`. The Claude Mod also accepts a
+JSON parameter object. In pi/omp, pass JSON objects as structured tool arguments,
+not stringified native slash-command text.
 
 **Tool call** (for the model)
 

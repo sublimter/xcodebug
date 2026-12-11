@@ -65,6 +65,13 @@ an unsupported shell; its unusable command does not require project cwd lookup.
 
 ## MCP runtime and cancellation
 
+The `xcodebug` tool accepts structured parameters. The Claude Mod uses
+`xcodebug_command` for slash-command text; that adapter shares the same parser,
+validation, execution queue and captures. Its `args` is the text after the command
+name (empty means launch); the Mod supplies the invoking session's directory as `cwd`.
+An explicit `cwd` in the text or JSON object overrides that default.
+`xcodebug_ui` remains the read-only live display tool. No separate service is needed.
+
 Cancelling an MCP request aborts that request. On SIGINT, SIGTERM, or detected
 stdout loss, the server stops accepting work, cancels admitted requests, and
 starts cleanup. Stdin EOF alone drains admitted requests and sends their replies
@@ -139,9 +146,16 @@ to MCP arguments: `logs grep="Weather Sync" limit=100`
 becomes `{"action":"logs","grep":"Weather Sync","limit":100}`. The skill keeps
 quoted strings, numeric and boolean parameters, and JSON arrays/objects in their
 tool-schema types. Add `captureId=...` to read or stop a specific capture.
-Native registered slash-command text uses `action key=value ...` syntax.
-JSON parameter objects belong to structured tool/MCP calls, not stringified
+Native registered slash-command text uses `action key=value ...` syntax. The
+Claude Mod also accepts JSON parameter objects, including nullable MCP options.
+In pi/omp, JSON parameter objects belong to structured tool calls, not stringified
 native command text.
+
+In an interactive Claude terminal, the Mod serves explicit commands directly
+and keeps progress visible through background handoff. It queues result analysis
+only after a short successful action has finished; errors and cleanup results
+are displayed without a model turn. Background task completion is handled by
+Claude. Model-driven requests and headless sessions still use the skill below.
 
 The skill is a model instruction, not a direct RPC command: the model makes the
 tool call and the client's permission rules still apply. It should execute the

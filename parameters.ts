@@ -121,11 +121,11 @@ function unquote(value: string): string {
   return value;
 }
 
-function argument(key: string, raw: string): unknown {
-  if (!Object.hasOwn(parameters.properties, key)) invalid(`unknown parameter "${key.slice(0, 120)}"`);
+function argument(key: string, raw: string, properties: Record<string, unknown>): unknown {
+  if (!Object.hasOwn(properties, key)) invalid(`unknown parameter "${key.slice(0, 120)}"`);
   const value = unquote(raw);
   if (key === "command" && value === raw) invalid('command must be quoted, e.g. command="cd /repo && npm test"');
-  const spec = parameters.properties[key as keyof ToolParams];
+  const spec = properties[key] as Record<string, unknown>;
   if ("type" in spec) {
     if (spec.type === "number" || spec.type === "integer") return value.trim() ? Number(value) : NaN;
     if (spec.type === "boolean") return value === "true" ? true : value === "false" ? false : value;
@@ -137,19 +137,20 @@ function argument(key: string, raw: string): unknown {
 }
 
 // Share flag-value boundaries so values cannot select an action or feedback mode.
-function optionEnd(parts: readonly string[], index: number): number {
+function optionEnd(parts: readonly string[], index: number, properties: Record<string, unknown>): number {
   const token = parts[index]!;
   if (!token.startsWith("--") || token.indexOf("=") > 2) return index;
   const key = token.slice(2);
-  if (!Object.hasOwn(parameters.properties, key)) return index;
+  if (!Object.hasOwn(properties, key)) return index;
   const next = parts[index + 1];
   if (next === undefined || next.startsWith("--")) return index;
-  const spec = parameters.properties[key as keyof ToolParams];
+  const spec = properties[key] as Record<string, unknown>;
   if ("type" in spec && spec.type === "boolean" && next !== "true" && next !== "false") return index;
   return index + 1;
 }
 
-export function parseCommandArgs(raw: string): ToolParams {
+// Syntax only: callers validate before starting an action.
+export function parseCommandText(raw: string, properties: Record<string, unknown> = parameters.properties): Record<string, unknown> {
   const args: Record<string, unknown> = Object.create(null);
   const words: string[] = [];
   const parts = tokens(raw);
@@ -162,12 +163,12 @@ export function parseCommandArgs(raw: string): ToolParams {
     const body = isFlag ? token.slice(2) : token;
     const eq = body.indexOf("=");
     const key = eq > 0 ? body.slice(0, eq) : body;
-    i = optionEnd(parts, i);
+    i = optionEnd(parts, i, properties);
     let action: unknown;
     if (eq > 0 || isFlag) {
       if (key === "action") {
         if (eq <= 0 && i === start) invalid("--action needs a value");
-        action = argument("action", eq > 0 ? body.slice(eq + 1) : parts[i]!);
+        action = argument("action", eq > 0 ? body.slice(eq + 1) : parts[i]!, properties);
       } else if (key === "title" || key === "body" || key === "timeoutSeconds") feedbackParameters = true;
     } else {
       const word = unquote(token);
@@ -196,16 +197,16 @@ export function parseCommandArgs(raw: string): ToolParams {
     const isFlag = token.startsWith("--");
     const body = isFlag ? token.slice(2) : token;
     const eq = body.indexOf("=");
-    i = optionEnd(parts, i);
+    i = optionEnd(parts, i, properties);
     if (eq > 0) {
       const key = body.slice(0, eq);
       if (key === "action") continue;
-      args[key] = argument(key, body.slice(eq + 1));
+      args[key] = argument(key, body.slice(eq + 1), properties);
     } else if (isFlag) {
       if (body === "action") continue;
-      if (!Object.hasOwn(parameters.properties, body)) invalid(`unknown parameter "${body.slice(0, 120)}"`);
-      const spec = parameters.properties[body as keyof ToolParams];
-      if (i > start) args[body] = argument(body, parts[i]!);
+      if (!Object.hasOwn(properties, body)) invalid(`unknown parameter "${body.slice(0, 120)}"`);
+      const spec = properties[body] as Record<string, unknown>;
+      if (i > start) args[body] = argument(body, parts[i]!, properties);
       else if ("type" in spec && spec.type === "boolean") args[body] = true;
       else invalid(`--${body} needs a value`);
     } else words.push(unquote(token));
@@ -215,5 +216,9 @@ export function parseCommandArgs(raw: string): ToolParams {
     if (args.action === "feedback") invalid("use either a feedback description or title=, not both");
     args.goal = words.join(" ");
   }
-  return validateParameters(args);
+  return args;
+}
+
+export function parseCommandArgs(raw: string): ToolParams {
+  return validateParameters(parseCommandText(raw));
 }

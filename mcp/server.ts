@@ -23,7 +23,7 @@ import { realpath, stat } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { invalid, validateParameters } from "../parameters.ts";
+import { invalid, parseCommandText, validateParameters } from "../parameters.ts";
 import { asRecord, asString, runCommand, settlesWithin, withCommandSignal } from "../exec.ts";
 import { runtimeVersion } from "../version.ts";
 import { availabilityError, shellUnavailable } from "../platform.ts";
@@ -261,6 +261,7 @@ function makeCtx(cwd: string, progressToken: unknown): { ctx: ExtensionContextLi
 const inputSchema = JSON.parse(JSON.stringify(tool.parameters)) as Record<string, unknown>;
 const { properties } = inputSchema as { properties: Record<string, unknown> };
 properties.cwd = { type: "string", description: "Absolute path to an existing project directory. Required for Codex Marketplace project actions except restart, which uses the last launch directory." };
+const commandProperties = { ...properties };
 // Strict tool clients need a value for each optional field; null means omitted.
 const requiredFields = new Set(inputSchema.required as string[]);
 const nullableFields = new Set<string>();
@@ -277,6 +278,53 @@ for (const name in properties) {
 }
 
 const CWD_FREE_ACTIONS = { devices: true, logs: true, wait: true, history: true, export: true, status: true, stop: true, feedback: true };
+
+// The Mod cannot import this parser's runtime dependencies into its sandbox.
+const commandTool = {
+  name: "xcodebug_command",
+  description: "Execute explicit xcodebug command text for the Claude Mod on this same server. Agents should use the structured xcodebug tool instead.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      args: { type: "string", description: "Slash-command arguments; empty text launches. Accepts action/key=value syntax or a JSON parameter object." },
+      cwd: { anyOf: [{ type: "string" }, { type: "null" }], description: "Absolute project directory; an explicit cwd in the command overrides this default." },
+    },
+    required: ["args"],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: { action: { type: "string" }, text: { type: "string" }, goal: { type: "string" } },
+    required: ["action", "text"],
+  },
+};
+
+function commandInput(input: unknown): Record<string, unknown> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) invalid("command arguments must be an object");
+  const options = asRecord(input);
+  if (Object.keys(options).some(key => key !== "args" && key !== "cwd")) invalid("command accepts only args and cwd");
+  if (typeof options.args !== "string") invalid("command args must be a string");
+  if (options.cwd != null && typeof options.cwd !== "string") invalid("cwd must be an absolute project directory path.");
+  const raw = options.args.trim();
+  let args: Record<string, unknown>;
+  if (raw.startsWith("{") || raw.startsWith("[")) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { invalid("command needs a valid JSON parameter object"); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) invalid("arguments must be an object");
+    args = parsed as Record<string, unknown>;
+  } else args = parseCommandText(raw, commandProperties);
+  const cwd = args.cwd ?? options.cwd;
+  delete args.cwd;
+  for (const key in args) {
+    if (Object.hasOwn(args, key) && args[key] === null && nullableFields.has(key)) delete args[key];
+  }
+  validateParameters(args);
+  if (cwd != null) {
+    if (typeof cwd !== "string" || !isAbsolute(cwd)) invalid("cwd must be an absolute project directory path.");
+    args.cwd = cwd;
+  }
+  return args;
+}
 
 function reply(id: unknown, result: unknown): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
@@ -424,7 +472,7 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
     return;
   }
   if (method === "tools/list") {
-    reply(id, { tools: [{ name: "xcodebug", description: tool.description, inputSchema }, uiTool] });
+    reply(id, { tools: [{ name: "xcodebug", description: tool.description, inputSchema }, commandTool, uiTool] });
     return;
   }
   if (method === "resources/list") {
@@ -441,7 +489,7 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
       arguments?: unknown;
       _meta?: { progressToken?: unknown };
     };
-    if (params.name !== "xcodebug") {
+    if (params.name !== "xcodebug" && params.name !== commandTool.name) {
       replyError(id, -32602, `Unknown tool "${params.name ?? ""}"`);
       return;
     }
@@ -458,11 +506,12 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
         verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
         historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
         buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = details;
+      const goal = params.name === commandTool.name ? asRecord(params.arguments).goal : undefined;
       replyTool(id, result, availability ?? {
         action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
         verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
         historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
-        buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded,
+        buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, goal,
       });
     } catch (error) {
       reply(id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
@@ -578,14 +627,26 @@ input.on("line", (line) => {
     inflight.get(requestId)?.abort();
     return;
   }
+  const params = asRecord(message.params);
+  const commandCall = message.method === "tools/call" && params.name === commandTool.name;
+  if (commandCall) {
+    if (message.id === undefined) return;
+    // Parse before admission: textual stop must bypass the same execution queue.
+    try { params.arguments = commandInput(params.arguments); } catch (error) {
+      reply(message.id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
+      return;
+    }
+  }
+  const actionTool = params.name === "xcodebug" || params.name === commandTool.name;
   const controller = message.method === "tools/call" && message.id !== undefined
     ? new AbortController() : undefined;
   if (controller) inflight.set(message.id, controller);
-  const params = asRecord(message.params);
-  if (message.method === "tools/call" && params.name === "xcodebug") {
+  if (message.method === "tools/call" && actionTool) {
     const args = asRecord(params.arguments);
-    for (const key in args) {
-      if (Object.hasOwn(args, key) && args[key] === null && nullableFields.has(key)) delete args[key];
+    if (!commandCall) {
+      for (const key in args) {
+        if (Object.hasOwn(args, key) && args[key] === null && nullableFields.has(key)) delete args[key];
+      }
     }
     const unavailable = availabilityError(typeof args.action === "string" ? args.action : "",
       typeof args.command === "string" ? args.command : undefined);
@@ -603,9 +664,9 @@ input.on("line", (line) => {
       return;
     }
   }
-  const stop = controller && params?.name === "xcodebug" && asRecord(params.arguments)?.action === "stop";
+  const stop = controller && actionTool && asRecord(params.arguments)?.action === "stop";
   const stopBoundary = stop ? { controllers: [...pendingActions], settled: queue } : undefined;
-  if (controller && params.name === "xcodebug" && (!stop || asRecord(params.arguments).command !== undefined)) {
+  if (controller && actionTool && (!stop || asRecord(params.arguments).command !== undefined)) {
     pendingActions.add(controller);
   }
   const run = async () => {

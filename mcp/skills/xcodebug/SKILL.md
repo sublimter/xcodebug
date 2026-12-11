@@ -25,6 +25,10 @@ Select the execution tool by exposed capability, not by client name:
 Native command dispatch is enforced by the host's registered command handler,
 not by these instructions. A shared skill may still be discovered through a
 user-level skills directory; these instructions do not disable that discovery.
+When a native command already owns this request, do not execute it again.
+For model-driven calls, use the structured `xcodebug` tool, not `xcodebug_command`
+(the Claude Mod's command-text adapter). Interactive Mod commands can bypass this
+skill; natural-language requests and headless sessions still use it.
 
 ## Dispatch the request
 

@@ -22,7 +22,7 @@ the app. `syslog` attaches to an already-running process instead.
 | Client | Recommended installation | Entry point |
 |---|---|---|
 | [pi/omp extension](#piomp-extension) | Native package | `/xcodebug` |
-| [Claude Code](#claude-code) | Marketplace plugin | `/xcodebug:xcodebug` |
+| [Claude Code](#claude-code) | Marketplace plugin | `/xcodebug` |
 | [Codex](#codex) | Marketplace plugin | `xcodebug:xcodebug` in the `$` picker |
 | [Terminal](#standalone-cli) | npm package | `xcodebug` |
 
@@ -140,10 +140,10 @@ claude plugin marketplace add sublimter/xcodebug
 claude plugin install xcodebug@sublimter-xcodebug --scope user
 ```
 
-Open a new Claude session in the project and run `/xcodebug:xcodebug doctor`.
+Open a new Claude session in the project and run `/xcodebug doctor`.
 The plugin bundles the skill, MCP server, and live display Mod. Check `/plugin`
 for the enabled plugin. In `/mcp`, confirm `plugin:xcodebug:xcodebug` is
-connected. Verified with Claude Code 2.1.333.
+connected. Native commands require the Mod command API; otherwise use the skill.
 
 ### Claude Code live display
 
@@ -153,8 +153,24 @@ later in an interactive terminal. For an existing manual setup, see
 
 #### Use and expected display
 
-In your project session, run `/xcodebug:xcodebug launch scheme=MyApp` for
-Marketplace, or `/xcodebug launch scheme=MyApp` for manual setup.
+In your project session, run `/xcodebug launch scheme=MyApp`. The Marketplace
+spelling `/xcodebug:xcodebug` is also supported.
+
+In an interactive terminal with the Mod command API, explicit slash commands
+run directly on the existing MCP connection, without a model turn while the
+operation is pending. The Mod keeps showing progress if Claude moves the call
+to the background; it does not print the handoff notice as a completed result.
+Once a short action completes successfully, its result is shown and one analysis
+turn is queued. Errors and `stop`/`terminate` results are shown directly. Claude
+delivers background tasks' final results through its normal task notifications.
+`/xcodebug stop` runs immediately, even while another model turn is in progress.
+
+Natural-language requests, non-interactive `claude -p` sessions and clients
+without the Mod command API still use the skill. Their normal MCP background
+messages are unchanged. If the native command reports an unknown
+`xcodebug_command` tool, update/restart the existing server and Claude Code;
+the Mod never starts a replacement server. Backend and client timeouts are
+unchanged by this command route.
 
 The Mod shows the current phase and elapsed time in one row above the prompt
 during build, install and launch. Once capture starts, that row shows capture
@@ -165,8 +181,9 @@ Bridge reconnect diagnostics remain available through `logs`.
 The band refreshes once a second between and during turns, then clears when no
 operation or capture is running. When the Mod starts, it checks the current
 MCP connection once and resumes polling if there is active work. A new Claude
-session does not inherit an old server's captures. Read-only and cleanup
-actions do not start polling unless they carry a `command`. Build progress shows
+session does not inherit an old server's captures. Read-only and cleanup model
+tool calls do not start polling unless they carry a `command`. A native command
+checks the display once and keeps polling only while work remains. Build progress shows
 the selected scheme and observed Xcode activity. Use `logs` or `wait` to give
 the model log evidence.
 
@@ -181,8 +198,9 @@ display asks the server again, as does a file that is missing or stops
 changing; with an older server that names no file the Mod calls the tool on
 every read. After three failed reads in a row it
 stops and clears the band until the next such call. Reading does not change the
-active capture or log cursors, and request progress still stops when its
-originating call returns. No second server is started. The Mod leaves an
+active capture or log cursors. Request progress ends when the backend request
+settles, not when the client returns a background acceptance. No second server
+is started. The Mod leaves an
 existing statusLine alone;
 Codex does not load this Claude-only Mod.
 
@@ -194,15 +212,17 @@ Codex does not load this Claude-only Mod.
 2. In `/mcp`, check `plugin:xcodebug:xcodebug` for Marketplace or `xcodebug` for
    manual setup. If the manual server lacks `xcodebug_ui`, inspect its path with
    `claude mcp get xcodebug`; the adapter may be out of date.
-3. Run `/xcodebug:xcodebug status` for Marketplace or `/xcodebug status` for
-   manual setup in that session. The band opens when there are App logs to show.
+3. Run `/xcodebug status` in that session. The band opens when there are App logs
+   to show. If the Mod command API is unavailable, use the Marketplace skill's
+   `/xcodebug:xcodebug status`, or the linked `/xcodebug` skill for manual setup.
 4. After updating the plugin, server, or Mod, restart Claude Code. Reloading
    the plugin files does not restart an existing MCP server. `claude -p`
    sessions do not draw the band.
 
-For manual setup, `claude plugin disable xcodebug-live@skills-dir` disables
-only the band after reopening Claude Code. Disabling the Marketplace plugin
-also disables its bundled skill and MCP server.
+For manual setup, `claude plugin disable xcodebug-live@skills-dir` disables the
+native commands and band after reopening Claude Code; the manual skill and MCP
+registration remain. Disabling the Marketplace plugin also disables its bundled
+skill and MCP server.
 
 ## Codex
 

@@ -154,3 +154,8 @@ test("native IR constructors project typed arguments and strict validation to JS
       assert.throws(() => validateParameters({ action: "launch", context: 0 }), /context requires action=logs with grep/);
     `], { stdio: "pipe" });
 });
+
+test("native slash commands still reject the MCP-only working directory", () => {
+  assert.throws(() => parseCommandArgs("launch cwd=/tmp"), /unknown parameter.*cwd/);
+  assert.throws(() => parseCommandArgs("launch context=0"), /context requires action=logs/);
+});
