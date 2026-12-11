@@ -244,6 +244,7 @@ case " $* " in
       /bin/rm "$root/edit-during-build"
       echo "// edited while the build ran" >> "$root/repo/A.swift"
     fi
+    if [ -f "$root/switch-during-build" ]; then /bin/mv "$root/switch-during-build" "$root/toolchain-version"; fi
     /bin/mkdir -p "$build_output"
     if [ "$build_output" != "$root/out" ]; then /bin/cp -R "$root/out/Probe.app" "$build_output/"; fi
     /bin/date > "$build_output/Probe.app/Probe"
@@ -408,6 +409,71 @@ test("new CLI processes reuse verified products but reject changed toolchains, p
   assert.equal(await s.count("builds"), 5);
 });
 
+test("a failed rebuild in another session invalidates a saved App even during a reuse check", { timeout: 30_000 }, async t => {
+  const s = await session(t);
+  const first = await s.ok({ action: "launch", ...s.built });
+  await s.ok({ action: "stop" });
+  assert.equal((await s.ok({ action: "build", ...s.built })).details.skipped, true);
+
+  let other, shutdown;
+  xcodebug({ cwd: s.repo, registerTool(value) { other = value; }, registerCommand() {}, sendMessage() {},
+    on(name, fn) { if (name === "session_shutdown") shutdown = fn; } });
+  let armed = true;
+  const original = fs.promises.readdir;
+  const hook = t.mock.method(fs.promises, "readdir", async (path, ...args) => {
+    if (armed && path === first.details.target.appPath) {
+      armed = false;
+      const failed = await other.execute("rebuild", { action: "build", ...s.built, force: true }, undefined, undefined, s.context);
+      assert.equal(failed.isError, true);
+      assert.match(failed.content[0].text, /fixture build failed/);
+    }
+    return original(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await s.flag("fail-build");
+    assert.match(await s.text({ action: "changes", ...s.built }), /rebuild needed: yes/);
+    assert.equal(armed, false, "the forced rebuild ran during the first session's product check");
+    assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.buildState, "missing");
+    const failed = await s.call({ action: "launch", ...s.built });
+    assert.equal(failed.isError, true);
+    assert.match(failed.content[0].text, /fixture build failed/);
+    assert.equal(await s.count("installs"), 1);
+    await rm(join(s.root, "fail-build"));
+    const next = await s.ok({ action: "launch", ...s.built });
+    assert.notEqual(next.details.target.appPath, first.details.target.appPath);
+    assert.equal(await s.count("builds"), 4);
+    assert.equal(await s.count("installs"), 2);
+  } finally { hook.mock.restore(); syncBuiltinESMExports(); await shutdown(); }
+});
+
+test("one running client rebuilds after a toolchain switch and reuses the replacement", async t => {
+  const s = await session(t);
+  const first = await s.ok({ action: "build", ...s.built });
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.buildState, "reusable");
+  await s.flag("toolchain-version", "ChangedSDK");
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.buildState, "stale");
+  assert.match(await s.text({ action: "changes", ...s.built }), /rebuild needed: yes/);
+  const launch = await s.ok({ action: "launch", ...s.built });
+  assert.notEqual(launch.details.target.appPath, first.details.appPath);
+  assert.equal(await s.count("installs"), 1);
+  await s.ok({ action: "stop" });
+  assert.match(await s.text({ action: "changes", ...s.built }), /rebuild needed: no/);
+  assert.equal((await s.ok({ action: "build", ...s.built })).details.skipped, true);
+  assert.equal(await s.count("builds"), 2);
+});
+
+test("a toolchain switch during compilation leaves the completed App out of the reuse cache", async t => {
+  const s = await session(t);
+  await s.flag("switch-during-build", "NewXcode");
+  const first = await s.ok({ action: "build", ...s.built });
+  assert.match(first.content[0].text, /build was not cached because the Xcode toolchain changed/);
+  assert.equal((await s.ok({ action: "buildStatus", ...s.built })).details.buildState, "missing");
+  const next = await s.ok({ action: "build", ...s.built });
+  assert.notEqual(next.details.appPath, first.details.appPath);
+  assert.equal((await s.ok({ action: "build", ...s.built })).details.skipped, true);
+  assert.equal(await s.count("builds"), 2);
+});
 test("a fresh native runtime recovers a verified pre-receipt App without rebuilding", { timeout: 20_000 }, async t => {
   const s = await session(t);
   const first = await s.ok({ action: "launch", ...s.built });

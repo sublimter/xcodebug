@@ -8,7 +8,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 // `import type` is erased at compile time, so this specifier never reaches the
@@ -29,7 +29,7 @@ import { describeDevices, diagnoseDevices, installedAppPath, listDevices, lookup
 import { asRecord, asString, lastLines, prepareLogDirectory, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
 import { buildCacheDirectory, buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
 import { checkPodLockSync, describeChanges, detectChanges, directorySignature, hashString, runPodInstall, type ChangeReport } from "./changes.ts";
-import { readBuildReceipt, writeBuildReceipt, withPodWorkspace, type CachedBuild, type PodWorkspace } from "./build-cache.ts";
+import { readBuildReceipt, retainBuildReceipt, writeBuildReceipt, withPodWorkspace, type CachedBuild, type PodWorkspace } from "./build-cache.ts";
 import { clearArchives, pruneLogs } from "./archive.ts";
 import { exportDiagnostics } from "./diagnostic-export.ts";
 import { detectContainer, projectBuildArgs, readConfigDetails, selectContainer, withContainer, type ProjectConfig } from "./project.ts";
@@ -82,11 +82,6 @@ interface SessionState {
   endedCaptures: Set<string>;
   pushTimers: Map<string, ReturnType<typeof setInterval>>;
   pushCursors: Map<string, number>;
-  /**
-   * The latest verified build per target and device. Private receipts restore
-   * this map in a new session; the source and saved App are checked again.
-   */
-  builds: Map<string, CachedBuild>;
   lastPrunedAt?: number;
   /** console capture id -> parallel syslog capture id. */
   companions: Map<string, string>;
@@ -405,7 +400,6 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     launches: new Map(),
     pushTimers: new Map(),
     pushCursors: new Map(),
-    builds: new Map(),
     companions: new Map(),
     lastLineAt: new Map(),
     silenceNotified: new Set(),
@@ -1360,42 +1354,34 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     return { report, podInstall, notes, rescan, recheckPods: workspace ? recheckPods : undefined };
   };
 
-  let toolchain: Promise<{ signature: string; buildVersion?: string }> | undefined;
-  const buildToolchain = () => toolchain ??= runCommand("xcodebuild", ["-version"], {
-    timeoutMs: 15_000, maxBytes: 4096, workspaceLock: "hold",
-  }).then(result => {
-    if (result.code !== 0 || result.timedOut || result.truncated) throw new Error("Cannot verify the Xcode toolchain for build reuse.");
+  const buildToolchain = async (cwd: string) => {
+    const { DEVELOPER_DIR, TOOLCHAINS } = process.env;
+    const result = await runCommand("xcodebuild", ["-version"], { cwd, timeoutMs: 15_000, maxBytes: 4096, workspaceLock: "hold" });
     const version = result.stdout.trim();
-    return { signature: JSON.stringify([version, process.env.DEVELOPER_DIR ?? "", process.env.TOOLCHAINS ?? ""]),
+    if (result.code !== 0 || result.timedOut || result.truncated || !version) return undefined;
+    return { signature: JSON.stringify([version, DEVELOPER_DIR ?? "", TOOLCHAINS ?? ""]),
       buildVersion: /^Build version ([^\r\n]+)/m.exec(version)?.[1] };
-  }).catch(error => { toolchain = undefined; throw error; });
-
-  const persistBuild = async (store: { logDir: string; key: string }, build: CachedBuild): Promise<string | undefined> => {
-    try {
-      await writeBuildReceipt(store.logDir, store.key, build, (await buildToolchain()).signature);
-      const now = new Date();
-      await utimes(dirname(build.appPath), now, now);
-    } catch (error) {
-      return `Could not refresh the build receipt; a new session may rebuild: ${(error as Error).message}`;
-    }
   };
 
-  const restoreBuild = async (ctx: ExtensionContext, key: string, receiptKey: string, target: BuildTarget,
-    device: DeviceInfo, cache: string, report: ChangeReport): Promise<void> => {
-    if (state.builds.has(key) || report.unavailable) return;
-    const receipt = await readBuildReceipt(logDir(ctx), receiptKey);
-    const legacy = receipt === undefined ? savedBuildRuns(logDir(ctx)) : undefined;
+  type BuildStore = { logDir: string; key: string };
+  type BuildCandidate = { store: BuildStore; build: CachedBuild; toolchain: string; fromHistory?: boolean };
+  const restoreBuild = async (store: BuildStore, root: string, target: BuildTarget,
+    device: DeviceInfo, cache: string, report: ChangeReport): Promise<BuildCandidate | undefined> => {
+    const receipt = await readBuildReceipt(store.logDir, store.key);
+    const legacy = receipt === undefined ? savedBuildRuns(store.logDir) : undefined;
     if (!receipt?.build && !legacy?.length) return;
-    const logRoot = await realpath(logDir(ctx));
+    const logRoot = await realpath(store.logDir);
     const ownedApp = (path: string) => dirname(dirname(path)) === logRoot && path.endsWith(".app") &&
       /^\.xcodebug-products-[a-zA-Z0-9]{6}$/.test(basename(dirname(path)));
     if (receipt !== undefined) {
-      if (receipt.build && ownedApp(receipt.build.appPath) && receipt.toolchain === (await buildToolchain()).signature) {
-        state.builds.set(key, receipt.build);
+      if (receipt.build && receipt.toolchain && ownedApp(receipt.build.appPath)) {
+        return { store, build: receipt.build, toolchain: receipt.toolchain };
       }
       return;
     }
-    if (process.env.TOOLCHAINS) return;
+    if (report.unavailable || process.env.TOOLCHAINS) return;
+    const toolchain = await buildToolchain(root);
+    if (!toolchain?.buildVersion) return;
     let buffer: Buffer | undefined;
     for (const run of legacy ?? []) {
       const build = run.build;
@@ -1415,28 +1401,34 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         } finally { await file.close(); }
         const data = target.derivedDataPath ? join(target.derivedDataPath, basename(cache)) : join(cache, "DerivedData");
         if (!header.includes(`-derivedDataPath ${data} `) || !header.includes(`SYMROOT=${join(cache, "Products")} `)) continue;
-        const version = (await buildToolchain()).buildVersion;
-        if (!version) continue;
         const stamp = await runCommand("/usr/libexec/PlistBuddy", ["-c", "Print :DTXcodeBuild", join(build.appPath, "Info.plist")], { timeoutMs: 15_000 });
-        if (stamp.code !== 0 || stamp.stdout.trim() !== version) continue;
-        state.builds.set(key, { fingerprint: build.fingerprint, product: build.product, appPath: build.appPath,
+        if (stamp.code !== 0 || stamp.stdout.trim() !== toolchain.buildVersion) continue;
+        return { store, fromHistory: true, toolchain: toolchain.signature, build: {
+          fingerprint: build.fingerprint, product: build.product, appPath: build.appPath,
           logFile: build.logFile, gitHead: build.gitHead, bundleId: run.bundleId || undefined,
-          executable: await readBundleExecutable(build.appPath) });
-        return;
+          executable: await readBundleExecutable(build.appPath),
+        } };
       } catch (error) {
         if (!["ENOENT", "ENOTDIR", "ELOOP", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
       }
     }
   };
 
-  const checkBuild = async (gate: Awaited<ReturnType<typeof prepareRun>>, key?: string, force?: boolean) => {
-    const built = key === undefined ? undefined : state.builds.get(key);
-    if (force || gate.podInstallNeeded || gate.report.unavailable || !built || built.fingerprint !== gate.report.fingerprint) {
+  const checkBuild = async (gate: Awaited<ReturnType<typeof prepareRun>>, root: string, candidate?: BuildCandidate, force?: boolean) => {
+    if (force || gate.podInstallNeeded || gate.report.unavailable || !candidate || candidate.build.fingerprint !== gate.report.fingerprint) {
       return { gate, needsBuild: true };
     }
+    const built = candidate.build;
     const product = await directorySignature(built.appPath);
     const issue = await gate.recheckPods?.();
-    if (!issue) return { gate, needsBuild: product !== built.product };
+    if (!issue) {
+      if (product !== built.product || candidate.toolchain !== (await buildToolchain(root))?.signature) return { gate, needsBuild: true };
+      // Another client can invalidate the receipt during the bundle walk.
+      const current = await readBuildReceipt(candidate.store.logDir, candidate.store.key);
+      const reusable = current === undefined ? candidate.fromHistory === true
+        : current.build?.appPath === built.appPath && current.toolchain === candidate.toolchain;
+      return { gate, needsBuild: !reusable };
+    }
     const report = { ...gate.report, unavailable: true, needsBuild: true, reason: issue.reason };
     return { gate: { ...gate, report, podInstallNeeded: issue.installNeeded }, needsBuild: true };
   };
@@ -1450,22 +1442,26 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
    * next run builds again, and the returned note says why.
    */
   const rememberBuild = async (
-    key: string,
+    root: string,
     before: ChangeReport,
     rescan: Awaited<ReturnType<typeof prepareRun>>["rescan"],
     outcome: BuildOutcome,
-    store: { logDir: string; key: string },
-  ): Promise<string | undefined> => {
-    if (!outcome.appPath) return undefined;
+    store: BuildStore,
+    toolchain: string | undefined,
+  ): Promise<{ product?: string; note?: string }> => {
+    if (!outcome.appPath) return {};
     const product = before.unavailable ? undefined : await directorySignature(outcome.appPath);
     const { report: after, podIssue } = product === undefined ? { report: before, podIssue: undefined } : await rescan();
-    if (podIssue) return `build was not cached because Pods changed (${podIssue.reason})`;
-    if (after.unavailable) return `build was not cached because change detection was unavailable (${after.reason ?? "unknown"})`;
+    if (podIssue) return { note: `build was not cached because Pods changed (${podIssue.reason})` };
+    if (after.unavailable) return { note: `build was not cached because change detection was unavailable (${after.reason ?? "unknown"})` };
     if (after.fingerprint !== before.fingerprint) {
-      return "the working tree changed while this was building, so the next run builds again instead of reusing it";
+      return { note: "the working tree changed while this was building, so the next run builds again instead of reusing it" };
     }
-    if (product === undefined) return undefined;
-    state.builds.set(key, {
+    if (product === undefined) return {};
+    if (!toolchain || toolchain !== (await buildToolchain(root))?.signature) {
+      return { note: "build was not cached because the Xcode toolchain changed or could not be verified" };
+    }
+    const build = {
       fingerprint: after.fingerprint,
       gitHead: before.gitHead,
       appPath: outcome.appPath,
@@ -1473,8 +1469,10 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       product,
       bundleId: outcome.bundleId,
       executable: outcome.executable,
-    });
-    return persistBuild(store, state.builds.get(key)!);
+    };
+    try { await writeBuildReceipt(store.logDir, store.key, build, toolchain); }
+    catch (error) { return { note: `Could not save the build receipt: ${(error as Error).message}` }; }
+    return { product };
   };
 
   const prepareProduct = async (ctx: ExtensionContext, root: string, config: ProjectConfig, params: ToolParams,
@@ -1524,36 +1522,36 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       const key = buildKeyOf(target, device, root);
       const cache = await buildCacheDirectory(target, device, root, logDir(ctx));
       const store = { logDir: logDir(ctx), key: JSON.stringify([key, cache]) };
-      if (!params.force && !(params.action === "launch" && params.build === true)) {
-        await restoreBuild(ctx, key, store.key, target, device, cache, gate.report);
-      }
-      execution.phase = "build";
-      const cached = state.builds.get(key);
       const preview = params.action === "buildStatus";
-      const decision = await checkBuild(gate, key, params.force || (params.action === "launch" && params.build === true));
+      const force = params.force || (params.action === "launch" && params.build === true);
+      const candidate = preview || !force ? await restoreBuild(store, root, target, device, cache, gate.report) : undefined;
+      execution.phase = "build";
+      const cached = candidate?.build;
+      const decision = await checkBuild(gate, root, candidate, force);
       gate = decision.gate;
       const { needsBuild } = decision;
       let outcome: BuildOutcome | undefined;
-      let notRemembered: string | undefined;
+      let remembered: Awaited<ReturnType<typeof rememberBuild>> | undefined;
       let cleared: string | undefined;
       if (!preview && needsBuild) {
         setRunPhase(`building ${target.scheme} for ${device.name}`);
-        state.builds.delete(key);
-        await writeBuildReceipt(store.logDir, store.key);
+        let toolchain: string | undefined;
         outcome = await buildForDevice(target, device, {
           logDir: logDir(ctx), cwd: root, signal, timeoutMs: (params.timeoutSeconds ?? 0) * 1000,
           onProgress: text => setRunPhase(text), onReminder: text => ctx.ui.notify(text, "warning"),
+          beforeBuild: async () => {
+            await writeBuildReceipt(store.logDir, store.key);
+            if (!gate.report.unavailable) toolchain = (await buildToolchain(root))?.signature;
+          },
+          afterBuild: async built => { remembered = await rememberBuild(root, gate.report, gate.rescan, built, store, toolchain); },
         });
-        if (outcome.ok) {
-          notRemembered = await rememberBuild(key, gate.report, gate.rescan, outcome, store);
-          cleared = await clearArchiveBeforeNewRun(ctx);
-        }
+        if (outcome.ok) cleared = await clearArchiveBeforeNewRun(ctx);
+      } else if (!preview && candidate && !needsBuild) {
+        try { await retainBuildReceipt(store.logDir, store.key, candidate.build, candidate.fromHistory ? candidate.toolchain : undefined); }
+        catch (error) { gate.notes.push(`Could not refresh the saved build: ${(error as Error).message}`); }
       }
-      if (!preview && !needsBuild && cached) {
-        const warning = await persistBuild(store, cached);
-        if (warning) gate.notes.push(warning);
-      }
-      return { target, gate, cached, outcome, notRemembered, cleared, needsBuild, product: state.builds.get(key)?.product };
+      return { target, gate, cached, outcome, notRemembered: remembered?.note, cleared, needsBuild,
+        product: needsBuild ? remembered?.product : cached?.product };
     }, () => setRunPhase("build · waiting for this workspace's Pods"));
   };
 
@@ -1775,7 +1773,6 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
 
     if (action === "changes") {
       execution.phase = "changes";
-      let buildKey: string | undefined;
       let buildSelection: { target: BuildTarget; device: DeviceInfo } | undefined;
       let selected: Awaited<ReturnType<typeof selectContainer>> | undefined;
       let unresolved: string | undefined;
@@ -1787,7 +1784,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       }
       const detected = selected ?? await detectContainer(projectRoot);
       const containerPath = detected.workspace ?? detected.project;
-      const { gate, needsBuild } = await withPodWorkspace(containerPath, signal, async workspace => {
+      const { gate, needsBuild, lastBuilt } = await withPodWorkspace(containerPath, signal, async workspace => {
         if (selected) {
           try {
             const target = await withContainer(projectRoot, config, params, selected);
@@ -1795,7 +1792,6 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
             recordBuildTarget(resolved, target);
             const device = await resolveDeviceParam(params.device ?? config.device);
             recordDevice(resolved, device);
-            buildKey = buildKeyOf(target, device, projectRoot);
             buildSelection = { target, device };
           } catch (error) {
             unresolved = (error as Error).message;
@@ -1803,15 +1799,16 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         }
         const gate = await prepareRun(ctx, { root: projectRoot, containerPath, workspace, extraArgs,
           installPods: params.installPods, preview: true, signal });
-        if (buildSelection && buildKey) {
+        let candidate: BuildCandidate | undefined;
+        if (buildSelection) {
           const { target, device } = buildSelection;
           const cache = await buildCacheDirectory(target, device, projectRoot, logDir(ctx));
-          await restoreBuild(ctx, buildKey, JSON.stringify([buildKey, cache]), target, device, cache, gate.report);
+          const key = JSON.stringify([buildKeyOf(target, device, projectRoot), cache]);
+          candidate = await restoreBuild({ logDir: logDir(ctx), key }, projectRoot, target, device, cache, gate.report);
         }
-        return checkBuild(gate, buildKey, params.force);
+        return { ...await checkBuild(gate, projectRoot, candidate, params.force), lastBuilt: candidate?.build.fingerprint };
       });
       const { report } = gate;
-      const lastBuilt = buildKey === undefined ? undefined : state.builds.get(buildKey)?.fingerprint;
       const lines = [
         describeChanges(report),
         `fingerprint: ${report.fingerprint}`,

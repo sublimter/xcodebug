@@ -56,6 +56,7 @@ const configuration = args[args.indexOf('-configuration') + 1] ?? 'Debug';
 const directory = output ? path.join(output, configuration + '-iphoneos') : path.join(root, 'shared');
 const app = path.join(directory, 'Probe.app');
 let marker = args.find(arg => arg.startsWith('MARKER='))?.slice('MARKER='.length) ?? 'BUILD_A';
+if (args.includes('-version')) { console.log('Xcode fixture'); process.exit(0); }
 if (args.includes('-showBuildSettings')) {
   fs.appendFileSync(path.join(root,'settings-entries.jsonl'),JSON.stringify({directory,args})+'\\n');
   fs.writeFileSync(path.join(root, 'settings-waiting'), app);
@@ -207,7 +208,12 @@ test("same-target builds serialize their shared cache and retain separate apps a
   await present(join(s.root, "build.pid"));
   const secondBuild = s.cli();
   try {
-    await delay(100);
+    // Both CLIs must have requested a build before the first can publish a reusable App.
+    const deadline = Date.now() + 10_000;
+    while ((await s.snapshots()).length < 2) {
+      assert.ok(Date.now() < deadline, "the second CLI did not reach the target cache");
+      await delay(20);
+    }
     const queries = (await readFile(join(s.root, "settings-entries.jsonl"), "utf8")).trim().split("\n");
     assert.equal(queries.length, 1, "the second build cannot query or write the held cache");
   } finally {

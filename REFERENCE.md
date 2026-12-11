@@ -396,10 +396,11 @@ configured project with a workspace or vice versa. Arrays and `environment`
 replace the corresponding top-level values. Profile paths are relative to
 the file that defines them. Use `launch` to select a different profile.
 
-`buildStatus` resolves the same target as `build`. It reports `missing`,
-`reusable`, or `stale` for this process's cache, alongside the fingerprint,
-product, and build log when available. It previews the CocoaPods and product
-checks without running a build or installing anything.
+`buildStatus` checks the saved build for the same target and device as `build`.
+It reports `missing` when no valid build record exists, `stale` when the saved
+App needs a rebuild, and `reusable` when the checks pass. It includes the
+fingerprint, product path and build log when available. The preview does not
+build or install the App.
 
 Invalid JSON or invalid field types are errors, not absent config. `doctor`
 reports the selected path or error. `devices`, `logs`, `wait`, `history`,
@@ -470,13 +471,12 @@ GitHub created the issue: inspect the issue URL or repository before submitting 
 Every `build` and `launch` first inspects the working tree with
 `git status --porcelain=v1 -z -uall`, preserving Unicode and literal path separators in Git's output:
 
-1. **Any change git reports** forces a rebuild + relaunch, tracked or not and
-   whatever its type (`Podfile.rb`, an `.xcconfig`, a new image): a build that
-   is reused must not be older than what it was built from. The exceptions are
-   the types no build reads - notes, logs, crash reports and patches (`.md`,
-   `.log`, `.ips`, `.patch`, `.diff`) - so what a run leaves in the tree does
-   not trigger a build. A run that writes files of other types into the
-   repository, such as JSON results, does.
+1. **Changed build inputs** trigger a rebuild. xcodebug compares the current
+   working tree with the inputs of the last verified build. Uncommitted edits
+   already included in that build can be reused. New build inputs count too,
+   including an untracked image or JSON file. Notes, logs, crash reports and
+   patches (`.md`, `.log`, `.ips`, `.patch`, `.diff`) are excluded from the
+   working-tree scan.
 2. **An added, removed or renamed local pod source file** forces `pod install
    --no-repo-update`. xcodebug compares Git-visible source paths matched by
    top-level podspecs' literal `source_files` globs, including multiline arrays
@@ -517,8 +517,12 @@ clients before relying on crash recovery across clients.
 
 4. **No change** since the last verified build of the same scheme, configuration,
    build arguments and device reuses the saved App, including in a new session.
-   Private receipts also check the Xcode toolchain. The App is still installed
-   and launched. Pass `force=true` to rebuild. "No change" means all of:
+   Each reuse checks the latest record in the shared log directory, the version
+   reported by `xcodebuild -version`, and the `DEVELOPER_DIR` and `TOOLCHAINS`
+   settings. Starting a rebuild invalidates the previous record. If it fails,
+   sessions using that directory must build again before they can reuse the App.
+   Launch still installs and starts the App. Pass `force=true` to rebuild.
+   Reuse requires all of the following.
    - the same committed code and the same uncommitted changes. A commit, pull or
      checkout rebuilds even though `git status` is clean again; `git add` alone
      does not;

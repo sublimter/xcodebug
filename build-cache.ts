@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { lstat, lutimes, mkdtemp, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, lutimes, mkdtemp, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir, type as osType } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -231,14 +231,25 @@ export async function readBuildReceipt(logDir: string, key: string): Promise<Bui
 }
 
 /** Omit build to invalidate a prior receipt before starting another build. */
-export async function writeBuildReceipt(logDir: string, key: string, build?: CachedBuild, toolchain?: string): Promise<void> {
+export async function writeBuildReceipt(logDir: string, key: string, build?: CachedBuild, toolchain?: string, onlyIfMissing = false): Promise<void> {
   await prepareLogDirectory(logDir);
   const { path, digest } = receiptAddress(logDir, key);
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, JSON.stringify({ version: 1, key: digest, build, toolchain }), { mode: 0o600, flag: "wx" });
-    await rename(temporary, path);
+    if (onlyIfMissing) {
+      // Migration loses to any receipt published since the history check, including an invalidation.
+      try { await link(temporary, path); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    } else await rename(temporary, path);
   } finally { await rm(temporary, { force: true }); }
+}
+
+export async function retainBuildReceipt(logDir: string, key: string, build: CachedBuild, legacyToolchain?: string): Promise<void> {
+  if (legacyToolchain) await writeBuildReceipt(logDir, key, build, legacyToolchain, true);
+  const now = new Date();
+  await lutimes(dirname(build.appPath), now, now);
+  await lutimes(receiptAddress(logDir, key).path, now, now);
 }
 
 

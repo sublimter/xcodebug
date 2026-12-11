@@ -177,6 +177,9 @@ export async function buildForDevice(
     /** Called at most a few times a second while the build runs. */
     onProgress?: (text: string) => void;
     onReminder?: (text: string) => void;
+    /** Receipt invalidation and publication share the target lock with compilation. */
+    beforeBuild?: () => Promise<void>;
+    afterBuild?: (built: BuildOutcome) => Promise<void>;
   },
 ): Promise<BuildOutcome> {
   const started = Date.now();
@@ -197,6 +200,7 @@ export async function buildForDevice(
       kind: "xcodebug.build-products", version: 1, pid: process.pid, createdAt: Date.now(),
     }), { mode: 0o600, flag: "wx" });
     outcome = await withBuildCache(cache, options.signal, async products => {
+      await options.beforeBuild?.();
       const derivedDataPath = target.derivedDataPath ? join(target.derivedDataPath, key) : join(cache, "DerivedData");
       const objectRoot = resolve(options.cwd, derivedDataPath, "Build", "Intermediates.noindex");
       const flags = [...targetFlags({ ...target, derivedDataPath }), `SYMROOT=${products}`, `BUILD_DIR=${products}`,
@@ -333,7 +337,7 @@ export async function buildForDevice(
         reportProgress(formatProgress(tracker.finish("done")));
         options.signal?.throwIfAborted();
         saved = true;
-        return {
+        outcome = {
           ok: true, appPath: savedApp, executable: executable ?? asString(values.EXECUTABLE_NAME),
           exitCode: result.code, timedOut: false,
           bundleId: bundleId ?? asString(values.PRODUCT_BUNDLE_IDENTIFIER), logFile, durationMs,
@@ -345,6 +349,8 @@ export async function buildForDevice(
         return { ok: false, logFile, durationMs, exitCode: result.code, timedOut: false,
           summary: `Cannot preserve the built iOS app: ${(error as Error).message}${reminderNote}` };
       }
+      await options.afterBuild?.(outcome);
+      return outcome;
     }, () => reportProgress("build · waiting for this target's product cache"));
     return outcome;
   } finally {

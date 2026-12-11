@@ -40,6 +40,7 @@ else if (args.includes('processes')) console.log('{"result":{"runningProcesses":
   const setSettings = (rows) => writeFile(join(root, "settings.json"), JSON.stringify(rows));
   await setSettings(settings);
   await cli("xcodebuild", `const path = require('node:path');
+if (args.includes('-version')) { console.log('Xcode fixture'); process.exit(0); }
 if (fs.existsSync(root + '/require-pods') && !fs.existsSync(root + '/repo/Client/Pods/Pods.xcodeproj/project.pbxproj')) process.exit(42);
 const configuration = args[args.indexOf('-configuration') + 1] ?? 'Debug';
 const output = args.findLast(arg => arg.startsWith('BUILD_DIR='))?.slice('BUILD_DIR='.length);
@@ -58,7 +59,6 @@ if (args.includes('generic/platform=iOS') && fs.existsSync(root + '/remove-pods-
 }
 if (args.includes('-list')) console.log('{"project":{"schemes":["Host"]}}');
 else if (args.includes('-showBuildSettings')) console.log(JSON.stringify(rows));
-else if (args.includes('-version')) console.log('Xcode fixture');
 else if (args.includes('build')) {
   for (const { buildSettings } of rows) {
     const wrapper = buildSettings.WRAPPER_NAME;
@@ -144,7 +144,7 @@ test("autocreated scheme probes, builds and changes use the same ordered build a
   assert.equal(first.details.target.scheme, "Host");
   assert.equal(first.details.target.deviceId, device.identifier);
   assert.equal(first.details.target.device, "Fixture");
-  const calls = (await s.calls()).filter(call => call.name === "xcodebuild");
+  const calls = (await s.calls()).filter(call => call.name === "xcodebuild" && !call.args.includes("-version"));
   assert.ok(calls.some(call => call.args.includes("-list")));
   assert.equal(calls.filter(call => call.args.includes("-showBuildSettings")).length, 2);
   for (const call of calls) {
@@ -535,7 +535,7 @@ test("build uses the invocation's nearest config and an explicit project replace
   await s.write("Client/Suite.xcworkspace/contents.xcworkspacedata", "<Workspace/>");
   await s.write("Other.xcodeproj/project.pbxproj", "{}");
   await s.ok("build", { project: "../../Other.xcodeproj" });
-  const xcode = (await s.calls()).filter(call => call.name === "xcodebuild");
+  const xcode = (await s.calls()).filter(call => call.name === "xcodebuild" && !call.args.includes("-version"));
   assert.equal(xcode.length, 2);
   for (const { cwd, args } of xcode) {
     assert.equal(cwd, s.cwd);
@@ -576,8 +576,8 @@ test("profiles select their own project and build status detects an overwritten 
   assert.equal(reusable.details.target.appPath, built.details.appPath);
   await writeFile(join(built.details.appPath, "Marker"), "external build wrote the product");
   assert.equal((await s.ok("buildStatus", options)).details.buildState, "stale");
-  const commands = (await s.calls()).filter(call => call.name === "xcodebuild");
-  assert.equal(commands.length, 2, "only the explicit build and its settings query invoked Xcode");
+  const commands = (await s.calls()).filter(call => call.name === "xcodebuild" && !call.args.includes("-version"));
+  assert.equal(commands.length, 2, "the previews did not repeat the build or its settings query");
   for (const call of commands) assert.ok(call.args.includes("NEW=1") && !call.args.includes("OLD=1"));
   const unknown = await s.invoke("buildStatus", { profile: "missing" });
   assert.equal(unknown.isError, true);
