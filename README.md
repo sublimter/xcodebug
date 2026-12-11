@@ -163,14 +163,16 @@ to the background; it does not print the handoff notice as a completed result.
 Once a short action completes successfully, its result is shown and one analysis
 turn is queued. Errors and `stop`/`terminate` results are shown directly. Claude
 delivers background tasks' final results through its normal task notifications.
-`/xcodebug stop` runs immediately, even while another model turn is in progress.
+`/xcodebug stop` can cancel a pending operation once Claude dispatches it.
+During a model turn, Claude can queue the skill command until the turn ends.
+The Mod does not read or clear the input draft.
 
 Natural-language requests, non-interactive `claude -p` sessions and clients
-without the Mod command API still use the skill. Their normal MCP background
-messages are unchanged. If the native command reports an unknown
-`xcodebug_command` tool, update/restart the existing server and Claude Code;
-the Mod never starts a replacement server. Backend and client timeouts are
-unchanged by this command route.
+without the Mod command API still use the skill. When the connected server
+does not advertise `xcodebug_command`, an existing skill stays in control. A
+Mod-only installation instead reports the missing tool and how to reconnect
+or update. The Mod never starts another server or retries a dispatched action.
+Backend and client timeouts are unchanged by this command route.
 
 The Mod shows the current phase and elapsed time in one row above the prompt
 during build, install and launch. Once capture starts, that row shows capture

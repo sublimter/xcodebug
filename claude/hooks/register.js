@@ -25,7 +25,7 @@ let failures = 0;
 let file;
 let seq;
 let stale = 0;
-let nativeCommands = false;
+let commandOwner;
 
 // A tool call runs the session's tool hooks, so only the first read of an
 // activity asks the server; it names the file the server keeps the same
@@ -118,7 +118,7 @@ export function renderHint($, e, next) {
 }
 
 export async function registerNativeCommand($, e) {
-  nativeCommands = false;
+  commandOwner = undefined;
   if (e.surface !== 'terminal' || !e.isInteractive) return;
   try {
     const existing = (await $.command.list()).some(command => command.name === 'xcodebug' || command.name === 'xcodebug:xcodebug');
@@ -128,7 +128,7 @@ export async function registerNativeCommand($, e) {
         argumentHint: '[action] [key=value ...]', immediate: true,
       });
     }
-    nativeCommands = true;
+    commandOwner = existing ? 'existing' : 'mod';
   } catch (error) {
     $.ui.log(`Xcodebug native command unavailable: ${String(error.message ?? error).slice(0, MAX_ERROR_CHARS)}`);
   }
@@ -148,7 +148,13 @@ function completedCommandResult(result) {
 }
 
 export async function runNativeCommand($, e, next, server) {
-  if (!nativeCommands) return next(e);
+  if (!commandOwner) return next(e);
+  // Check before dispatch: a possibly admitted action must never be retried.
+  const wireName = `mcp__${server.replaceAll(':', '_')}__xcodebug_command`;
+  if (!(await $.tool.list().catch(() => [])).some(tool => tool.name === wireName)) {
+    if (commandOwner === 'existing') return next(e);
+    return { text: `No action started: ${server} does not advertise xcodebug_command. Check /mcp, update the xcodebug MCP server and restart Claude Code.` };
+  }
   // Capture the invoking workspace before the timer; /cd may move the session later.
   const cwd = await $.session.cwd();
   $.clock.after(0, async () => {
@@ -182,20 +188,8 @@ export function register(on) {
     return next(e);
   });
   on('command.run', { command: 'xcodebug' }, ($, e, next) => runNativeCommand($, e, next, SERVER));
-  on('ui.key', { component: 'Prompt' }, ($, e, next) => runBusyCommand($, e, next, SERVER));
   on('tool.call', { tool: ACTION_TOOL }, ($, e, next) => trackTool($, e, next, SERVER));
   on('ui.render', { component: 'AbovePrompt' }, ($, e, next) => render($, e, next));
   on('ui.render', { component: 'PromptHint' }, ($, e, next) => renderHint($, e, next));
 }
 
-// Existing skill commands otherwise wait behind the current model turn.
-export async function runBusyCommand($, e, next, server) {
-  if (!nativeCommands || e.action !== 'chat:submit') return next(e);
-  const draft = await $.prompt.read();
-  const match = /^\/(xcodebug(?::xcodebug)?)(?:\s+([\s\S]*))?$/.exec(draft.text.trim());
-  if (!match || (await $.session.info()).state?.status !== 'busy') return next(e);
-  const filled = await $.prompt.fill({ text: '' });
-  if (!filled.isFilled) return next(e);
-  await runNativeCommand($, { command: match[1], args: match[2] ?? '' }, () => ({}), server);
-  return {};
-}

@@ -14,6 +14,7 @@ const BAND = {
   },
 } as const
 const emptyUI = { value: { isError: false, content: [{ type: 'text' as const, text: JSON.stringify({ live: { rows: [] } }) }] } }
+const nativeTool = { name: 'mcp__xcodebug__xcodebug_command', description: 'Run xcodebug', mcp: true }
 const reply = (data: { action: string; text: string; target?: { captureId: string } }, isError = false) => ({
   value: { isError, content: [{ type: 'text' as const, text: JSON.stringify(data) }] },
 })
@@ -26,6 +27,7 @@ test('a native command reports and analyzes only the completed result', async ($
   on('session.start', () => ({ cwd: '/work' }))
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('command.list', () => ({ value: [] }))
+  on('tool.list', () => ({ value: [nativeTool] }))
   on('session.cwd', () => ({ value: '/work' }))
   on('ui.log', ($, e) => { shown.push(e.text); return { value: undefined } })
   on('prompt.submit', ($, e) => { prompts.push(e.text); return { text: e.text } })
@@ -56,6 +58,7 @@ test('SDK background acceptance is silent and does not end the live display', as
   on('session.start', () => ({ cwd: '/work' }))
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('command.list', () => ({ value: [] }))
+  on('tool.list', () => ({ value: [nativeTool] }))
   on('session.cwd', () => ({ value: '/work' }))
   on('ui.log', ($, e) => { shown.push(e.text); return { value: undefined } })
   on('prompt.submit', ($, e) => { prompts.push(e.text); return { text: e.text } })
@@ -82,6 +85,7 @@ test('failed native results are shown without asking the model or retrying', asy
   on('session.start', () => ({ cwd: '/work' }))
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('command.list', () => ({ value: [] }))
+  on('tool.list', () => ({ value: [nativeTool] }))
   on('session.cwd', () => ({ value: '/work' }))
   on('ui.log', ($, e) => { shown.push(e.text); return { value: undefined } })
   on('prompt.submit', ($, e) => { prompts += 1; return { text: e.text } })
@@ -107,6 +111,7 @@ test('stop can reach MCP while the previous native call is still awaiting its re
   on('session.start', () => ({ cwd: '/work' }))
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('command.list', () => ({ value: [] }))
+  on('tool.list', () => ({ value: [nativeTool] }))
   on('session.cwd', () => ({ value: '/work' }))
   on('ui.log', ($, e) => { shown.push(e.text); return { value: undefined } })
   on('prompt.submit', ($, e) => { prompts += 1; return { text: e.text } })
@@ -138,6 +143,7 @@ test('a native command keeps the directory in which it was submitted', async ($,
   on('session.start', () => ({ cwd }))
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('command.list', () => ({ value: [] }))
+  on('tool.list', () => ({ value: [nativeTool] }))
   on('session.cwd', () => ({ value: cwd }))
   on('ui.log', () => ({ value: undefined }))
   on('mcp.call', ($, e) => {
@@ -158,6 +164,7 @@ test('a dropped analysis prompt does not hide the completed operation', async ($
   on('session.start', () => ({ cwd: '/work' }))
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('command.list', () => ({ value: [] }))
+  on('tool.list', () => ({ value: [nativeTool] }))
   on('session.cwd', () => ({ value: '/work' }))
   on('ui.log', ($, e) => { shown.push(e.text); return { value: undefined } })
   on('prompt.submit', () => ({ drop: 'user stopped the turn' }))
@@ -194,6 +201,7 @@ test('an installed skill command stays usable without attempting a conflicting r
   const shown: string[] = []
   on('session.start', () => ({ cwd: '/work' }))
   on('command.list', () => ({ value: [{ name: 'xcodebug', source: 'user' as const, description: 'xcodebug skill' }] }))
+  on('tool.list', () => ({ value: [nativeTool] }))
   on('command.register', ($, e) => { registrations += 1; return { value: { command: e.name } } })
   on('session.cwd', () => ({ value: '/work' }))
   on('ui.log', ($, e) => { shown.push(e.text); return { value: undefined } })
@@ -203,4 +211,21 @@ test('an installed skill command stays usable without attempting a conflicting r
   await clock.advance(1000)
   expect(registrations).toBe(0)
   expect(shown).toEqual(['capture stopped'])
+})
+
+test('a Mod-only command explains an unavailable MCP tool instead of falling through', async ($, on) => {
+  const clock = mock.clock(on)
+  let actions = 0
+  on('session.start', () => ({ cwd: '/work' }))
+  on('command.list', () => ({ value: [] }))
+  on('command.register', ($, e) => ({ value: { command: e.name } }))
+  on('tool.list', () => ({ value: [{ ...nativeTool, name: 'mcp__xcodebug__xcodebug' }] }))
+  on('mcp.call', ($, e) => { if (e.tool !== 'xcodebug_ui') actions++; return emptyUI })
+  await $.session.start(START)
+  const result = await $.command.run(command('launch'))
+  await clock.advance(1000)
+  expect(result.text).toContain('No action started')
+  expect(result.text).toContain('xcodebug_command')
+  expect(result.text).toContain('restart Claude Code')
+  expect(actions).toBe(0)
 })
