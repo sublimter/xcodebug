@@ -104,7 +104,7 @@ with nonobvious behavior:
 `/xcodebug feedback <short problem description>` creates a public issue in
 `sublimter/xcodebug`. Use `title="..." body="..."` for more detail. It requires
 an authenticated GitHub CLI and never attaches logs or configuration automatically.
-In description mode, `scheme=MiDong`, unknown `key=value` fragments and flags remain text.
+In description mode, `scheme=MyApp`, unknown `key=value` fragments and flags remain text.
 Actual `title`, `body` or `timeoutSeconds` options select parameter mode, which requires
 an explicit title and rejects free-text descriptions. Values such as `--grep title=missing`
 do not select this mode. Quote the entire description to send literal feedback-option fragments.

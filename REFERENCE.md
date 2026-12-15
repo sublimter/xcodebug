@@ -449,7 +449,7 @@ Install GitHub CLI (`gh`) and authenticate with `gh auth login --hostname github
 /xcodebug feedback Log read timed out
 /xcodebug feedback title="Log read timed out" body="Steps and actual error"
 ```
-In short-description mode, configuration fragments such as `scheme=MiDong`, unknown
+In short-description mode, configuration fragments such as `scheme=MyApp`, unknown
 `key=value` text and flags are kept in the issue title, not interpreted as options.
 Actual `title`, `body` or `timeoutSeconds` options select parameter mode. It requires
 an explicit title (`title=` or `--title`) and rejects free-text descriptions. These names

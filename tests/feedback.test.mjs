@@ -80,12 +80,12 @@ test("native feedback description creates an issue instead of launching an app",
   const f = await fixture(t);
   const cases = [
     ["feedback 读取日志时超时", "读取日志时超时"],
-    ["feedback scheme=MiDong 运行失败", "scheme=MiDong 运行失败"],
+    ["feedback scheme=MyApp 运行失败", "scheme=MyApp 运行失败"],
     ["feedback foo=bar --force 读取失败", "foo=bar --force 读取失败"],
-    ['feedback "scheme=MiDong 运行失败"', "scheme=MiDong 运行失败"],
-    ['"feedback" scheme=MiDong 运行失败', "scheme=MiDong 运行失败"],
+    ['feedback "scheme=MyApp 运行失败"', "scheme=MyApp 运行失败"],
+    ['"feedback" scheme=MyApp 运行失败', "scheme=MyApp 运行失败"],
     ["'feedback' foo=bar --force 读取失败", "foo=bar --force 读取失败"],
-    ["feedback 查询失败 --grep title=missing scheme=MiDong", "查询失败 --grep title=missing scheme=MiDong"],
+    ["feedback 查询失败 --grep title=missing scheme=MyApp", "查询失败 --grep title=missing scheme=MyApp"],
     ["feedback 查询失败 --grep title=missing foo=bar", "查询失败 --grep title=missing foo=bar"],
     ["feedback 查询失败 --grep action=launch foo=bar", "查询失败 --grep action=launch foo=bar"],
   ];

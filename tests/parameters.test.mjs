@@ -16,7 +16,7 @@ test("slash arguments preserve quoted shell commands, typed JSON and explicit ac
   assert.equal(parseCommandArgs("wait match=ok --absent").absent, true);
   assert.deepEqual({ ...parseCommandArgs("--scheme feedback --action launch feedback screen") },
     { action: "launch", scheme: "feedback", goal: "feedback screen" });
-  assert.deepEqual({ ...parseCommandArgs('scheme=MiDong "status"') }, { action: "status", scheme: "MiDong" });
+  assert.deepEqual({ ...parseCommandArgs('scheme=MyApp "status"') }, { action: "status", scheme: "MyApp" });
 });
 
 test("feedback descriptions become issue titles without stealing explicit launch goals", () => {
@@ -30,19 +30,19 @@ test("feedback descriptions become issue titles without stealing explicit launch
 
 test("feedback descriptions preserve configuration and error fragments as literal text", () => {
   for (const prefix of ["feedback", '"feedback"', "'feedback'", "action=feedback", "--action feedback", "--action=feedback"]) {
-    for (const description of ["scheme=MiDong 运行失败", "foo=bar --force 读取失败", '"scheme=MiDong 运行失败"']) {
+    for (const description of ["scheme=MyApp 运行失败", "foo=bar --force 读取失败", '"scheme=MyApp 运行失败"']) {
       assert.deepEqual({ ...parseCommandArgs(`${prefix} ${description}`) },
         { action: "feedback", title: description.replace(/^"|"$/g, "") });
     }
   }
-  assert.deepEqual({ ...parseCommandArgs('feedback --title "Log failed" --body "scheme=MiDong"') },
-    { action: "feedback", title: "Log failed", body: "scheme=MiDong" });
+  assert.deepEqual({ ...parseCommandArgs('feedback --title "Log failed" --body "scheme=MyApp"') },
+    { action: "feedback", title: "Log failed", body: "scheme=MyApp" });
   assert.deepEqual({ ...parseCommandArgs('feedback body="Steps" title="Log failed" timeoutSeconds=5') },
     { action: "feedback", body: "Steps", title: "Log failed", timeoutSeconds: 5 });
 });
 
 test("feedback descriptions keep control names used as flag values", () => {
-  for (const description of ["查询失败 --grep title=missing scheme=MiDong", "查询失败 --grep title=missing foo=bar",
+  for (const description of ["查询失败 --grep title=missing scheme=MyApp", "查询失败 --grep title=missing foo=bar",
     "查询失败 --grep action=launch foo=bar", "查询失败 --grep body=missing foo=bar",
     "查询失败 --grep timeoutSeconds=5 foo=bar", "查询失败 --force false --grep title=missing foo=bar"]) {
     assert.deepEqual({ ...parseCommandArgs(`feedback ${description}`) }, { action: "feedback", title: description });
@@ -66,8 +66,8 @@ test("feedback parameter mode requires an explicit title and rejects free descri
 test("declared actions cannot be overridden by later action parameters", () => {
   for (const input of ["feedback 读取日志失败 action=launch", "feedback 读取日志失败 --action launch",
     '"feedback" 读取日志失败 action=launch', "'feedback' 读取日志失败 --action launch",
-    'timeoutSeconds=5 "feedback" 读取日志失败 action=launch', "--scheme MiDong feedback --action=launch",
-    "scheme=MiDong status action=launch", "goal text action=feedback action=launch",
+    'timeoutSeconds=5 "feedback" 读取日志失败 action=launch', "--scheme MyApp feedback --action=launch",
+    "scheme=MyApp status action=launch", "goal text action=feedback action=launch",
     'feedback title="Log failed" --action=launch', "status action=launch", "action=feedback action=launch"]) {
     assert.throws(() => parseCommandArgs(input), /conflicting action declarations/, input);
   }

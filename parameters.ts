@@ -15,7 +15,7 @@ const parameterType = Type.Object({
   goal: text("What the caller wants to verify during this launch"),
   title: text("feedback only: title of the public issue submitted to sublimter/xcodebug"),
   body: text("feedback only: issue body, using only text explicitly supplied by the user; no logs or files are attached automatically"),
-  device: text("Device name, UDID, ECID or CoreDevice UUID. Defaults to the configured device or the only connected physical device."),
+  device: text("Physical iOS device name, hardware UDID or CoreDevice UUID. Defaults to the configured device or the only ready USB-connected physical iOS device."),
   scheme: text(), workspace: text(), project: text(), configuration: text("Defaults to Debug"), derivedDataPath: text(),
   profile: text("Named project profile for changes, build, buildStatus, install, launch, syslog, terminate, or doctor"),
   xcodebuildArgs: strings("Additional xcodebuild arguments, one argv element per item"),

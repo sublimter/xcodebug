@@ -286,18 +286,18 @@ test("Show filtering excludes hundreds of hidden and unrecorded dependency schem
 test("a shown owning-project-name iOS app wins before probing other shown workspace apps", async (t) => {
   const otherApps = Array.from({ length: 20 }, (_, index) => `OtherApp${index}`);
   const root = await fixture(t, {
-    "Suite.xcworkspace/contents.xcworkspacedata": '<Workspace><Group location="group:Apps"><FileRef location="group:ZeppDevice.xcodeproj" /></Group><Group location="container:Components"><FileRef location="group:Other.xcodeproj" /></Group></Workspace>',
-    [schemeManagementPath("Apps/ZeppDevice.xcodeproj")]: schemeManagement({ ZeppDevice: true }),
+    "Suite.xcworkspace/contents.xcworkspacedata": '<Workspace><Group location="group:Apps"><FileRef location="group:ExampleApp.xcodeproj" /></Group><Group location="container:Components"><FileRef location="group:Other.xcodeproj" /></Group></Workspace>',
+    [schemeManagementPath("Apps/ExampleApp.xcodeproj")]: schemeManagement({ ExampleApp: true }),
     [schemeManagementPath("Components/Other.xcodeproj")]: schemeManagement(Object.fromEntries(otherApps.map((name) => [name, true]))),
-    "Apps/ZeppDevice.xcodeproj/xcshareddata/xcschemes/ZeppDevice.xcscheme": appScheme("ZeppDevice"),
+    "Apps/ExampleApp.xcodeproj/xcshareddata/xcschemes/ExampleApp.xcscheme": appScheme("ExampleApp"),
   });
   const calls = await xcodebuildFixture(t, root, {
     list: { workspace: { schemes: otherApps } },
     ...Object.fromEntries(otherApps.map((name) => [name, [applicationSettings(name)]])),
-    ZeppDevice: [applicationSettings("ZeppDevice")],
+    ExampleApp: [applicationSettings("ExampleApp")],
   });
-  assert.equal((await withContainer(root, {}, {})).scheme, "ZeppDevice");
-  assert.deepEqual(probedSchemes(await calls()), ["ZeppDevice"]);
+  assert.equal((await withContainer(root, {}, {})).scheme, "ExampleApp");
+  assert.deepEqual(probedSchemes(await calls()), ["ExampleApp"]);
 });
 
 test("a hidden project-name app cannot win automatic scheme preference", async (t) => {
@@ -366,28 +366,28 @@ test("workspace management overrides matching project visibility in both directi
   assert.deepEqual(probedSchemes(await calls()), ["WorkspaceShown"]);
 });
 
-test("MiFit selects MiDong when two shown schemes launch its Zepp target", async (t) => {
+test("the target-named shown scheme wins when the project-named scheme is hidden", async (t) => {
   const root = await fixture(t, {
-    "MiFit.xcworkspace/contents.xcworkspacedata": '<Workspace><FileRef location="group:MiFit.xcodeproj" /><FileRef location="group:Pods/Pods.xcodeproj" /></Workspace>',
-    [schemeManagementPath("MiFit.xcodeproj")]: schemeManagement({ MiFit: false, MiDong: true, MiFitWatch: true }),
-    [schemeManagementPath("MiFit.xcworkspace")]: schemeManagement({ "Generate Project": true }),
+    "HostProject.xcworkspace/contents.xcworkspacedata": '<Workspace><FileRef location="group:HostProject.xcodeproj" /><FileRef location="group:Pods/Pods.xcodeproj" /></Workspace>',
+    [schemeManagementPath("HostProject.xcodeproj")]: schemeManagement({ HostProject: false, DemoApp: true, HostProjectWatch: true }),
+    [schemeManagementPath("HostProject.xcworkspace")]: schemeManagement({ "Generate Project": true }),
     [schemeManagementPath("Pods/Pods.xcodeproj")]: schemeManagement({ Dependency: false }),
-    "MiFit.xcodeproj/xcshareddata/xcschemes/MiDong.xcscheme": appScheme("MiDong"),
-    "MiFit.xcodeproj/xcshareddata/xcschemes/MiFitWatch.xcscheme": appScheme("MiDong"),
+    "HostProject.xcodeproj/xcshareddata/xcschemes/DemoApp.xcscheme": appScheme("DemoApp"),
+    "HostProject.xcodeproj/xcshareddata/xcschemes/HostProjectWatch.xcscheme": appScheme("DemoApp"),
   });
-  const zepp = [applicationSettings("MiDong", { PROJECT_FILE_PATH: join(root, "MiFit.xcodeproj"),
-    FULL_PRODUCT_NAME: "Zepp.app", PRODUCT_BUNDLE_IDENTIFIER: "test.zepp" })];
+  const sharedApp = [applicationSettings("DemoApp", { PROJECT_FILE_PATH: join(root, "HostProject.xcodeproj"),
+    FULL_PRODUCT_NAME: "AppProduct.app", PRODUCT_BUNDLE_IDENTIFIER: "test.appproduct" })];
   const calls = await xcodebuildFixture(t, root, {
-    list: { workspace: { schemes: ["MiFit", "MiFitWatch", "Generate Project", "Dependency", "MiDong", "Unrecorded"] } },
-    MiFit: [applicationSettings("MiFit")],
-    MiFitWatch: zepp,
+    list: { workspace: { schemes: ["HostProject", "HostProjectWatch", "Generate Project", "Dependency", "DemoApp", "Unrecorded"] } },
+    HostProject: [applicationSettings("HostProject")],
+    HostProjectWatch: sharedApp,
     "Generate Project": [{ target: "Generate Project", buildSettings: { PRODUCT_TYPE: "com.apple.product-type.framework", WRAPPER_EXTENSION: "framework" } }, applicationSettings("DependencyApp")],
-    Dependency: [applicationSettings("Dependency")], MiDong: zepp, Unrecorded: [applicationSettings("Unrecorded")],
+    Dependency: [applicationSettings("Dependency")], DemoApp: sharedApp, Unrecorded: [applicationSettings("Unrecorded")],
   });
-  assert.equal((await withContainer(root, {}, {})).scheme, "MiDong");
+  assert.equal((await withContainer(root, {}, {})).scheme, "DemoApp");
   const probes = probedSchemes(await calls());
-  assert.ok(probes.includes("MiDong"));
-  assert.ok(probes.every((scheme) => ["MiDong", "MiFitWatch", "Generate Project"].includes(scheme)), `unexpected hidden probes: ${probes}`);
+  assert.ok(probes.includes("DemoApp"));
+  assert.ok(probes.every((scheme) => ["DemoApp", "HostProjectWatch", "Generate Project"].includes(scheme)), `unexpected hidden probes: ${probes}`);
 });
 
 test("a scheme named after a different workspace project has no preference", async (t) => {

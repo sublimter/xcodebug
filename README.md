@@ -40,6 +40,7 @@ for configuration, actions, and log retention.
 | Need | Why |
 |---|---|
 | macOS + Xcode (command-line tools) | only Xcode/device actions: `xcodebuild`, `xcrun devicectl` |
+| USB-connected physical iOS device | required for device-targeted build, install, launch and syslog; not for doctor or feedback |
 | `idevicesyslog` from libimobiledevice | optional; only `syslog` and the dual-channel safety net |
 | Git | Git-backed Marketplace downloads and project change detection |
 | CocoaPods | optional; only projects with a `Podfile` |

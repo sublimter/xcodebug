@@ -167,7 +167,7 @@ test('the band shows command progress, then capture status, logs and idle', asyn
 
 test('a folded band appends progress to the prompt hint and leaves logs folded', async ($, on) => {
   const clock = mock.clock(on)
-  let snapshot: Display = { rows: [], status: 'build · ZeppDevice · compiling' }
+  let snapshot: Display = { rows: [], status: 'build · ExampleApp · compiling' }
   on('session.start', () => ({ cwd: '/work' }))
   on('mcp.call', () => reply(snapshot))
   on('ui.render', { component: 'PromptHint' }, ($, e) => {
@@ -179,13 +179,13 @@ test('a folded band appends progress to the prompt hint and leaves logs folded',
   const hint = { ...BAND, component: 'PromptHint', props: { hint: 'Native hint', tail: 'Existing tail' } } as const
   const foldedBand = await $.ui.mount({ ...BAND, props: { isCollapsed: true } })
   const footer = await $.ui.mount(hint)
-  expect(await footer.find({ type: 'Text', text: 'Existing tail · build · ZeppDevice · compiling' })).toBeDefined()
+  expect(await footer.find({ type: 'Text', text: 'Existing tail · build · ExampleApp · compiling' })).toBeDefined()
   snapshot = { rows: ['first App log'], status: 'capturing' }
   await clock.advance(1000)
   expect(await footer.find({ type: 'Text', text: 'Existing tail' })).toBeDefined()
   expect(await foldedBand.find({ type: 'Text', text: 'first App log' })).toBeDefined()
   await $.ui.mount(BAND)
-  snapshot = { rows: [], status: 'build · ZeppDevice · compiling' }
+  snapshot = { rows: [], status: 'build · ExampleApp · compiling' }
   await clock.advance(1000)
   expect(await footer.find({ type: 'Text', text: 'Existing tail' })).toBeDefined()
 })
