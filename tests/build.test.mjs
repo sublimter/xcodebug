@@ -197,6 +197,37 @@ process.exitCode = 65;`), { mode: 0o755 });
   assert.equal((await stat(outcome.logFile)).mode & 0o777, 0o600);
 });
 
+test("a build settings destination failure reports its cause instead of incompatible Mac targets", async t => {
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-settings-destination-test-"));
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  const output = [
+    "xcodebuild: error: Could not configure request to show build settings: Unable to find a destination matching the provided destination specifier:",
+    "    { platform:iOS, id:test-udid }",
+    ...Array.from({ length: 12 }, (_, index) => `    { platform:iOS Simulator, id:sim-${index}, name:Simulator ${index} }`),
+    'Destinations incompatible with the "Probe" scheme:',
+    "    { platform:macOS, name:My Mac, error:My Mac's macOS platform does not match the app's supported platforms. }",
+    "",
+  ].join("\n");
+  await writeFile(join(bin, "xcodebuild"), `#!/usr/bin/env node\nprocess.stderr.write(${JSON.stringify(output)});\nprocess.exit(64);\n`, { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath}`;
+  t.after(async () => {
+    process.env.PATH = previousPath;
+    await rm(root, { recursive: true, force: true });
+  });
+  const result = await buildForDevice(
+    { scheme: "Probe", configuration: "Debug" },
+    { id: "test-device", udid: "test-udid", name: "Test", state: "connected", physical: true },
+    { logDir: join(root, "logs"), cwd: root, timeoutMs: 5_000 },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.exitCode, 64);
+  assert.match(result.summary, /Unable to find a destination matching the provided destination specifier/);
+  assert.doesNotMatch(result.summary, /My Mac|Simulator 11/);
+  assert.match(await readFile(result.logFile, "utf8"), /My Mac/);
+});
+
 test("scheme separators cannot move build logs or permission changes outside the log directory", async t => {
   const root = await mkdtemp(join(tmpdir(), "xcodebug-build-log-path-"));
   const bin = join(root, "bin");

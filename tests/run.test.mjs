@@ -64,11 +64,34 @@ async function session(t) {
       echo $$ > "$root/device-query.pid"
       exec /bin/sleep 120
     fi
+    if [ -f "$root/device-list" ]; then /bin/cat "$root/device-list"; exit 0; fi
     if [ -f "$root/second-device" ]; then
       printf '%s\\n' '${JSON.stringify({ result: { devices: [DEVICE, SECOND_DEVICE] } })}'
       exit 0
     fi
     printf '%s\\n' '${JSON.stringify({ result: { devices: [DEVICE] } })}' ;;
+  *" device info details "*)
+    selector=''
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = --device ]; then selector="$2"; break; fi
+      shift
+    done
+    printf '%s\\n' "$selector" >> "$root/device-probes"
+    if [ -f "$root/hold-probe-$selector" ]; then
+      echo $$ > "$root/device-probe.pid"
+      exec /bin/sleep 120
+    fi
+    if [ -f "$root/device-probe-exit-$selector" ]; then
+      exit "$(/bin/cat "$root/device-probe-exit-$selector")"
+    fi
+    if [ -f "$root/device-list-after-probe-$selector" ]; then
+      /bin/cp "$root/device-list-after-probe-$selector" "$root/device-list"
+    elif [ -f "$root/device-list-after-probe" ]; then
+      /bin/cp "$root/device-list-after-probe" "$root/device-list"
+    fi
+    if [ -f "$root/device-details-$selector" ]; then /bin/cat "$root/device-details-$selector"; exit 0; fi
+    if [ -f "$root/device-details" ]; then /bin/cat "$root/device-details"; exit 0; fi
+    printf '%s\\n' '${JSON.stringify({ result: DEVICE })}' ;;
   *" device install app "*)
     printf '%s\\n' "$*" >> "$root/installs"
     if [ -f "$root/fail-install" ]; then echo 'fixture install refused' >&2; exit 19; fi
@@ -207,7 +230,8 @@ async function session(t) {
     done ;;
   *) exit 1 ;;
 esac`);
-  await script("xcodebuild", `products=''
+  await script("xcodebuild", `printf '%s\\n' "$*" >> "$root/xcode-queries"
+products=''
 objects=''
 configuration=Debug
 previous=''
@@ -374,6 +398,204 @@ test("standalone CLI builds from cwd and installs the resulting app on the same 
   assert.match(invalid.stderr, /Choose either --workspace or --project/);
   assert.equal(await s.count("builds"), 3);
 });
+
+test("standalone CLI rejects unavailable paired metadata before building or installing", async t => {
+  const s = await session(t);
+  await mkdir(join(s.repo, "Probe.xcodeproj"));
+  await writeFile(join(s.repo, ".xcodebug.json"), JSON.stringify({ project: "Probe.xcodeproj", scheme: "Probe" }));
+  const unavailable = { ...DEVICE, properties: { ...DEVICE.properties, connection: { state: "unavailable" } } };
+  await s.flag("device-list", JSON.stringify({ result: { devices: [unavailable] } }));
+  await s.flag("device-details", JSON.stringify({ result: unavailable }));
+  const result = spawnSync(process.execPath, ["--import", platformPreload,
+    fileURLToPath(new URL("../cli.ts", import.meta.url))], {
+    cwd: s.repo, env: { ...process.env, XCODEBUG_TEST_PLATFORM: "darwin", XCODEBUG_AGENT_DIR: s.context.agentDir },
+    encoding: "utf8", timeout: 10_000,
+  });
+  assert.equal(result.status, 1, result.error?.message ?? result.stdout);
+  assert.match(result.stderr, /No USB-connected physical iOS device/);
+  assert.doesNotMatch(result.stdout + result.stderr, /pod install|showBuildSettings/);
+  assert.equal(await s.count("xcode-queries"), 0);
+  assert.equal(await s.count("installs"), 0);
+  const listed = await s.ok({ action: "devices" });
+  assert.equal(listed.details.diagnostics.selectable, 0);
+});
+
+test("standalone CLI uses verified USB metadata when the device list stays idle", async t => {
+  const s = await session(t);
+  await mkdir(join(s.repo, "Probe.xcodeproj"));
+  await writeFile(join(s.repo, ".xcodebug.json"), JSON.stringify({ project: "Probe.xcodeproj", scheme: "Probe" }));
+  const idle = { ...DEVICE, properties: { ...DEVICE.properties,
+    connection: { state: "disconnected", transportType: "wired" } } };
+  const verified = { ...DEVICE, properties: { ...DEVICE.properties, state: { name: "Verified Test" } } };
+  await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+  await s.flag("device-details", JSON.stringify({ result: verified }));
+  const result = spawnSync(process.execPath, ["--import", platformPreload,
+    fileURLToPath(new URL("../cli.ts", import.meta.url))], {
+    cwd: s.repo, env: { ...process.env, XCODEBUG_TEST_PLATFORM: "darwin", XCODEBUG_AGENT_DIR: s.context.agentDir },
+    encoding: "utf8", timeout: 10_000,
+  });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  assert.match(result.stdout, /build succeeded/);
+  assert.match(result.stdout, /installed/);
+  assert.match(result.stdout, /device: Verified Test/);
+  assert.match(await readFile(join(s.root, "installs"), "utf8"), /--device test-device /);
+});
+
+for (const scenario of [
+  { name: "unavailable pairing metadata", connection: { state: "unavailable" },
+    reply: { ...DEVICE, properties: { ...DEVICE.properties, connection: { state: "unavailable" } } } },
+  { name: "a connected record with no USB transport", connection: { state: "connected" },
+    reply: { ...DEVICE, properties: { ...DEVICE.properties, connection: { state: "connected" } } } },
+  { name: "a probe that reveals Wi-Fi", connection: { state: "disconnected", transportType: "wired" },
+    reply: { ...DEVICE, properties: { ...DEVICE.properties, connection: { state: "connected", transportType: "network" } } } },
+  { name: "a probe for another physical device", connection: { state: "disconnected", transportType: "wired" },
+    reply: SECOND_DEVICE },
+  { name: "invalid probe JSON", connection: { state: "disconnected", transportType: "wired" }, invalid: true },
+]) {
+  test(`an explicit device rejects ${scenario.name} without switching phones`, async t => {
+    const s = await session(t);
+    const selected = { ...DEVICE, properties: { ...DEVICE.properties, connection: scenario.connection } };
+    await s.flag("device-list", JSON.stringify({ result: { devices: [selected, SECOND_DEVICE] } }));
+    await s.flag("device-details", scenario.invalid ? "invalid-json" : JSON.stringify({ result: scenario.reply }));
+    const failed = await s.call({ action: "build", ...s.built });
+    assert.equal(failed.isError, true);
+    assert.equal(failed.details.phase, "device");
+    assert.match(failed.content[0].text, /Test is not available over USB/);
+    assert.equal(await s.count("xcode-queries"), 0);
+    assert.equal(await s.count("installs"), 0);
+  });
+}
+
+test("an explicit idle USB target is verified without selecting the other ready phone", async t => {
+  const s = await session(t);
+  const idle = { ...DEVICE, properties: { ...DEVICE.properties,
+    connection: { state: "disconnected", transportType: "wired" } } };
+  await s.flag("device-list", JSON.stringify({ result: { devices: [idle, SECOND_DEVICE] } }));
+  await s.flag("device-details", JSON.stringify({ result: DEVICE }));
+  const result = await s.ok({ action: "build", ...s.built });
+  assert.equal(result.details.target.deviceId, DEVICE.identifier);
+  assert.equal(result.details.target.udid, DEVICE.properties.hardware.udid);
+  assert.equal(await s.count("builds"), 1);
+});
+
+test("automatic selection rejects multiple USB devices that become ready during a probe", async t => {
+  const s = await session(t);
+  const idle = { ...DEVICE, properties: { ...DEVICE.properties,
+    connection: { state: "disconnected", transportType: "wired" } } };
+  await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+  await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [DEVICE, SECOND_DEVICE] } }));
+  await s.flag("device-details", JSON.stringify({ result: DEVICE }));
+  const { device, ...target } = s.built;
+  const failed = await s.call({ action: "build", ...target });
+  assert.equal(failed.isError, true);
+  assert.equal(failed.details.phase, "device");
+  assert.match(failed.content[0].text, /Multiple physical devices are connected/);
+  assert.equal(await s.count("xcode-queries"), 0);
+});
+
+for (const connection of [
+  { state: "connected", transportType: "network" },
+  { state: "unavailable", transportType: "wired" },
+]) {
+  test("an explicit device rejects a newer " + connection.state + "/" + connection.transportType + " list after a USB probe", async t => {
+    const s = await session(t);
+    const idle = { ...DEVICE, properties: { ...DEVICE.properties,
+      connection: { state: "disconnected", transportType: "wired" } } };
+    const rejected = { ...DEVICE, properties: { ...DEVICE.properties, connection } };
+    await s.flag("device-list", JSON.stringify({ result: { devices: [idle, SECOND_DEVICE] } }));
+    await s.flag("device-details", JSON.stringify({ result: DEVICE }));
+    await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [rejected, SECOND_DEVICE] } }));
+    const failed = await s.call({ action: "build", ...s.built });
+    assert.equal(failed.isError, true);
+    assert.equal(failed.details.phase, "device");
+    assert.match(failed.content[0].text, /Test is not available over USB/);
+    assert.equal(await s.count("builds"), 0);
+    assert.equal(await s.count("installs"), 0);
+  });
+}
+
+for (const retainIdle of [true, false]) {
+  test("automatic selection rejects an idle verified target alongside another ready phone (listed=" + retainIdle + ")", async t => {
+    const s = await session(t);
+    const idle = { ...DEVICE, properties: { ...DEVICE.properties,
+      connection: { state: "disconnected", transportType: "wired" } } };
+    await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+    await s.flag("device-details", JSON.stringify({ result: DEVICE }));
+    await s.flag("device-list-after-probe", JSON.stringify({ result: {
+      devices: retainIdle ? [idle, SECOND_DEVICE] : [SECOND_DEVICE],
+    } }));
+    const { device, ...target } = s.built;
+    const failed = await s.call({ action: "build", ...target });
+    assert.equal(failed.isError, true);
+    assert.match(failed.content[0].text, /Multiple physical devices are connected/);
+    assert.match(failed.content[0].text, /Test/);
+    assert.match(failed.content[0].text, /Second/);
+    assert.equal(await s.count("builds"), 0);
+    assert.equal(await s.count("installs"), 0);
+  });
+}
+
+for (const firstFailure of ["unavailable", "command failure"]) {
+  test("automatic selection continues after the first probe reports " + firstFailure, async t => {
+    const s = await session(t);
+    const unavailable = { ...DEVICE, properties: { ...DEVICE.properties,
+      connection: { state: "unavailable", transportType: "wired" } } };
+    const idleSecond = { ...SECOND_DEVICE, properties: { ...SECOND_DEVICE.properties,
+      connection: { state: "disconnected", transportType: "wired" } } };
+    await s.flag("device-list", JSON.stringify({ result: { devices: [unavailable, idleSecond] } }));
+    await s.flag("device-details-" + DEVICE.properties.hardware.udid, JSON.stringify({ result: unavailable }));
+    await s.flag("device-details-" + SECOND_DEVICE.properties.hardware.udid, JSON.stringify({ result: SECOND_DEVICE }));
+    if (firstFailure === "command failure") await s.flag("device-probe-exit-" + DEVICE.properties.hardware.udid, "1");
+    const { device, ...target } = s.built;
+    const result = await s.ok({ action: "build", ...target });
+    assert.equal(result.details.target.deviceId, SECOND_DEVICE.identifier);
+    assert.equal(result.details.target.udid, SECOND_DEVICE.properties.hardware.udid);
+    assert.equal(await s.count("builds"), 1);
+  });
+}
+
+test("an explicit device keeps hardware identity when the refreshed CoreDevice UUID changes", async t => {
+  const s = await session(t);
+  const idle = { ...DEVICE, properties: { ...DEVICE.properties,
+    connection: { state: "disconnected", transportType: "wired" } } };
+  const canonical = { ...DEVICE, identifier: "canonical-device" };
+  await s.flag("device-list", JSON.stringify({ result: { devices: [idle, SECOND_DEVICE] } }));
+  await s.flag("device-details", JSON.stringify({ result: DEVICE }));
+  await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [canonical, SECOND_DEVICE] } }));
+  const result = await s.ok({ action: "build", ...s.built });
+  assert.equal(result.details.target.deviceId, canonical.identifier);
+  assert.equal(result.details.target.udid, DEVICE.properties.hardware.udid);
+  assert.equal(await s.count("builds"), 1);
+});
+
+for (const cancellation of ["stop", "caller"]) {
+  test(cancellation + " cancellation stops a later device probe before a build or install", { timeout: 20_000 }, async t => {
+    const s = await session(t);
+    const unavailable = { ...DEVICE, properties: { ...DEVICE.properties,
+      connection: { state: "unavailable", transportType: "wired" } } };
+    const idleSecond = { ...SECOND_DEVICE, properties: { ...SECOND_DEVICE.properties,
+      connection: { state: "disconnected", transportType: "wired" } } };
+    await s.flag("device-list", JSON.stringify({ result: { devices: [unavailable, idleSecond] } }));
+    await s.flag("device-details-" + DEVICE.properties.hardware.udid, JSON.stringify({ result: unavailable }));
+    await s.flag("hold-probe-" + SECOND_DEVICE.properties.hardware.udid);
+    const caller = new AbortController();
+    const { device, ...target } = s.built;
+    const running = s.call({ action: "build", ...target }, caller.signal);
+    const pid = await until(() => readFile(join(s.root, "device-probe.pid"), "utf8").then(Number, () => undefined),
+      "the later candidate's probe to start");
+    if (cancellation === "stop") {
+      const stopped = await s.ok({ action: "stop" });
+      assert.notEqual(stopped.details.cleanupPending, true);
+    } else caller.abort();
+    const result = await running;
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /cancelled/);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    assert.equal(getEventListeners(caller.signal, "abort").length, 0);
+    assert.equal(await s.count("builds"), 0);
+    assert.equal(await s.count("installs"), 0);
+  });
+}
 
 test("new CLI processes reuse verified products but reject changed toolchains, products and targets", { timeout: 30_000 }, async t => {
   const s = await session(t);

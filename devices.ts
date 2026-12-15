@@ -41,6 +41,24 @@ export interface DeviceDiagnostics {
   selectable: number;
 }
 
+function isUsbReady(device: DeviceInfo): boolean {
+  return device.physical && device.transport === "wired" && device.state === "connected";
+}
+
+function mergeUsbProbe(devices: DeviceInfo[], probed: DeviceInfo | undefined): void {
+  if (!probed) return;
+  const index = devices.findIndex(device =>
+    device.id === probed.id || (probed.udid !== undefined && device.udid === probed.udid));
+  if (index === -1) {
+    devices.push(probed);
+    return;
+  }
+  const refreshed = devices[index];
+  // Positive USB details can fill an idle list entry, not override a newer rejection.
+  if (refreshed.physical && refreshed.transport !== "network" && refreshed.state !== "unavailable" &&
+      !isUsbReady(refreshed)) devices[index] = probed;
+}
+
 export function diagnoseDevices(devices: DeviceInfo[]): DeviceDiagnostics {
   return {
     total: devices.length,
@@ -49,7 +67,7 @@ export function diagnoseDevices(devices: DeviceInfo[]): DeviceDiagnostics {
     wired: devices.filter(device => device.transport === "wired").length,
     network: devices.filter(device => device.transport === "network").length,
     connected: devices.filter(device => device.state === "connected").length,
-    selectable: devices.filter(device => device.physical && device.transport !== "network").length,
+    selectable: devices.filter(isUsbReady).length,
   };
 }
 
@@ -118,7 +136,7 @@ export interface DeviceResolution {
 }
 
 export async function resolveDevice(selector?: string): Promise<DeviceResolution> {
-  const devices = await listDevices();
+  let devices = await listDevices();
   /**
    * USB only, by policy.
    *
@@ -127,7 +145,7 @@ export async function resolveDevice(selector?: string): Promise<DeviceResolution
    * is plugged in and healthy, while a Wi-Fi device can read `connected` and
    * then drop mid-run. Neither state is trustworthy on its own, so the
    * transport decides: only `wired` is accepted, and an ambiguous device is
-   * probed once to bring its tunnel up before giving up.
+   * probed once to verify its USB tunnel before checking other candidates.
    */
   const isUsb = (device: DeviceInfo): boolean => device.transport === "wired";
   const wifi = (device: DeviceInfo): boolean => device.transport === "network";
@@ -161,13 +179,22 @@ export async function resolveDevice(selector?: string): Promise<DeviceResolution
           `Connect the cable and retry.\n${describeDevices(devices)}`,
       );
     }
-    return { device: match, devices };
+    if (isUsbReady(match)) return { device: match, devices };
+    const probed = await probeDevice(match);
+    const refreshed = await listDevices();
+    mergeUsbProbe(refreshed, probed);
+    const ready = refreshed.find(device =>
+      (device.id === match.id || (match.udid !== undefined && device.udid === match.udid)) && isUsbReady(device));
+    if (ready) return { device: ready, devices: refreshed };
+    throw new Error(
+      `${match.name} is not available over USB. Connect the cable, unlock and trust the device, then retry.\n` +
+        describeDevices(refreshed),
+    );
   }
 
-  // Only USB-attached hardware, in either tunnel state: a wired device whose
-  // tunnel is idle is still the right target and will come up when used.
+  // A cached paired record is not evidence of a live USB connection.
   const candidates = devices.filter((device) => device.physical && !wifi(device));
-  const ready = candidates.filter((device) => device.state === "connected");
+  const ready = candidates.filter(isUsbReady);
   if (ready.length === 1) return { device: ready[0], devices };
   if (ready.length > 1) {
     throw new Error(
@@ -175,23 +202,19 @@ export async function resolveDevice(selector?: string): Promise<DeviceResolution
     );
   }
 
-  // Nothing reports `connected`. A wired device is almost always just asleep
-  // from CoreDevice's point of view - one direct query opens the tunnel - so
-  // probe before declaring the device absent.
-  const wired = candidates.find(isUsb) ?? candidates[0];
-  if (wired) {
-    const probed = await probeDevice(wired);
-    const refreshed = await listDevices();
-    const nowReady = refreshed.filter((device) => device.physical && !wifi(device) && device.state === "connected");
-    if (nowReady.length >= 1) {
-      const picked = nowReady.find((device) => device.udid === wired.udid) ?? nowReady[0]!;
-      return { device: picked, devices: refreshed };
+  // Try other candidates if a cached or unusable device cannot open its USB tunnel.
+  candidates.sort((left, right) => Number(isUsb(right)) - Number(isUsb(left)));
+  for (const candidate of candidates) {
+    const probed = await probeDevice(candidate);
+    devices = await listDevices();
+    mergeUsbProbe(devices, probed);
+    const nowReady = devices.filter(isUsbReady);
+    if (nowReady.length > 1) {
+      throw new Error(
+        `Multiple physical devices are connected; pass device: <name|udid>.\n${describeDevices(nowReady)}`,
+      );
     }
-    // The probe answered, so devicectl can still address this device even
-    // though `list` keeps calling the tunnel idle. Using it is better than
-    // failing a run that would have worked. A probe that failed says nothing
-    // about the device, so it must not be read as "present".
-    if (probed) return { device: wired, devices: refreshed };
+    if (nowReady.length === 1) return { device: nowReady[0], devices };
   }
 
   // xcodebug only ever targets real hardware: the build destination is
@@ -215,14 +238,20 @@ export async function resolveDevice(selector?: string): Promise<DeviceResolution
  * identifier. `device info details` does exactly that and is read-only, so the
  * probe cannot disturb a run.
  */
-async function probeDevice(device: DeviceInfo): Promise<boolean> {
+async function probeDevice(device: DeviceInfo): Promise<DeviceInfo | undefined> {
   const target = device.udid ?? device.id;
   const result = await runCommand(
     "xcrun",
-    ["devicectl", "device", "info", "details", "--device", target],
+    ["devicectl", "device", "info", "details", "--device", target, "--json-output", "-"],
     { timeoutMs: 45_000 },
   );
-  return result.code === 0;
+  if (result.code !== 0 || result.timedOut || result.truncated) return;
+  // Cached details for an unavailable paired device can also exit successfully.
+  let verified: DeviceInfo | undefined;
+  try { verified = toDevice(asRecord(JSON.parse(result.stdout)).result); } catch { return; }
+  if (!verified || !isUsbReady(verified)) return;
+  if (verified.id !== device.id && (!device.udid || verified.udid !== device.udid)) return;
+  return verified;
 }
 
 /**

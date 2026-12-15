@@ -214,9 +214,12 @@ export async function buildForDevice(
       let values: Record<string, unknown>;
       let appPath: string;
       try {
-        if (settings.code !== 0 || settings.truncated) {
-          throw new Error(settings.truncated ? "xcodebuild -showBuildSettings output was truncated." :
-            `xcodebuild -showBuildSettings failed (exit ${settings.code}): ${lastLines(settings.stderr || settings.stdout, 5)}`);
+        if (settings.truncated) throw new Error("xcodebuild -showBuildSettings output was truncated.");
+        if (settings.code !== 0) {
+          const diagnostics = new BuildDiagnostics();
+          diagnostics.update(settings.stderr || settings.stdout);
+          const message = diagnostics.result().lines.join("\n") || lastLines(settings.stderr || settings.stdout, 5);
+          throw new Error(`xcodebuild -showBuildSettings failed (exit ${settings.code}): ${message}`);
         }
         const rows: unknown = JSON.parse(settings.stdout);
         const selected = appBuildSettings(rows, target.scheme);

@@ -214,7 +214,7 @@ that prefer structured results still receive diagnostics and log lines.
 Appended commands also expose their run `verdict` and command summary in these results.
 
 `devices` adds `diagnostics` with counts for physical devices, simulators,
-USB/network transports, connected devices, and selectable physical targets.
+USB/network transports, connected devices, and physical targets ready over USB.
 Simulators remain visible for diagnosis and are never selected for execution.
 `status` keeps the full `captures` list and adds `summary` counts for running,
 ended, console, and syslog captures plus the active capture ID.
@@ -368,8 +368,14 @@ the Git worktree root wins. Outside Git, only the invocation directory is checke
 }
 ```
 
-`device` may be a name, UDID, ECID or CoreDevice uuid. With one physical device
-connected it can be omitted.
+`device` may be a name, UDID or CoreDevice UUID. With one physical device ready
+over USB it can be omitted. An idle or uncertain connection is probed before
+selection. A successful command that only returns cached pairing information
+does not make an unavailable device selectable. A newer Wi-Fi or unavailable
+record rejects an earlier USB probe. If no target is ready, automatic selection
+checks other candidates after an unsuccessful probe. Multiple devices confirmed
+ready by the combined results require a selector. An explicit selection never
+switches to another phone.
 
 Configured workspace, project and derived-data paths are relative to this file;
 explicit paths and relative `xcodebuildArgs` are resolved by the invocation
