@@ -24,10 +24,39 @@ case " $* " in
     touch '${root}/install-started'
     while [ ! -f '${root}/install-release' ]; do /bin/sleep 0.05; done
     exit 0 ;;
+  *" device info apps "*)
+    printf '%s\\n' '{"result":{"apps":[{"bundleIdentifier":"test.probe","url":"file:///private/X/Probe.app/"}]}}'
+    exit 0 ;;
+  *" device info processes "*)
+    if [ -f '${root}/console-app-pid' ]; then
+      printf '{"result":{"runningProcesses":[{"executable":"file:///private/X/Probe.app/Probe","processIdentifier":%s}]}}\\n' "$(/bin/cat '${root}/console-app-pid')"
+    else
+      printf '%s\\n' '{"result":{"runningProcesses":[]}}'
+    fi
+    exit 0 ;;
   *" device process launch "*)
+    result_file=''
+    while [ "$#" -gt 1 ]; do
+      if [ "$1" = --json-output ]; then result_file="$2"; break; fi
+      shift
+    done
+    echo launched >> '${root}/console-launches'
+    launch_count=$(/usr/bin/wc -l < '${root}/console-launches' | /usr/bin/tr -d ' ')
+    app_pid=$((1233 + launch_count))
+    printf '%s\\n' "$app_pid" > '${root}/console-app-pid'
+    write_launch_result() {
+      if [ -n "$result_file" ]; then
+        printf '{"info":{"commandType":"devicectl.device.process.launch","outcome":"success"},"result":{"process":{"processIdentifier":%s,"executable":"/private/X/Probe.app/Probe"}}}\\n' "$app_pid" > "$result_file"
+      fi
+    }
+    trap '/bin/rm -f "${root}/console-app-pid"; write_launch_result; exit 0' TERM
     printf '%s\\n' 'Launched application with test.probe bundle identifier.' 'Waiting for the application to terminate…'
     while [ ! -f '${root}/emit-app-log' ]; do
-      if [ -f '${root}/drop-console' ]; then /bin/rm '${root}/drop-console'; exit 0; fi
+      if [ -f '${root}/drop-console' ]; then
+        /bin/rm '${root}/drop-console'
+        write_launch_result
+        exit 0
+      fi
       /bin/sleep 0.05
     done
     printf '%s\\n' '[xcodebug] App log from fixture' >&2
@@ -318,8 +347,9 @@ done
   });
   await t.test("Claude waits for App logs across bridge reconnects and clears on stop", async () => {
     try {
+      // The prebuilt fixture has no Info.plist; provide its executable explicitly.
       const launched = await action({ action: "launch", device: "test-device", appPath: "/test/Probe.app",
-        bundleId: "test.probe", dualChannel: false });
+        bundleId: "test.probe", processName: "Probe", dualChannel: false });
       assert.ok(!launched.isError, launched.content[0].text);
       const quiet = await waitForSnapshot(value => value.rows.some(row => row.includes("Waiting for the application")));
       assert.match(quiet.live.status, /capturing/);
