@@ -278,7 +278,7 @@ export interface ProcessLookup {
 
 export async function lookupProcess(
   device: DeviceInfo,
-  executableName: string,
+  executableName: string | undefined,
   options: { attempts?: number; delayMs?: number; signal?: AbortSignal; installedPath: string },
 ): Promise<ProcessLookup> {
   const attempts = Math.max(1, options.attempts ?? 3);
@@ -298,7 +298,7 @@ export async function lookupProcess(
 
 async function findProcessPidOnce(
   device: DeviceInfo,
-  executableName: string,
+  executableName: string | undefined,
   installedPath: string,
   signal?: AbortSignal,
 ): Promise<ProcessLookup> {
@@ -323,7 +323,7 @@ async function findProcessPidOnce(
     const entry = asRecord(raw);
     const executable = devicePath(entry.executable);
     const candidate = entry.processIdentifier;
-    if (!executable || basename(executable) !== executableName || typeof candidate !== "number" ||
+    if (!executable || (executableName !== undefined && basename(executable) !== executableName) || typeof candidate !== "number" ||
       !Number.isSafeInteger(candidate) || candidate <= 0) continue;
     if (dirname(executable) !== installedPath) continue;
     if (pid !== undefined && pid !== candidate) return { queryFailed: true };

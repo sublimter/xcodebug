@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import xcodebug from "../index.ts";
 import { parseCommandArgs, parameters, validateParameters } from "../parameters.ts";
 import { runtimeVersion } from "../version.ts";
+import { mockPlatform } from "./platform-host.mjs";
 
 test("slash arguments preserve quoted shell commands, typed JSON and explicit actions", () => {
   assert.deepEqual({ ...parseCommandArgs(`action=build --force false xcodebuildArgs='["-quiet","A=B C"]'`) }, {
@@ -158,4 +162,95 @@ test("native IR constructors project typed arguments and strict validation to JS
 test("native slash commands still reject the MCP-only working directory", () => {
   assert.throws(() => parseCommandArgs("launch cwd=/tmp"), /unknown parameter.*cwd/);
   assert.throws(() => parseCommandArgs("launch context=0"), /context requires action=logs/);
+});
+
+test("changes=true normalizes launch and build into a command-free dry run", () => {
+  for (const command of ["changes=true", "--changes", "launch changes=true", "build --changes true", "action=launch changes=true", "changes changes=true"]) {
+    assert.equal(parseCommandArgs(command).action, "changes", command);
+  }
+  for (const action of ["changes", "launch", "build"]) {
+    const input = Object.freeze({ action, changes: true });
+    assert.equal(validateParameters(input).action, "changes");
+    for (const command of ["", "touch forbidden"]) {
+      assert.throws(() => validateParameters({ action, changes: true, command }), /read-only.*command/);
+    }
+  }
+  assert.throws(() => parseCommandArgs('changes command=""'), /read-only.*command/);
+  assert.throws(() => parseCommandArgs('launch changes=true command="touch forbidden"'), /read-only.*command/);
+  for (const action of ["install", "restart", "stop", "await", "cleanup"]) {
+    assert.throws(() => validateParameters({ action, changes: true }), /changes=true requires/);
+  }
+  assert.equal(parseCommandArgs("launch changes=false").action, "launch");
+});
+
+test("cleanup accepts only local storage scope and an explicit apply boolean", () => {
+  assert.deepEqual({ ...parseCommandArgs("cleanup") }, { action: "cleanup", apply: false });
+  assert.deepEqual({ ...parseCommandArgs("cleanup scope=products --apply push=off") },
+    { action: "cleanup", scope: "products", apply: true, push: "off" });
+  assert.deepEqual({ ...parseCommandArgs("cleanup --apply false") }, { action: "cleanup", apply: false });
+  for (const scope of ["logs", "products", "cache"]) {
+    assert.deepEqual(validateParameters(Object.freeze({ action: "cleanup", scope })), { action: "cleanup", scope, apply: false });
+  }
+  for (const scope of ["all", "", "../logs"]) assert.throws(() => validateParameters({ action: "cleanup", scope }), /scope/);
+  for (const apply of ["true", 1, null]) assert.throws(() => validateParameters({ action: "cleanup", apply }), /apply/);
+  for (const push of ["context", "wake"]) assert.throws(() => validateParameters({ action: "cleanup", push }), /push=off/);
+  for (const [key, spec] of Object.entries(parameters.properties)) {
+    if (["action", "scope", "apply", "push"].includes(key)) continue;
+    const value = spec.type === "boolean" ? false : spec.type === "integer" || spec.type === "number" ? 1
+      : spec.type === "array" ? [] : spec.type === "object" ? {} : key === "format" ? "text" : "";
+    assert.throws(() => validateParameters({ action: "cleanup", [key]: value }), new RegExp(`cleanup does not accept ${key}`), key);
+  }
+  for (const action of ["launch", "changes", "logs", "stop"]) {
+    assert.throws(() => validateParameters({ action, scope: "logs" }), /scope and apply require action=cleanup/);
+    assert.throws(() => validateParameters({ action, apply: false }), /scope and apply require action=cleanup/);
+  }
+});
+
+test("native dry runs use the changes action without writing or running build, pod, install or launch commands", async t => {
+  mockPlatform(t, "darwin");
+  const fixture = await mkdtemp(join(tmpdir(), "xcodebug-native-dry-run-"));
+  const root = join(fixture, "project"), agentDir = join(fixture, "agent"), bin = join(fixture, "bin");
+  await mkdir(root);
+  await mkdir(agentDir);
+  await mkdir(bin);
+  await writeFile(join(root, "Probe.swift"), "let probe = 1\n");
+  await writeFile(join(root, "Podfile"), "# no pods\n");
+  const marker = join(fixture, "forbidden-command");
+  for (const name of ["xcodebuild", "xcrun", "pod", "idevicesyslog"]) {
+    await writeFile(join(bin, name), `#!/bin/sh\nprintf '%s' '${name}' > '${marker}'\nexit 91\n`, { mode: 0o755 });
+  }
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath}`;
+  let tool, slash;
+  const messages = [], hooks = new Map();
+  xcodebug({ cwd: root, registerTool(value) { tool = value; }, registerCommand(_, value) { slash = value.handler; },
+    on(name, handler) { hooks.set(name, handler); }, sendMessage(value) { messages.push(value); } });
+  t.after(async () => {
+    try { await hooks.get("session_shutdown")?.(); } finally {
+      process.env.PATH = previousPath;
+      await rm(fixture, { recursive: true, force: true });
+    }
+  });
+  const ctx = { cwd: root, agentDir, hasUI: false, ui: { notify() {}, setStatus() {}, setWidget() {} } };
+  const before = (await readdir(fixture, { recursive: true })).sort();
+  await slash("changes=true", ctx);
+  assert.equal(messages.at(-1).details.action, "changes");
+  assert.equal(messages.at(-1).details.isError, false, messages.at(-1).content);
+  assert.match(messages.at(-1).content, /rebuild needed:/);
+  for (const action of ["launch", "build"]) {
+    const result = await tool.execute("dry-run", { action, changes: true, installPods: true, force: true }, undefined, undefined, ctx);
+    assert.notEqual(result.isError, true, result.content[0].text);
+    assert.equal(result.details.action, "changes");
+    assert.match(result.content[0].text, /rebuild needed:/);
+  }
+  await assert.rejects(access(marker), { code: "ENOENT" });
+  assert.deepEqual((await readdir(fixture, { recursive: true })).sort(), before, "a dry run must not create logs, cache or product directories");
+  assert.equal(await readFile(join(root, "Probe.swift"), "utf8"), "let probe = 1\n");
+  const untouched = new Proxy({}, { get() { assert.fail("invalid input must not inspect the execution context"); } });
+  for (const args of [{ action: "launch", changes: true, command: `touch '${marker}'` },
+    { action: "stop", changes: true }, { action: "cleanup", apply: true, command: `touch '${marker}'` },
+    { action: "cleanup", captureId: "missing", apply: true }]) {
+    await assert.rejects(tool.execute("invalid", args, undefined, undefined, untouched), /invalid arguments \(no action started\)/);
+  }
+  await assert.rejects(access(marker), { code: "ENOENT" });
 });

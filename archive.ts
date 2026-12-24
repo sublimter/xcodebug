@@ -16,9 +16,9 @@
  */
 import { constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, rm, rmdir, stat, unlink, utimes } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { runCommand, timestamp } from "./exec.ts";
-import { BUILD_RECEIPT_NAME, pruneBuildCaches } from "./build-cache.ts";
+import { BUILD_RECEIPT_NAME, pruneBuildCaches, referencedBuilds } from "./build-cache.ts";
 
 export interface ArchiveResult {
   ok: boolean;
@@ -260,6 +260,77 @@ export async function pruneLogs(logDir: string, maxAgeMs: number, signal?: Abort
   return maintenanceComplete;
 }
 
+export const STORAGE_RETENTION = 30 * 24 * 60 * 60 * 1000;
+type StorageBucket = { bytes: number; eligibleBytes: number; removedBytes: number; eligible: number; removed: number; protected: number; skipped: number };
+function emptyBucket(): StorageBucket { return { bytes: 0, eligibleBytes: 0, removedBytes: 0, eligible: 0, removed: 0, protected: 0, skipped: 0 }; }
+function diskBytes(info: Stats): number { return Number.isSafeInteger(info.blocks) ? info.blocks * 512 : info.size; }
+async function allocatedSize(path: string): Promise<number> {
+  const info = await lstat(path);
+  if (!info.isDirectory()) return diskBytes(info);
+  let total = diskBytes(info);
+  for (const entry of await readdir(path, { withFileTypes: true })) total += await allocatedSize(join(path, entry.name));
+  return total;
+}
+
+export async function manageStorage(logDir: string, options: {
+  scope?: "logs" | "products" | "cache"; apply?: boolean; automatic?: boolean; maxAgeMs?: number; signal?: AbortSignal; protectedLogs?: ReadonlySet<string>;
+} = {}) {
+  const apply = options.apply === true;
+  const report = { root: logDir, apply, busy: false, logs: emptyBucket(), products: emptyBucket(), cache: emptyBucket() };
+  const info = await lstat(logDir).catch(error => error.code === "ENOENT" ? undefined : Promise.reject(error));
+  if (!info) return report;
+  if (!info.isDirectory() || (info.mode & 0o077) !== 0 || (process.getuid && info.uid !== process.getuid())) {
+    throw new Error(`Storage cleanup requires a private xcodebug directory: ${logDir}`);
+  }
+  const cutoff = Date.now() - (options.maxAgeMs ?? STORAGE_RETENTION);
+  const referenced = await referencedBuilds(logDir);
+  const protectedProducts = new Set(referenced.map(build => resolve(dirname(build.appPath))));
+  const protectedLogs = new Set(referenced.flatMap(build => build.logFile ? [basename(build.logFile)] : []));
+  if (options.scope !== "cache") {
+    for (const name of await readdir(logDir)) {
+      options.signal?.throwIfAborted();
+      const path = join(logDir, name);
+      const product = PRODUCT_DIRECTORY.test(name);
+      const owned = OWN_LOG.test(name);
+      const result = name.startsWith(".xcodebug-launch-");
+      const diagnostics = DIAGNOSTIC_DIRECTORY.test(name);
+      if (options.scope === "products" ? !product : options.scope === "logs" ? !(owned || result || diagnostics) : !(product || owned || result || diagnostics)) continue;
+      const bucket = product ? report.products : report.logs;
+      try {
+        const item = await lstat(path);
+        if (product && protectedProducts.has(resolve(path))) { bucket.protected++; continue; }
+        if (!product && protectedLogs.has(name)) { bucket.protected++; continue; }
+        if (item.mtimeMs >= cutoff && !product) { bucket.protected++; continue; }
+        bucket.bytes += await allocatedSize(path);
+        if (product) {
+          if (apply) await pruneBuildProduct(path, Date.now() - 24 * 60 * 60 * 1000);
+        } else if (result) {
+          if (apply) await pruneLaunchResult(path, cutoff);
+        } else if (diagnostics) {
+          if (apply) await pruneDiagnosticBundle(path, cutoff);
+        } else if (apply) {
+          await rm(path, { force: true });
+        }
+        bucket.eligible++;
+        if (apply) bucket.removed++;
+      } catch { options.signal?.throwIfAborted(); bucket.skipped++; }
+    }
+  }
+  if (options.scope !== "logs" && options.scope !== "products") {
+    if (!await pruneBuildCaches(logDir, cutoff, options.signal, apply, report.cache)) report.busy = true;
+  }
+  return report;
+}
+
+export function describeStorage(report: Awaited<ReturnType<typeof manageStorage>>, scope?: "logs" | "products" | "cache"): string {
+  const rows = (["logs", "products", "cache"] as const).filter(key => !scope || key === scope).map(key => {
+    const item = report[key];
+    return `${key}: ${item.bytes} bytes · ${item.eligible} eligible · ${item.removed} removed · ${item.protected} retained · ${item.skipped} skipped`;
+  });
+  return [`Xcodebug storage · ${report.root}`, ...rows, report.apply ? "Cleanup applied." : "Preview only. No files removed; use apply=true to remove eligible files."].join("\n");
+}
+
+/** Recursive size of a file or directory, in bytes. */
 /** Recursive size of a file or directory, in bytes. */
 async function sizeOf(path: string): Promise<number> {
   const info = await stat(path);

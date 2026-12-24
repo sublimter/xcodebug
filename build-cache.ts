@@ -7,7 +7,29 @@ import { setTimeout as delay } from "node:timers/promises";
 import { asRecord, asString, prepareLogDirectory, runCommand, withCommandLock } from "./exec.ts";
 
 const CACHE_BUDGET = 20 * 1024 ** 3;
+export const STORAGE_DAY = 86_400_000;
+export const PRODUCT_DIRECTORY = /^\.xcodebug-products-[a-zA-Z0-9]{6}$/;
 
+export const allocatedBytes = (info: Stats): number => Number.isSafeInteger(info.blocks) && info.blocks >= 0
+  ? info.blocks * 512 : info.size;
+
+export async function storageBytes(path: string, signal?: AbortSignal, seen = new Set<string>()): Promise<number> {
+  signal?.throwIfAborted();
+  const info = await lstat(path);
+  signal?.throwIfAborted();
+  if (!info.isDirectory() && info.nlink > 1) {
+    const key = `${info.dev}:${info.ino}`;
+    if (seen.has(key)) return 0;
+    seen.add(key);
+  }
+  let bytes = allocatedBytes(info);
+  if (info.isDirectory()) {
+    for (const entry of await readdir(path)) bytes += await storageBytes(join(path, entry), signal, seen);
+  }
+  return bytes;
+}
+
+/** BSD flock and Linux flock both hold the lock on the inherited open file description. */
 function isPrivateDirectory(info: Stats): boolean {
   return info.isDirectory() && (info.mode & 0o077) === 0 && (!process.getuid || info.uid === process.getuid());
 }
@@ -20,79 +42,74 @@ async function cacheEntry(path: string): Promise<Stats | undefined> {
   }
 }
 
-async function fitsBudget(path: string, remaining: number, signal?: AbortSignal): Promise<number> {
-  const pending = [path];
-  for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
-    signal?.throwIfAborted();
-    const info = await lstat(current);
-    signal?.throwIfAborted();
-    remaining -= info.size;
-    if (remaining < 0) return remaining;
-    if (info.isDirectory()) {
-      const entries = await readdir(current);
-      signal?.throwIfAborted();
-      for (const name of entries) pending.push(join(current, name));
-    }
-  }
-  return remaining;
+export function storageBucket() {
+  return { bytes: 0, eligibleBytes: 0, removedBytes: 0, eligible: 0, removed: 0, protected: 0, skipped: 0 };
 }
 
-/** Returns false when another sweep already holds the maintenance lock. */
-export async function pruneBuildCaches(logDir: string, cutoff: number, signal?: AbortSignal): Promise<boolean> {
-  signal?.throwIfAborted();
+/** Measure outside each target lock; revalidate before evicting. Preview never writes a lock marker. */
+export async function pruneBuildCaches(logDir: string, cutoff: number, signal?: AbortSignal,
+  apply = true, report = storageBucket()): Promise<boolean> {
   const cache = join(logDir, ".xcodebug-build-cache");
-  const parent = await cacheEntry(logDir);
-  signal?.throwIfAborted();
-  if (!parent || !isPrivateDirectory(parent)) return true;
-  const directory = await cacheEntry(cache);
-  signal?.throwIfAborted();
-  if (!directory || !isPrivateDirectory(directory)) return true;
-  // A second sweep would mistake the first sweep's locks for active builds.
-  const completed = await withCacheLock(cache, signal, async () => {
-    const entries: Array<{ root: string; lastUsed: number }> = [];
+  const parent = await cacheEntry(logDir), directory = await cacheEntry(cache);
+  if (!parent || !isPrivateDirectory(parent) || !directory || !isPrivateDirectory(directory)) return true;
+  const sweep = async () => {
+    const entries = [];
     for (const key of await readdir(cache)) {
       signal?.throwIfAborted();
       if (!/^[a-f0-9]{64}$/.test(key)) continue;
       const root = join(cache, key);
-      const info = await cacheEntry(root);
-      signal?.throwIfAborted();
-      if (!info || !isPrivateDirectory(info)) continue;
-      const products = await cacheEntry(join(root, "Products"));
-      if (products && isPrivateDirectory(products)) entries.push({ root, lastUsed: products.mtimeMs });
-    }
-    entries.sort((a, b) => b.lastUsed - a.lastUsed);
-    let remaining = CACHE_BUDGET;
-    for (const { root, lastUsed } of entries) {
-      signal?.throwIfAborted();
       try {
-        await withCacheLock(root, signal, async () => {
-          const paths = [join(root, "DerivedData"), join(root, "Products")];
-          const [data, products] = await Promise.all(paths.map(cacheEntry));
-          if (!products || !isPrivateDirectory(products) || products.mtimeMs !== lastUsed ||
-              (data && (!data.isDirectory() || data.uid !== products.uid))) return;
-          if (lastUsed >= cutoff) {
-            let available = await fitsBudget(paths[1], remaining, signal);
-            if (data && available >= 0) available = await fitsBudget(paths[0], available, signal);
-            if (available >= 0) {
-              remaining = available;
-              return;
-            }
-          }
-          // Keep the coordination directory stable for builders waiting on this key.
-          for (const path of paths) {
-            signal?.throwIfAborted();
-            await rm(path, { recursive: true, force: true });
-          }
-        }, { onBusy: () => undefined, reclaimBefore: cutoff });
-      } catch {
-        signal?.throwIfAborted();
-        // Unreadable or replaced caches are left alone.
+        const owner = await lstat(root);
+        if (!isPrivateDirectory(owner)) continue;
+        const products = join(root, "Products"), data = join(root, "DerivedData");
+        const before = await cacheEntry(products), derived = await cacheEntry(data);
+        if (!before || !isPrivateDirectory(before) || (derived && (!derived.isDirectory() || derived.uid !== before.uid))) continue;
+        const seen = new Set<string>();
+        const bytes = await storageBytes(products, signal, seen) + (derived ? await storageBytes(data, signal, seen) : 0);
+        report.bytes += bytes;
+        entries.push({ root, owner, products, data, before, derived, bytes });
+      } catch { signal?.throwIfAborted(); report.skipped++; }
+    }
+    entries.sort((a, b) => a.before.mtimeMs - b.before.mtimeMs);
+    let remaining = report.bytes;
+    const target = remaining > CACHE_BUDGET ? CACHE_BUDGET * 0.8 : CACHE_BUDGET;
+    for (const { root, owner, products, data, before, derived, bytes } of entries) {
+      signal?.throwIfAborted();
+      const busy = () => { report.protected++; };
+      if (before.mtimeMs >= cutoff && (remaining <= target || before.mtimeMs >= Date.now() - 3 * STORAGE_DAY)) {
+        busy();
+        continue;
       }
+      try {
+        const inspect = async () => {
+          const current = await lstat(root), now = await cacheEntry(data);
+          if (current.dev !== owner.dev || current.ino !== owner.ino || !isPrivateDirectory(current) ||
+              !same(await lstat(products), before) || (derived ? !now || !same(derived, now) : now)) return busy();
+          if (apply) {
+            signal?.throwIfAborted();
+            if (derived) await rm(data, { recursive: true, force: true });
+            await rm(products, { recursive: true, force: true });
+            report.removed++;
+            report.removedBytes += bytes;
+          }
+          report.eligible++;
+          report.eligibleBytes += bytes;
+          remaining -= bytes;
+        };
+        if (apply) await withCacheLock(root, signal,
+          () => withStorageLock(root, signal, inspect, busy), { onBusy: busy, reclaimBefore: cutoff });
+        else {
+          const lock = join(root, "lock");
+          if (await cacheEntry(lock) && (await readdir(lock)).length) busy();
+          else if (osType() === "Windows_NT") await inspect();
+          else await withStorageLock(root, signal, inspect, busy);
+        }
+      } catch { signal?.throwIfAborted(); report.skipped++; }
     }
     return true;
-  }, { onBusy: () => false, startTime: await lockOwnerStartTime(process.pid, signal) });
-  signal?.throwIfAborted();
-  return completed;
+  };
+  return apply ? withCacheLock(cache, signal, sweep, { onBusy: () => false,
+    startTime: await lockOwnerStartTime(process.pid, signal) }) : sweep();
 }
 
 const same = (a: Stats, b: Stats): boolean => a.dev === b.dev && a.ino === b.ino
@@ -189,7 +206,7 @@ export async function withBuildCache<T>(directory: string, signal: AbortSignal |
       const now = new Date();
       await lutimes(products, now, now).catch(() => {});
     }
-  }, { onWait });
+  }, { onWait, startTime: await lockOwnerStartTime(process.pid, signal) });
 }
 
 export interface CachedBuild {
@@ -208,6 +225,10 @@ function receiptAddress(logDir: string, key: string) {
 /** Undefined means no receipt; an empty receipt prevents recovery of an invalidated older build. */
 export async function readBuildReceipt(logDir: string, key: string): Promise<BuildReceipt | undefined> {
   const { path, digest } = receiptAddress(logDir, key);
+  return readReceipt(path, digest);
+}
+
+async function readReceipt(path: string, digest: string): Promise<BuildReceipt | undefined> {
   try {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -228,6 +249,16 @@ export async function readBuildReceipt(logDir: string, key: string): Promise<Bui
     if (error instanceof SyntaxError || ["ELOOP", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) return {};
     throw error;
   }
+}
+
+export async function referencedBuilds(logDir: string): Promise<CachedBuild[]> {
+  const builds: CachedBuild[] = [];
+  for (const name of await readdir(logDir)) {
+    if (!BUILD_RECEIPT_NAME.test(name) || !name.endsWith(".json")) continue;
+    const receipt = await readReceipt(join(logDir, name), name.slice(".xcodebug-build-".length, -5));
+    if (receipt?.build) builds.push(receipt.build);
+  }
+  return builds;
 }
 
 /** Omit build to invalidate a prior receipt before starting another build. */
@@ -332,7 +363,7 @@ async function withCacheLock<T>(root: string, signal: AbortSignal | undefined, w
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
-        if (onBusy && ((await cacheEntry(lock))?.mtimeMs ?? 0) >= reclaimBefore) return onBusy();
+        if (onBusy && ((await cacheEntry(lock))?.mtimeMs ?? 0) >= reclaimBefore && (await readdir(lock)).length) return onBusy();
         if (await removeDeadLock(lock, signal)) continue;
         if (onBusy) return onBusy();
         if (!notified) { notified = true; onWait?.(); }

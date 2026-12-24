@@ -4,11 +4,15 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import xcodebug from "./index.ts";
-import { asRecord, asString } from "./exec.ts";
+import { asRecord, asString, combineSignals } from "./exec.ts";
 import { installApp } from "./xcode.ts";
 
 async function main(signal: AbortSignal): Promise<number> {
-  const { values: { help, ...selection } } = parseArgs({
+  const argv = process.argv.slice(2);
+  const cleanup = argv[0] === "cleanup";
+  const { values: { help, ...selection } } = cleanup ? parseArgs({ args: argv.slice(1), options: {
+    help: { type: "boolean", short: "h" }, scope: { type: "string" }, apply: { type: "boolean" },
+  } }) : parseArgs({ args: argv,
     options: {
       help: { type: "boolean", short: "h" },
       device: { type: "string" },
@@ -19,14 +23,14 @@ async function main(signal: AbortSignal): Promise<number> {
     },
   });
   if (help) {
-    console.log("Usage: xcodebug [--device DEVICE] [--scheme SCHEME] [--workspace PATH | --project PATH] [--configuration NAME]");
-    console.log("Build and install from the current directory on a physical iOS device.");
+    if (!cleanup) console.log("Usage: xcodebug [--device DEVICE] [--scheme SCHEME] [--workspace PATH | --project PATH] [--configuration NAME]\nBuild and install from the current directory on a physical iOS device.");
+    console.log("xcodebug cleanup [--scope logs|products|cache] [--apply]\nPreview eligible files in this CLI's store; --apply removes them.");
     return 0;
   }
   for (const [key, value] of Object.entries(selection)) {
-    if (!value?.trim()) throw new Error(`--${key} requires a non-empty value.`);
+    if (typeof value === "string" && !value.trim()) throw new Error(`--${key} requires a non-empty value.`);
   }
-  if (selection.workspace && selection.project) throw new Error("Choose either --workspace or --project.");
+  if ("workspace" in selection && selection.workspace && selection.project) throw new Error("Choose either --workspace or --project.");
 
   let execute: ToolDefinition["execute"] | undefined;
   const host: Pick<ExtensionAPI, "registerTool" | "registerCommand" | "on"> = {
@@ -44,6 +48,12 @@ async function main(signal: AbortSignal): Promise<number> {
     hasUI: false,
     ui: { notify() { console.error("Build is still running. Press Ctrl-C to cancel."); } },
   } as unknown as ExtensionToolContext;
+  if (cleanup) {
+    const result = await runTool("cli-cleanup", { action: "cleanup", ...selection }, signal, undefined, ctx);
+    const text = result.content.flatMap(item => item.type === "text" ? [item.text] : []).join("\n");
+    (result.isError ? console.error : console.log)(text);
+    return result.isError ? 1 : 0;
+  }
   console.log("xcodebug: checking inputs and saved product for a physical iOS device…");
   const build = await runTool("cli-build", { action: "build", ...selection }, signal, undefined, ctx);
   signal.throwIfAborted();
@@ -64,6 +74,7 @@ async function main(signal: AbortSignal): Promise<number> {
   signal.throwIfAborted();
   const installOutput = [install.message, `device: ${asString(target.device) ?? deviceId}`].join("\n");
   (install.ok ? console.log : console.error)(installOutput);
+  signal.throwIfAborted();
   return install.ok ? 0 : 1;
 }
 

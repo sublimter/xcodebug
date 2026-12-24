@@ -1,5 +1,6 @@
-import { matchesFilter, type Capture, type EvidenceSearch, type FoundLine } from "./capture.ts";
+import { DIAGNOSTIC_LINE, matchesFilter, type Capture, type EvidenceSearch, type FoundLine } from "./capture.ts";
 import { appendEvidenceNote, describeFilter, evidenceLocation, evictedNote, formatEvidenceLines } from "./log-output.ts";
+import { combineSignals } from "./exec.ts";
 
 export interface WaitOptions {
   since: number;
@@ -45,7 +46,7 @@ export async function waitForEvidence(capture: Capture, options: WaitOptions): P
     resolveOutcome({ cursor: status.cursor, cancelled, timedOut, ended, healthy });
   };
   const offLine = capture.onLine(line => {
-    if (finished || line.index <= Math.max(since, until) || !matchesFilter(line.text, match)) return;
+    if (finished || line[DIAGNOSTIC_LINE] || line.index <= Math.max(since, until) || !matchesFilter(line.text, match)) return;
     live[liveMatched++ % MATCH_LIMIT] = line;
     if (absent) finish();
     else if (backlog && !exited && !settleMatch) settleMatch = setTimeout(() => {
@@ -71,7 +72,7 @@ export async function waitForEvidence(capture: Capture, options: WaitOptions): P
     if (signal?.aborted) onAbort();
     if (!finished) {
       // Do not await the scan here: a stuck reader must not own the deadline.
-      void capture.search({ since, until, limit: MATCH_LIMIT, grep: match, signal: scanAbort.signal }).then(found => {
+      void capture.search({ since, until, limit: MATCH_LIMIT, grep: match, signal: scanAbort.signal, excludeDiagnostics: true }).then(found => {
         if (finished) return;
         backlog = found;
         if (drained || (absent && (found.total || exited || capture.stoppedByUser)) ||
@@ -130,7 +131,7 @@ export async function checkRunEvidence(capture: Capture, options: {
 } }> {
   const { since, until, continuous, success, failure } = options;
   const deadline = AbortSignal.timeout(5_000);
-  const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+  const signal = options.signal ? combineSignals([options.signal, deadline]) : deadline;
   const search = (grep: string | RegExp | undefined) => grep === undefined ? undefined
     : capture.search({ since, until, limit: 1, grep, signal, excludeDiagnostics: true }).catch(error => {
       if (!signal.aborted) throw error;

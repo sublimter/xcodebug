@@ -9,6 +9,10 @@ import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 export const MAX_COMMAND_TIMEOUT_MS = 2_147_483_647;
+// Node >=20 supplies this. Older DOM declarations can shadow the Node type.
+export function combineSignals(signals: AbortSignal[]): AbortSignal {
+  return (AbortSignal as typeof AbortSignal & { any(signals: AbortSignal[]): AbortSignal }).any(signals);
+}
 
 /** Restrict the log directory, including one created by an earlier version. */
 export async function prepareLogDirectory(path: string): Promise<void> {
@@ -52,11 +56,11 @@ export interface CommandOptions {
 }
 
 const commandSignals = new AsyncLocalStorage<AbortSignal>();
-const commandLockFd = new AsyncLocalStorage<number>();
+const commandLockFd = new AsyncLocalStorage<number[]>();
 
 /** Keep a workspace lock open in subprocesses even if their host exits. */
 export function withCommandLock<T>(fd: number, work: () => T): T {
-  return commandLockFd.run(fd, work);
+  return commandLockFd.run([fd, ...(commandLockFd.getStore() ?? [])], work);
 }
 
 /** Include subprocesses started by nested discovery/config helpers in the action's cancellation. */
@@ -88,7 +92,7 @@ export function runCommand(
   }
   const inheritedSignal = commandSignals.getStore();
   const signal = inheritedSignal && explicitSignal && inheritedSignal !== explicitSignal
-    ? AbortSignal.any([inheritedSignal, explicitSignal])
+    ? combineSignals([inheritedSignal, explicitSignal])
     : explicitSignal ?? inheritedSignal;
   signal?.throwIfAborted();
   return new Promise((resolve) => {
@@ -107,13 +111,14 @@ export function runCommand(
     // the cancelled run.
     const lockFd = options.workspaceLock === undefined ? undefined : commandLockFd.getStore();
     if (lockFd !== undefined && options.workspaceLock === "hold") {
-      args = ["-c", '"$@" 3>&-; exit "$?"', "xcodebug", command, ...args];
+      const close = lockFd.map((_, index) => `${index + 3}>&-`).join(" ");
+      args = ["-c", `"$@" ${close}; exit "$?"`, "xcodebug", command, ...args];
       command = "/bin/sh";
     }
     const child = spawn(command, args, {
       cwd, detached: true,
       env: options.env ? { ...process.env, ...options.env } : undefined,
-      stdio: lockFd === undefined ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", lockFd],
+      stdio: ["ignore", "pipe", "pipe", ...(lockFd ?? [])],
     });
     const killTree = (signal: NodeJS.Signals = "SIGKILL"): void => {
       const pid = child.pid;

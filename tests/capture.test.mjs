@@ -712,11 +712,48 @@ test("a manually stopped console and a failed spawn settle missing owned results
 
   const failed = capture({ logDir: dir, collectLaunchResult: true, command: join(dir, "missing-command"), args: ["--console"] });
   t.after(async () => { failed.stop(false); await failed.waitForExit(5_000); });
-  await failed.start();
+  await assert.rejects(failed.start(), { code: "ENOENT" });
   assert.equal(await failed.waitForExit(5_000), true);
   assert.equal(await failed.launchResult, undefined);
   assert.match(failed.status().error, /ENOENT/);
   assert.equal((await readdir(dir)).some(name => name.startsWith(".xcodebug-launch-")), false);
+});
+
+test("syslog startup rejects async exec failure and drains its diagnostic exactly once", async t => {
+  const dir = await directory(t);
+  const c = capture({ mode: "syslog", logDir: dir, command: join(dir, "missing-syslog"), args: [] });
+  t.after(async () => { c.stop(false); await c.waitForExit(3_000); });
+  let exits = 0;
+  c.onExit(() => { exits++; });
+  await assert.rejects(c.start(), { code: "ENOENT" });
+  assert.match(c.status().error, /ENOENT/);
+  assert.equal(await c.waitForExit(3_000), true);
+  assert.equal(c.running, false);
+  assert.equal(c.starting, false);
+  assert.equal(c.pid, undefined);
+  assert.equal(c.coverageSince, Infinity);
+  assert.equal(exits, 1);
+  const diagnostic = await c.search({ grep: "failed to start" });
+  assert.equal(diagnostic.total, 1);
+  const evidence = await c.search({ grep: "failed to start", excludeDiagnostics: true });
+  assert.equal(evidence.total, 0);
+  assert.equal(evidence.missing, 0);
+});
+
+test("a spawned quiet syslog bridge is live but has no confirmed connection coverage", async t => {
+  const dir = await directory(t);
+  const c = capture({ mode: "syslog", logDir: dir, args: ["-e", "setInterval(() => {}, 1000)"] });
+  t.after(async () => { c.stop(false); await c.waitForExit(3_000); });
+  await c.start();
+  assert.equal(c.running, true);
+  assert.ok(c.pid > 0);
+  assert.equal(c.status().error, undefined);
+  assert.equal(c.status().cursor, 0);
+  assert.equal(c.coverageSince, Infinity);
+  c.pushLine("out", "[connected:another-device]");
+  assert.equal(c.coverageSince, Infinity);
+  c.pushLine("out", "[connected:test]");
+  assert.equal(c.coverageSince, 2);
 });
 
 for (const cancellation of ["stop", "caller abort"]) {

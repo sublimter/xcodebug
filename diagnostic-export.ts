@@ -1,5 +1,5 @@
 import { constants, createReadStream, createWriteStream, read } from "node:fs";
-import { chmod, mkdtemp, mkdir, open, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, open, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -132,7 +132,7 @@ export async function exportDiagnostics(logDir: string, captureId: string, inclu
           continue;
         }
         const name = `${kind}-${files.length}.${kind === "crash" ? "ips" : "log"}`;
-        let handle;
+        let handle: FileHandle | undefined;
         let copying = false;
         try {
           if (!pinned) handle = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);

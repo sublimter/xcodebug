@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { access, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,8 +110,10 @@ done
   const liveFile = join(root, "ui", `${process.pid}.json`);
   await mkdir(join(root, "ui"));
   await Promise.all([deadFile, liveFile].map(path => writeFile(path, '{"rows":["left behind"],"seq":1}')));
-  const child = spawn("bun", ["--preload", platformPreload, new URL("../mcp/server.ts", import.meta.url).pathname], {
-    cwd: root, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, XCODEBUG_AGENT_DIR: root, XCODEBUG_TEST_PLATFORM: "darwin" },
+  const syslogScript = await readFile(join(bin, "idevicesyslog"), "utf8");
+  const bun = execFileSync("which", ["bun"], { encoding: "utf8" }).trim();
+  const child = spawn(bun, ["--preload", platformPreload, new URL("../mcp/server.ts", import.meta.url).pathname], {
+    cwd: root, env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, XCODEBUG_AGENT_DIR: root, XCODEBUG_TEST_PLATFORM: "darwin" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let id = 0;
@@ -345,11 +347,56 @@ done
     assert.deepEqual((await published()).rows, []);
     assert.equal(await statusline(codexState), defaultFooter);
   });
+  await t.test("a lone push-off bridge stays reconnecting through a retry and resumes idle repainting", async () => {
+    const executable = join(bin, "idevicesyslog");
+    try {
+      const started = await action({ action: "syslog", device: "test-device", processName: "QuietProbe", push: "off" });
+      assert.ok(!started.isError, started.content[0].text);
+      assert.match(started.content[0].text, /connection.*not yet confirmed/);
+      await waitForStart("quiet-syslog-started");
+      await rm(executable);
+      await writeFile(join(root, "drop-syslog"), "");
+      const reconnecting = await waitForSnapshot(value => /reconnecting/.test(value.live.status ?? ""));
+      assert.equal(reconnecting.live.rows, undefined);
+      await delay(1_100);
+      const pending = await snapshot();
+      assert.match(pending.live.status, /reconnecting/);
+      assert.ok(pending.seq > reconnecting.seq, "the ticker must survive a gap longer than a second");
+      await writeFile(executable, syslogScript, { mode: 0o755 });
+      const resumed = await waitForSnapshot(value => /capturing/.test(value.live.status ?? "") && value.seq > pending.seq);
+      assert.equal(resumed.live.rows, undefined, "bridge diagnostics are not application logs");
+      await waitForSnapshot(value => value.seq > resumed.seq);
+      await action({ action: "stop" });
+      assert.deepEqual((await snapshot()).live, {});
+      assert.deepEqual((await published()).rows, []);
+
+      // Stop a second bridge during backoff, then restore the CLI: no retry may outlive stop.
+      await rm(join(root, "drop-syslog"));
+      await rm(join(root, "quiet-syslog-started"));
+      const stopping = await action({ action: "syslog", device: "test-device", processName: "QuietProbe", push: "off" });
+      assert.ok(!stopping.isError, stopping.content[0].text);
+      await waitForStart("quiet-syslog-started");
+      await rm(executable);
+      await writeFile(join(root, "drop-syslog"), "");
+      await waitForSnapshot(value => /reconnecting/.test(value.live.status ?? ""));
+      await action({ action: "stop" });
+      await rm(join(root, "quiet-syslog-started"));
+      await writeFile(executable, syslogScript, { mode: 0o755 });
+      await delay(1_100);
+      assert.deepEqual((await snapshot()).live, {});
+      assert.deepEqual((await published()).rows, []);
+      await assert.rejects(access(join(root, "quiet-syslog-started")), { code: "ENOENT" });
+    } finally {
+      await writeFile(executable, syslogScript, { mode: 0o755 });
+      await action({ action: "stop" });
+      await rm(join(root, "drop-syslog"), { force: true });
+    }
+  });
   await t.test("Claude waits for App logs across bridge reconnects and clears on stop", async () => {
     try {
       // The prebuilt fixture has no Info.plist; provide its executable explicitly.
       const launched = await action({ action: "launch", device: "test-device", appPath: "/test/Probe.app",
-        bundleId: "test.probe", processName: "Probe", dualChannel: false });
+        bundleId: "test.probe", processName: "Probe", dualChannel: false, terminateExisting: false });
       assert.ok(!launched.isError, launched.content[0].text);
       const quiet = await waitForSnapshot(value => value.rows.some(row => row.includes("Waiting for the application")));
       assert.match(quiet.live.status, /capturing/);
@@ -377,6 +424,30 @@ done
       assert.doesNotMatch(logging.live.rows.join("\n"), /Launched application|Waiting for the application|bridge reattached/);
     } finally {
       await action({ action: "stop" });
+    }
+    assert.deepEqual((await snapshot()).live, {});
+  });
+  await t.test("async syslog exec failure rejects a primary but only warns a confirmed app launch", async () => {
+    const executable = join(bin, "idevicesyslog");
+    const before = await action({ action: "status" });
+    await rm(executable);
+    try {
+      const failed = await action({ action: "syslog", device: "test-device", processName: "QuietProbe", push: "off" });
+      assert.equal(failed.isError, true);
+      assert.match(failed.content[0].text, /ENOENT|Executable not found/);
+      assert.doesNotMatch(failed.content[0].text, /syslog capture started/);
+      const launched = await action({ action: "launch", device: "test-device", appPath: "/test/Probe.app",
+        bundleId: "test.probe", processName: "Probe", push: "off" });
+      assert.ok(!launched.isError, launched.content[0].text);
+      assert.match(launched.content[0].text, /syslog channel unavailable:.*(?:ENOENT|Executable not found)/);
+      assert.match(launched.content[0].text, /launched test\.probe/);
+      await delay(1_100);
+      const status = await action({ action: "status" });
+      assert.equal(status.details.summary.syslog, before.details.summary.syslog, "failed startup must not register a new syslog capture or retry");
+      assert.equal(status.details.summary.running, 1, "the confirmed console launch must remain live");
+    } finally {
+      await action({ action: "stop" });
+      await writeFile(executable, syslogScript, { mode: 0o755 });
     }
     assert.deepEqual((await snapshot()).live, {});
   });
@@ -996,7 +1067,20 @@ test("MCP launch reports an appended command verdict in structured content", { t
 });
 
 test("MCP clients using only structured content can diagnose and read console logs", { timeout: 15_000 }, async t => {
-  const { root, action } = await stopFixture(t);
+  const { root, action, request } = await stopFixture(t);
+  for (const args of [{ action: "launch", changes: true, cwd: root }, { action: "build", changes: true, cwd: root }]) {
+    const changes = await action(args);
+    assert.ok(!changes.isError, changes.content[0].text);
+    assert.equal(changes.structuredContent.action, "changes");
+    assert.equal(changes.structuredContent.phase, "changes");
+    assert.match(changes.structuredContent.text, /rebuild needed:/);
+  }
+  const defaultChanges = await request("tools/call", { name: "xcodebug_command", arguments: { args: "changes=true", cwd: root } });
+  assert.ok(!defaultChanges.isError, defaultChanges.content[0].text);
+  assert.equal(defaultChanges.structuredContent.action, "changes");
+  for (const name of ["build.pid", "console.pid", "capture.pid", "app-running"]) {
+    await assert.rejects(access(join(root, name)), { code: "ENOENT" }, "dry runs must not build, install or launch");
+  }
   const doctor = await action({ action: "doctor", cwd: root });
   assert.match(doctor.structuredContent.text, /^xcodebug: .*\n[\s\S]*^source: /m);
   const launch = await action({ action: "launch", appPath: join(root, "Probe.app"), device: "test-device",
@@ -1011,6 +1095,28 @@ test("MCP clients using only structured content can diagnose and read console lo
   assert.equal(logs.structuredContent.matchesShown, 1);
   assert.equal(logs.structuredContent.matchesOmitted, 0);
   assert.deepEqual(logs.structuredContent.logFiles, [logs.structuredContent.logFile]);
+  const before = await readFile(logs.structuredContent.logFile, "utf8");
+  const cleanup = await action({ action: "cleanup", scope: "logs", cwd: join(root, "held-project") });
+  assert.ok(!cleanup.isError, cleanup.content[0].text);
+  assert.equal(cleanup.structuredContent.action, "cleanup");
+  assert.equal(cleanup.structuredContent.phase, "cleanup");
+  assert.equal(typeof cleanup.structuredContent.storage, "object");
+  assert.deepEqual(cleanup.structuredContent.storage, cleanup.details.storage);
+  assert.equal(await readFile(logs.structuredContent.logFile, "utf8"), before, "cleanup without apply must leave captured logs untouched");
+  const forbidden = join(root, "invalid-command");
+  for (const args of [{ action: "stop", changes: true, keepApp: false, command: `touch '${forbidden}'` },
+    { action: "cleanup", apply: true, captureId, command: `touch '${forbidden}'` },
+    { action: "launch", changes: true, command: `touch '${forbidden}'` }]) {
+    const invalid = await action(args);
+    assert.equal(invalid.isError, true);
+    assert.match(invalid.content[0].text, /invalid arguments \(no action started\)/);
+  }
+  const invalidTextStop = await request("tools/call", { name: "xcodebug_command", arguments: { args: "stop changes=true keepApp=false", cwd: root } });
+  assert.equal(invalidTextStop.isError, true);
+  assert.match(invalidTextStop.content[0].text, /invalid arguments \(no action started\)/);
+  await access(join(root, "app-running"));
+  await assert.rejects(access(join(root, "app-terminated")), { code: "ENOENT" }, "invalid stop and cleanup must not terminate the running app");
+  await assert.rejects(access(forbidden), { code: "ENOENT" });
   const bundle = await action({ action: "export", captureId, includeLogs: true });
   assert.ok(!bundle.isError, bundle.structuredContent.text);
   assert.ok(bundle.structuredContent.files.some(file => file.startsWith("console-")));
@@ -1020,6 +1126,63 @@ test("MCP clients using only structured content can diagnose and read console lo
   assert.equal(history.structuredContent.runs[0].captureId, captureId);
   assert.deepEqual(history.structuredContent.runs[0].logFiles, [logs.structuredContent.logFile]);
   assert.ok(history.structuredContent.runs[0].cursor >= JSON.parse(logs.structuredContent.text).index);
+});
+
+test("MCP projects opaque cleanup storage and nested primary cleanupPending", { timeout: 8_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "xcodebug-mcp-projection-"));
+  const server = new URL("../mcp/server.ts", import.meta.url).href;
+  const parameters = new URL("../parameters.ts", import.meta.url).href;
+  const storage = { apply: false, logs: { eligible: 3, removed: 0, extra: { values: [1, "nested", null], empty: {} } },
+    products: { retained: 2 }, cache: { bytes: 81 }, futureField: { untouched: true } };
+  const module = `import { parameters } from ${JSON.stringify(parameters)};
+    export default function(pi) {
+      pi.on("session_shutdown", async () => {});
+      pi.registerTool({ parameters, description: "Isolated MCP projection fixture", async execute(_id, args) {
+        if (args.action === "cleanup") return { content: [{type:"text",text:"preview fixture"}],
+          details: {action:"cleanup",phase:"cleanup",storage:${JSON.stringify(storage)}} };
+        return { content: [{type:"text",text:"pending fixture"}], isError:true,
+          details: {action:"stop",phase:"stop",primary:{cleanupPending:true}} };
+      } });
+    }`;
+  const loader = `export function resolve(specifier, context, next) {
+    if (specifier === "../index.ts" && context.parentURL === ${JSON.stringify(server)})
+      return { url:${JSON.stringify(`data:text/javascript,${encodeURIComponent(module)}`)}, shortCircuit:true };
+    return next(specifier, context);
+  }`;
+  const child = spawn(process.execPath, ["--no-warnings", "--loader", `data:text/javascript,${encodeURIComponent(loader)}`,
+    new URL(server).pathname], { cwd: root, env: { ...process.env, XCODEBUG_AGENT_DIR: root, XCODEBUG_REQUIRE_PROJECT_CWD: "1" },
+    stdio: ["pipe", "pipe", "pipe"] });
+  const exited = new Promise(resolve => child.once("close", resolve));
+  const pending = new Map();
+  let id = 0, stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  createInterface({ input: child.stdout }).on("line", line => {
+    const message = JSON.parse(line), entry = pending.get(message.id);
+    if (!entry) return;
+    pending.delete(message.id);
+    clearTimeout(entry.timer);
+    message.error ? entry.reject(new Error(JSON.stringify(message.error))) : entry.resolve(message.result);
+  });
+  t.after(async () => {
+    if (child.exitCode === null) { child.kill("SIGTERM"); await exited; }
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    await rm(root, { recursive: true, force: true });
+  });
+  const request = (method, params) => new Promise((resolve, reject) => {
+    const requestId = ++id;
+    const timer = setTimeout(() => { pending.delete(requestId); reject(new Error(`projection fixture timeout: ${stderr}`)); }, 3_000);
+    pending.set(requestId, { resolve, reject, timer });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params })}\n`);
+  });
+  await request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "projection-test", version: "1" } });
+  const cleanup = await request("tools/call", { name: "xcodebug", arguments: { action: "cleanup" } });
+  assert.ok(!cleanup.isError, cleanup.content[0].text);
+  assert.deepEqual(cleanup.structuredContent.storage, storage);
+  const stopped = await request("tools/call", { name: "xcodebug", arguments: { action: "stop" } });
+  assert.equal(stopped.isError, true);
+  assert.equal(stopped.details.primary.cleanupPending, true);
+  assert.equal(stopped.structuredContent.cleanupPending, true);
+  assert.match(stopped.structuredContent.text, /pending/);
 });
 
 for (const hold of ["preparation", "startup"]) {
@@ -1035,11 +1198,13 @@ for (const hold of ["preparation", "startup"]) {
     const stopped = await action({ action: "stop", command: "printf forbidden > appended-started" });
     assert.equal(stopped.isError, true, stopped.content[0].text);
     assert.equal(stopped.details.cleanupPending ?? stopped.details.primary?.cleanupPending, true);
+    assert.equal(stopped.structuredContent.cleanupPending, true, "structured-only clients must see unresolved cleanup");
     assert.match(stopped.content[0].text, /pending/i);
     assert.doesNotMatch(stopped.content[0].text, /nothing to stop/i);
     const repeated = await action({ action: "stop" });
     assert.equal(repeated.isError, true, repeated.content[0].text);
     assert.equal(repeated.details.cleanupPending ?? repeated.details.primary?.cleanupPending, true);
+    assert.equal(repeated.structuredContent.cleanupPending, true);
     let laterSettled = false;
     const later = action({ action: "await", command: `'${join(bin, "queued-command")}'` }).then(result => {
       laterSettled = true;

@@ -5,6 +5,8 @@ examples of running a test and reading its logs, see the [practical guide](GUIDE
 
 ## Standalone CLI
 
+Storage maintenance is private to the xcodebug agent root. `cleanup` previews by default and accepts `scope=logs|products|cache` plus `apply=true`; the CLI spelling is `xcodebug cleanup [--scope ...] [--apply]`. Active captures and build locks are protected. A saved build receipt protects the referenced App and its build log. Cache accounting uses filesystem allocation blocks, not sparse-file logical lengths. User-configured external DerivedData is never automatically deleted.
+
 The terminal command `xcodebug` builds and installs from the current iOS project
 directory on macOS. It requires Bun on `PATH` and a physical device connected over
 USB. Install with `npm install -g xcodebug@latest` or, from a source checkout,
@@ -189,6 +191,7 @@ action=wait captureId=<id> since=<cursor> match="..."    look for a line after t
 action=status                   captures, line counts, log paths
 action=stop                     cancel executing/queued actions and stop captures
 ```
+`action=changes` reports whether a rebuild or Pod installation is pending without running either. `action=cleanup` previews storage candidates without changing files; add `scope=logs|products|cache` to limit the report and `apply=true` only when deletion is explicitly intended.
 
 If a Marketplace skill is missing, check that the plugin is enabled and open a
 new session. For manual setup, check the skill link and MCP registration

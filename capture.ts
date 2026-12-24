@@ -9,7 +9,7 @@ import { appendFileSync, closeSync, constants, createReadStream, createWriteStre
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, rmdir, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { finished } from "node:stream/promises";
-import { timestamp } from "./exec.ts";
+import { combineSignals, timestamp } from "./exec.ts";
 
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const MAX_BUFFER_LINES = 20_000;
@@ -392,7 +392,7 @@ export class Capture {
       const deadline = new AbortController();
       const timer = setTimeout(() => deadline.abort(), MAX_DRAIN_MS);
       try {
-        await this.flushLogWrites(signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal);
+        await this.flushLogWrites(signal ? combineSignals([signal, deadline.signal]) : deadline.signal);
       } catch (error) {
         signal?.throwIfAborted();
         if (!deadline.signal.aborted) throw error;
@@ -698,6 +698,13 @@ export class Capture {
       this.flush("out");
       this.flush("err");
       finish(code ?? undefined, signal ?? undefined);
+    });
+    // A ChildProcess exists before exec succeeds; spawning does not prove device coverage.
+    await new Promise<void>((resolve, reject) => {
+      const spawned = (): void => { child.off("error", failed); resolve(); };
+      const failed = (error: Error): void => { child.off("spawn", spawned); reject(error); };
+      child.once("spawn", spawned);
+      child.once("error", failed);
     });
   }
 

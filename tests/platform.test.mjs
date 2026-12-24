@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -157,6 +157,61 @@ for (const platform of ["linux", "win32"]) {
     const [record] = await h.records();
     assert.ok(record.args.includes("title=Platform report") && record.args.includes("body=Explicit body"));
     await assert.rejects(access(h.calls), { code: "ENOENT" }, "neither rejection nor doctor may probe Xcode/device CLIs");
+  });
+
+  test(`${platform} cleanup is cwd-free, read-only by default and confined to the current storage root`, { timeout: 10_000 }, async t => {
+    const h = await host(t, platform);
+    const name = "build-MyApp-2026-10-10_04-30-50-456-abc123.log";
+    const old = new Date(Date.now() - 35 * 24 * 60 * 60 * 1000);
+    const paths = {};
+    for (const storage of ["native", "mcp", "unrelated"]) {
+      const directory = join(h.root, storage, "logs", "xcodebug");
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      paths[storage] = join(directory, name);
+      await writeFile(paths[storage], `private fixture ${storage}\n`, { mode: 0o600 });
+      await utimes(paths[storage], old, old);
+    }
+    const tools = (await h.request("tools/list")).tools;
+    assert.deepEqual(tools.map(tool => tool.name).sort(), ["xcodebug", "xcodebug_command", "xcodebug_ui"]);
+    const marker = join(h.root, "cleanup-command");
+    const invalid = [{ action: "cleanup", apply: true, command: `touch '${marker}'` },
+      { action: "cleanup", apply: true, profile: "selected" }, { action: "cleanup", apply: true, captureId: "all" },
+      { action: "cleanup", apply: true, workspace: h.root }, { action: "stop", apply: true }];
+    for (const args of invalid) {
+      await assert.rejects(h.native(args), /invalid arguments \(no action started\)/);
+      const rejected = await h.action(args);
+      assert.equal(rejected.isError, true);
+      assert.match(rejected.content[0].text, /invalid arguments \(no action started\)/);
+    }
+    for (const [storage, invoke] of [["native", h.native], ["mcp", h.action]]) {
+      const preview = await invoke({ action: "cleanup", scope: "logs" });
+      assert.notEqual(preview.isError, true, preview.content[0].text);
+      assert.equal(preview.details.action, "cleanup");
+      assert.equal(preview.details.storage.apply, false);
+      assert.equal(preview.details.storage.logs.eligible, 1);
+      assert.equal(preview.details.storage.logs.removed, 0);
+      assert.equal(await readFile(paths[storage], "utf8"), `private fixture ${storage}\n`);
+      if (storage === "mcp") {
+        assert.equal(preview.structuredContent.phase, "cleanup");
+        assert.deepEqual(preview.structuredContent.storage, preview.details.storage);
+        const text = await h.request("tools/call", { name: "xcodebug_command", arguments: {
+          args: "cleanup", cwd: h.root,
+        } });
+        assert.notEqual(text.isError, true, text.content[0].text);
+        assert.equal(text.structuredContent.storage.apply, false);
+        assert.equal(text.structuredContent.storage.logs.eligible, 1);
+      }
+      const applied = await invoke({ action: "cleanup", scope: "logs", apply: true, ...(storage === "mcp" ? { cwd: h.root } : {}) });
+      assert.notEqual(applied.isError, true, applied.content[0].text);
+      assert.equal(applied.details.storage.apply, true);
+      assert.equal(applied.details.storage.logs.removed, 1);
+      if (storage === "mcp") assert.deepEqual(applied.structuredContent.storage, applied.details.storage);
+      await assert.rejects(access(paths[storage]), { code: "ENOENT" });
+      assert.equal(await readFile(paths.unrelated, "utf8"), "private fixture unrelated\n", "cleanup must not scan another storage root");
+    }
+    await assert.rejects(access(marker), { code: "ENOENT" });
+    await assert.rejects(access(h.calls), { code: "ENOENT" }, "cleanup must not discover projects or invoke device/Xcode tools");
+    assert.equal(await readFile(join(h.root, ".xcodebug.json"), "utf8"), "invalid config: PRIVATE_PROJECT_SETTINGS");
   });
 
   test(`${platform} rejects unsupported requests without queueing behind feedback and still cleans stop`, { timeout: 10_000 }, async t => {

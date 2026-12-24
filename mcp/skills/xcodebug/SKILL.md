@@ -41,6 +41,10 @@ Both explicit invocation and a matching natural-language request can use this sk
   report a launch error without substituting a status query or another action.
   Only the pre-execution argument correction below permits a second call.
 - For `status`, call `{"action":"status"}` to inspect captures without launching.
+- For storage inspection, use `{"action":"cleanup"}`. Set `apply=true` only
+  when the user asks to delete eligible files. Optional `scope=logs|products|cache`
+  limits the action to that category. Cleanup uses the server's storage, not the
+  project directory, and does not affect the phone.
 - For `feedback`, submit a public GitHub issue to `sublimter/xcodebug` only when the
   user explicitly asks. Pass `action="feedback"`, `title`, and optional `body`;
   a description following `feedback` supplies the title. If no title was supplied,
@@ -55,7 +59,7 @@ Both explicit invocation and a matching natural-language request can use this sk
 - Accept `action [key=value ...]`, `action=... [key=value ...]`, or a JSON parameter
   object. Actions: `doctor`, `devices`, `changes`, `build`, `buildStatus`, `install`,
   `launch`, `syslog`, `logs`, `wait`, `history`, `status`, `stop`, `terminate`,
-  `restart`, `await`, `export`, `feedback`.
+  `restart`, `await`, `export`, `feedback`, `cleanup`.
   Native registered command text uses action/key=value syntax; pass JSON objects
   as structured tool/MCP arguments, not stringified native command text.
 - Use the live tool schema for parameter names and types. Preserve quoted strings,

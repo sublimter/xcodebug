@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -111,6 +111,98 @@ async function repository(t) {
   const changed = async () => (await detectChanges(root)).changed.map(file => file.path);
   return { root, git, write, fingerprint, changed };
 }
+
+test("pod installation inputs track adjacent declarations by content without following generated or unrelated files", async t => {
+  const { root, git, write } = await repository(t);
+  await mkdir(join(root, "Client/Host.xcodeproj"), { recursive: true });
+  await mkdir(join(root, "Client/Pods"));
+  await mkdir(join(root, "Elsewhere"));
+  await write("Client/Host.xcodeproj/project.pbxproj", "{}");
+  await write("Client/Podfile", "require_relative 'Podfile.rb'\npod 'One'\n");
+  await write("Client/Podfile.rb", "def fixture; 1; end\n");
+  await write("Client/Podfile.lock", "synced\n");
+  await write("Client/Pods/Manifest.lock", "synced\n");
+  await write("Elsewhere/Podfile", "pod 'Other'\n");
+  await write(".gitignore", "Pods/\nClient/Podfile.rb\n");
+  git("add", "-A");
+  git("commit", "-qm", "baseline");
+  const scan = () => detectChanges(join(root, "Client"), "Host.xcodeproj", { podSources: true });
+  const baseline = await scan();
+  assert.equal(baseline.podSourceError, undefined);
+  assert.ok(baseline.podSourceList);
+  assert.equal((await detectChanges(root, join(root, "Client/Host.xcodeproj"), { podSources: true })).podSourceList,
+    baseline.podSourceList, "relative containers use the project cwd");
+
+  for (const name of ["Podfile", "Podfile.rb"]) {
+    const path = join(root, "Client", name);
+    const content = await readFile(path);
+    await writeFile(path, content);
+    await utimes(path, new Date(0), new Date(0));
+  }
+  await write("Client/Podfile.lock", "installer output\n");
+  await write("Client/Pods/Manifest.lock", "installer output\n");
+  await write("Client/Pods/Generated.swift", "// generated\n");
+  await write("Elsewhere/Podfile", "pod 'Changed'\n");
+  await write("Client/Source.swift", "// unrelated app source\n");
+  assert.equal((await scan()).podSourceList, baseline.podSourceList);
+
+  await write("Client/Podfile", "require_relative 'Podfile.rb'\npod 'Two'\n");
+  const declared = await scan();
+  assert.notEqual(declared.podSourceList, baseline.podSourceList, "same-size dependency edits need installation");
+  assert.equal((await scan()).podSourceList, declared.podSourceList);
+  const helper = join(root, "Client/Podfile.rb");
+  const info = await stat(helper);
+  await writeFile(helper, "def fixture; 2; end\n");
+  await utimes(helper, info.atime, info.mtime);
+  const changedHelper = await scan();
+  assert.notEqual(changedHelper.podSourceList, declared.podSourceList);
+  assert.notEqual(changedHelper.fingerprint, declared.fingerprint, "ignored helper edits also invalidate retained builds");
+
+  await rm(helper);
+  const missingHelper = await scan();
+  assert.equal(missingHelper.podSourceError, undefined);
+  assert.notEqual(missingHelper.podSourceList, changedHelper.podSourceList);
+  await writeFile(helper, "def fixture; 2; end\n");
+  assert.equal((await scan()).podSourceList, changedHelper.podSourceList);
+  await write("Client/CocoaPods.podfile", "pod 'Preferred'\n");
+  assert.notEqual((await scan()).podSourceList, changedHelper.podSourceList);
+  await rm(join(root, "Client/CocoaPods.podfile"));
+  assert.equal((await scan()).podSourceList, changedHelper.podSourceList);
+
+  await rm(join(root, "Client/Podfile"));
+  const missingPodfile = await scan();
+  assert.equal(missingPodfile.podSourceError, undefined, "the lock gate handles a missing selected Podfile");
+  assert.notEqual(missingPodfile.podSourceList, changedHelper.podSourceList);
+  await rm(helper);
+  await mkdir(helper);
+  const unreadable = await scan();
+  assert.match(unreadable.podSourceError, /EISDIR/);
+  assert.equal(unreadable.podSourceList, undefined);
+  assert.equal(unreadable.unavailable, true);
+});
+
+test("pod source lists include declared C++ header and implementation extensions", async t => {
+  const { root, git, write } = await repository(t);
+  await mkdir(join(root, "Classes"));
+  await write("Kit.podspec", 's.name = "Kit"\ns.source_files = "Classes/**/*.{hh,hpp,hxx,cxx}"\n');
+  git("add", "-A");
+  git("commit", "-qm", "baseline");
+  const scan = () => detectChanges(root, undefined, { podSources: true });
+  const baseline = await scan();
+  const paths = ["hh", "hpp", "hxx", "cxx"].map(extension => `Classes/Feature.${extension}`).sort();
+  for (const path of paths) await write(path, "// declared pod source\n");
+  const added = await scan();
+  assert.deepEqual(added.newComponentFiles.map(file => file.path).sort(), paths);
+  assert.deepEqual(added.podsNeedingInstall, ["Kit"]);
+  assert.notEqual(added.podSourceList, baseline.podSourceList);
+  git("add", "-A");
+  git("commit", "-qm", "sources");
+  for (const path of paths) await rm(join(root, path));
+  const removed = await scan();
+  assert.deepEqual(removed.removedComponentFiles.map(file => file.path).sort(), paths);
+  assert.deepEqual(removed.podsNeedingInstall, ["Kit"]);
+  assert.equal(removed.podSourceList, baseline.podSourceList);
+});
 
 test("source scans exclude generated products but product scans still include their contents", async t => {
   const root = await mkdtemp(join(tmpdir(), "xcodebug-product-source-scan-"));

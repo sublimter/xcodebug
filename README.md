@@ -32,8 +32,27 @@ plugin from GitHub through Marketplace. Put [Bun](https://bun.sh) on the client'
 required for either Marketplace installation.
 Bun fetches uncached runtime dependencies from its configured package registry
 on first use.
-See the [practical guide](GUIDE.md) for examples or the [reference](REFERENCE.md)
-for configuration, actions, and log retention.
+See the [practical guide](GUIDE.md) for examples or the [reference](REFERENCE.md) for configuration, actions, and log retention.
+
+### Storage cleanup
+
+xcodebug keeps console/build logs, verified `.app` snapshots and Xcode build caches in its private agent directory. Cleanup is automatic after successful build/launch work when the store is due for maintenance; active captures, current reusable products, active locks and user-owned external DerivedData are retained. Cache accounting uses allocated filesystem blocks, so sparse Xcode files are not counted by their logical size.
+
+Inspect without deleting:
+
+```text
+/xcodebug cleanup
+/xcodebug cleanup scope=cache
+```
+
+Apply only when deletion is intended:
+
+```text
+/xcodebug cleanup apply=true
+/xcodebug cleanup scope=products apply=true
+```
+
+`cleanup` operates on the current client’s xcodebug storage root, not the project and not the phone. `logs`, `products` and `cache` are separate scopes. Cache eviction can make the next compilation slower; saved reusable Apps are protected when a build receipt still references them. The standalone CLI also supports `xcodebug cleanup [--scope logs|products|cache] [--apply]`.
 
 ### Requirements
 

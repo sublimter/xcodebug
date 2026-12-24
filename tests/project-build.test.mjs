@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -52,6 +52,10 @@ const rows = JSON.parse(fs.readFileSync(root + '/settings.json', 'utf8')).map(ro
 if (args.includes('-list') && fs.existsSync(root + '/edit-during-discovery')) {
   fs.unlinkSync(root + '/edit-during-discovery');
   fs.appendFileSync(root + '/repo/Client/Sources/Feature.swift', '// edited during discovery\\n');
+}
+if (args.includes('-list') && fs.existsSync(root + '/edit-declaration-during-discovery')) {
+  fs.unlinkSync(root + '/edit-declaration-during-discovery');
+  fs.appendFileSync(root + '/repo/Client/Podfile.rb', '# edited during discovery\\n');
 }
 if (args.includes('generic/platform=iOS') && fs.existsSync(root + '/remove-pods-during-discovery')) {
   fs.unlinkSync(root + '/remove-pods-during-discovery');
@@ -194,6 +198,116 @@ async function configurePodsWorkspace(s) {
 fs.writeFileSync('Pods/Pods.xcodeproj/project.pbxproj', '{}');
 fs.copyFileSync('Podfile.lock', 'Pods/Manifest.lock');`);
 }
+
+test("automatic Pods baselines install changed declarations once while repeated builds and previews leave them alone", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  await s.write("Client/Podfile", "require_relative 'Podfile.rb'\npod 'One'\n");
+  await s.write("Client/Podfile.rb", "def fixture; 1; end\n");
+  await s.write("Elsewhere/Podfile", "pod 'Unrelated'\n");
+  await s.cli("pod", `fs.mkdirSync('Pods/Pods.xcodeproj', { recursive: true });
+fs.writeFileSync('Pods/Pods.xcodeproj/project.pbxproj', '{}');
+fs.writeFileSync('Podfile.lock', fs.readFileSync('Podfile.lock'));
+fs.copyFileSync('Podfile.lock', 'Pods/Manifest.lock');
+for (const file of ['Podfile', 'Podfile.rb']) fs.utimesSync(file, new Date(), new Date());`);
+  const podCalls = async () => (await s.calls()).filter(call => call.name === "pod").length;
+  const manifest = join(s.repo, "Client/Pods/Manifest.lock");
+  await s.ok("build");
+  assert.equal(await podCalls(), 1, "automatic discovery establishes the installation baseline");
+  assert.equal((await s.ok("buildStatus")).details.buildState, "reusable");
+  await s.ok("build");
+  assert.equal(await podCalls(), 1);
+  assert.equal((await s.calls()).filter(call => call.name === "xcodebuild" && call.args.includes("build")).length, 1);
+  const installed = await readFile(manifest, "utf8");
+
+  await s.write("Elsewhere/Podfile", "pod 'Changed'\n");
+  await s.write("Client/Sources/Feature.swift", "// edited app source\n");
+  for (const name of ["Podfile", "Podfile.rb"]) {
+    await utimes(join(s.repo, "Client", name), new Date(0), new Date(0));
+  }
+  assert.equal((await s.ok("buildStatus")).details.podInstallNeeded, false);
+  assert.match((await s.ok("changes")).content[0].text, /pod install needed: no/);
+  await s.ok("build");
+  assert.equal(await podCalls(), 1, "unrelated edits and declaration timestamp changes do not reinstall Pods");
+
+  for (const [path, content] of [
+    ["Client/Podfile", "require_relative 'Podfile.rb'\npod 'Two'\n"],
+    ["Client/Podfile.rb", "def fixture; 2; end\n"],
+  ]) {
+    const before = await podCalls();
+    await s.write(path, content);
+    assert.match((await s.ok("changes")).content[0].text, /pod install needed: yes/);
+    const preview = await s.ok("buildStatus");
+    assert.equal(preview.details.buildState, "stale");
+    assert.equal(preview.details.podInstallNeeded, true);
+    assert.equal(await podCalls(), before, "both previews preserve the installation and baseline");
+    assert.equal(await readFile(manifest, "utf8"), installed);
+    await s.ok("build");
+    assert.equal(await podCalls(), before + 1);
+    assert.equal(await readFile(manifest, "utf8"), installed, "declaration-only changes do not require a different lock");
+    assert.equal((await s.ok("buildStatus")).details.buildState, "reusable");
+    await s.ok("build");
+    assert.equal(await podCalls(), before + 1, "pod install timestamp updates do not self-trigger");
+  }
+});
+
+test("declarations changed during pod install cannot become a successful baseline", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  await s.write("Client/Podfile", "require_relative 'Podfile.rb'\npod 'One'\n");
+  await s.write("Client/Podfile.rb", "def fixture; 1; end\n");
+  await s.cli("pod", `fs.mkdirSync('Pods/Pods.xcodeproj', { recursive: true });
+fs.writeFileSync('Pods/Pods.xcodeproj/project.pbxproj', '{}');
+fs.copyFileSync('Podfile.lock', 'Pods/Manifest.lock');
+if (fs.existsSync(root + '/edit-declaration-during-install')) {
+  fs.unlinkSync(root + '/edit-declaration-during-install');
+  fs.writeFileSync('Podfile.rb', 'def fixture; 2; end\\n');
+}`);
+  await s.ok("build");
+  const builds = (await s.calls()).filter(call => call.name === "xcodebuild" && call.args.includes("build")).length;
+  await s.write("Client/Podfile", "require_relative 'Podfile.rb'\npod 'Two'\n");
+  await writeFile(join(s.root, "edit-declaration-during-install"), "");
+  const attempt = await s.invoke("build");
+  assert.equal(attempt.isError, true);
+  assert.match(attempt.content[0].text, /pod installation inputs changed during pod install/);
+  assert.equal((await s.calls()).filter(call => call.name === "xcodebuild" && call.args.includes("build")).length, builds);
+  const preview = await s.ok("buildStatus");
+  assert.equal(preview.details.buildState, "stale");
+  assert.equal(preview.details.podInstallNeeded, true);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 2);
+  await s.ok("build");
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 3);
+  assert.equal((await s.ok("buildStatus")).details.buildState, "reusable");
+});
+
+test("declaration edits during automatic discovery invalidate reuse and unreadable inputs block preparation", async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  await s.write("Client/Podfile.rb", "# fixture helper\n");
+  await s.write(".gitignore", "Client/Podfile.rb\n");
+  await s.ok("build");
+  await writeFile(join(s.root, "edit-declaration-during-discovery"), "");
+  const preview = await s.ok("buildStatus");
+  assert.equal(preview.details.buildState, "stale");
+  assert.equal(preview.details.podInstallNeeded, true);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 1);
+  await s.ok("build");
+  assert.equal((await s.ok("buildStatus")).details.buildState, "reusable");
+  await writeFile(join(s.root, "edit-declaration-during-discovery"), "");
+  const launch = await s.invoke("launch");
+  assert.equal(launch.isError, true);
+  assert.match(launch.content[0].text, /The Pods installation inputs changed during scheme discovery/);
+  assert.ok((await s.calls()).every(call => call.name !== "xcrun" || !call.args.includes("install")));
+
+  const helper = join(s.repo, "Client/Podfile.rb");
+  await rm(helper);
+  await mkdir(helper);
+  const podCalls = (await s.calls()).filter(call => call.name === "pod").length;
+  const invalid = await s.invoke("build");
+  assert.equal(invalid.isError, true);
+  assert.match(invalid.content[0].text, /Cannot verify the Pods installation inputs:.*EISDIR/);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, podCalls);
+});
 
 test("an absolute Pods reference under a workspace alias is repaired only for the selected directory", async t => {
   const s = await session(t);
@@ -432,7 +546,8 @@ test("a manifest replaced while inspecting the generated project invalidates ins
   assert.equal(preview.details.podInstallNeeded, true);
   armOnApp = (await s.ok("build", options)).details.appPath;
   const launch = await s.invoke("launch", options);
-  assert.equal(launch.isError, true, launch.content[0].text);
+  assert.ok(launch.isError, launch.content[0].text);
+  assert.match(launch.content[0].text, /Pods installation changed|missing/);
   assert.ok((await s.calls()).every(call => call.name !== "xcrun" || !call.args.includes("install")));
 });
 

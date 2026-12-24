@@ -205,6 +205,21 @@ function availableRuns(dir: string, captureId?: string): Array<{ run: RunRecord;
   return records.sort((a, b) => newestFirst(a.run, b.run));
 }
 
+/** Unlike a history query, maintenance must see every active channel, including older ones. */
+export function retainedRuns(logDir: string): RunRecord[] {
+  const dir = runDirectory(logDir);
+  if (!dir) return [];
+  const runs = [];
+  for (const name of readdirSync(dir)) {
+    const id = RECORD_NAME.exec(name)?.[1];
+    if (!id) continue;
+    const entry = readRecord(dir, id, true);
+    if (!entry) throw new Error(`Cannot establish ownership of capture ${id}.`);
+    runs.push(observedState(entry.run));
+  }
+  return runs;
+}
+
 export function pruneRunHistory(logDir: string, maxAgeMs: number): void {
   const dir = runDirectory(logDir);
   if (!dir) return;

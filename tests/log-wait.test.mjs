@@ -50,6 +50,63 @@ test("application logs sharing the diagnostic prefix remain failure evidence aft
   assert.equal(disk.evidence.missing, 0);
 });
 
+for (const disk of [false, true]) {
+  test(`wait excludes ${disk ? "evicted disk" : "buffered"} diagnostics without losing app evidence`, async t => {
+    const c = await bridge(t);
+    c.pushDiagnostic("MATCH internal failure quoted from an old event");
+    c.pushLine("out", "[xcodebug] MATCH legitimate application line");
+    if (disk) for (let index = 0; index < 20_000; index++) c.pushLine("out", "filler");
+    const onlyDiagnostic = await wait(c, { match: "MATCH internal failure", timeoutMs: disk ? 200 : 20 });
+    assert.equal(onlyDiagnostic.matched, 0);
+    assert.equal(onlyDiagnostic.missing, 0);
+    assert.equal(onlyDiagnostic.timedOut, true);
+    assert.equal(onlyDiagnostic.isError, true);
+    const app = await wait(c);
+    assert.equal(app.matched, 1);
+    assert.equal(app.missing, 0);
+    assert.equal(app.isError, false);
+    assert.match(app.text, /MATCH legitimate application line/);
+    assert.doesNotMatch(app.text, /internal failure/);
+  });
+
+  test(`absence ignores ${disk ? "evicted disk" : "buffered"} diagnostics in a covered interval`, async t => {
+    const c = await bridge(t);
+    c.pushLine("out", "[connected:d]");
+    c.pushDiagnostic("MATCH internal warning");
+    if (disk) for (let index = 0; index < 20_000; index++) c.pushLine("out", "filler");
+    const result = await wait(c, { since: 1, absent: true, timeoutMs: disk ? 200 : 20 });
+    assert.equal(result.matched, 0);
+    assert.equal(result.missing, 0);
+    assert.equal(result.isError, false);
+    assert.match(result.text, /no matching line observed/);
+  });
+}
+
+for (const absent of [false, true]) {
+  test(`a live ${absent ? "forbidden" : "positive"} wait counts similarly prefixed app lines but not diagnostics`, async t => {
+    const c = await bridge(t);
+    const waiting = wait(c, { absent });
+    c.pushDiagnostic("MATCH internal warning");
+    c.pushLine("err", "[xcodebug] MATCH legitimate application line");
+    const result = await waiting;
+    assert.equal(result.matched, 1);
+    assert.equal(result.isError, absent);
+    assert.match(result.text, /MATCH legitimate application line/);
+    assert.doesNotMatch(result.text, /internal warning/);
+  });
+}
+
+test("live diagnostics alone do not fail a covered absence check", async t => {
+  const c = await bridge(t);
+  c.pushLine("out", "[connected:d]");
+  const waiting = wait(c, { since: 1, absent: true, timeoutMs: 20 });
+  c.pushDiagnostic("MATCH internal warning");
+  const result = await waiting;
+  assert.equal(result.matched, 0);
+  assert.equal(result.isError, false);
+  assert.equal(result.timedOut, true);
+});
+
 function holdSearch(t, capture) {
   const gate = Promise.withResolvers();
   const entered = Promise.withResolvers();

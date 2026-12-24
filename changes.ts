@@ -3,7 +3,7 @@
  *
  * Two decisions matter before a device run:
  *   1. Did any build-relevant source change since the last run? -> rebuild.
- *   2. Did a file enter or leave a pod's generated source list? -> `pod install` first.
+ *   2. Did pod declarations or a pod's generated source list change? -> `pod install` first.
  *
  * Pod membership is derived from the repo's own podspecs (`source_files`
  * globs), so it follows whatever layout the podspec declares.
@@ -18,7 +18,7 @@ import { missingPodsProject, swiftPMInputs } from "./project.ts";
 import { BUILD_RECEIPT_NAME } from "./build-cache.ts";
 
 const SOURCE_EXTENSIONS = new Set([
-  ".swift", ".h", ".m", ".mm", ".c", ".cc", ".cpp", ".metal",
+  ".swift", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".metal",
   ".storyboard", ".xib", ".strings", ".stringsdict", ".plist", ".json",
 ]);
 
@@ -63,9 +63,9 @@ export interface ChangeReport {
   removedComponentFiles: Array<ChangedFile & { pods: string[] }>;
   /** Pods whose file list changed and therefore need `pod install`. */
   podsNeedingInstall: string[];
-  /** Identity of the current Git-visible local pod source list, when requested. */
+  /** Identity of local pod source lists and adjacent dependency declarations, when requested. */
   podSourceList?: string;
-  /** The Git-visible Pod source list could not be verified. */
+  /** The pod installation inputs could not be verified. */
   podSourceError?: string;
   /** Stable hash of the relevant change set; equal hashes mean "no change since". */
   fingerprint: string;
@@ -96,7 +96,8 @@ function isRelevant(path: string): boolean {
   // Agent state is not app source: a session file or skill under a config dir
   // must not trigger a device build.
   if (AGENT_STATE_DIRS.some((dir) => normalized.includes(`/${dir}/`))) return false;
-  if (path.split("/").some(segment => segment === ".xcodebug-build-cache" || PRODUCT_DIRECTORY.test(segment) || BUILD_RECEIPT_NAME.test(segment))) return false;
+  if (path.split("/").some(segment => segment === ".xcodebug-build-cache" || segment === ".xcodebug-storage-sweep" ||
+    PRODUCT_DIRECTORY.test(segment) || BUILD_RECEIPT_NAME.test(segment))) return false;
   // Anything else git reports can feed the build: a Podfile.rb, an .xcconfig,
   // an image dropped into a folder the project takes whole. A build that is
   // reused must not be older than its inputs, so the list is of what is known
@@ -174,7 +175,7 @@ function podsForPath(path: string, pods: PodEntry[]): string[] {
   return pods.filter((pod) => pod.globs.some((pattern) => pattern.test(path))).map((pod) => pod.pod);
 }
 
-async function podSourceList(repoRoot: string, pods: PodEntry[], changed: ChangedFile[]): Promise<string> {
+async function podSourceList(repoRoot: string, pods: PodEntry[], changed: ChangedFile[], podfileDir?: string): Promise<string> {
   const rules = pods.map(({ podspec, pod, globs }) => [podspec, pod, globs.map(glob => glob.source).sort()] as const)
     .sort(([left], [right]) => left.localeCompare(right));
   const globs = pods.flatMap(pod => pod.globs);
@@ -195,7 +196,16 @@ async function podSourceList(repoRoot: string, pods: PodEntry[], changed: Change
       if (!present) paths.delete(file.path);
     }
   }
-  return createHash("sha256").update(JSON.stringify([rules, [...paths].sort()])).digest("hex");
+  const declarations = podfileDir ? await Promise.all(["Podfile", "Podfile.rb", "CocoaPods.podfile"].map(async name => {
+    try {
+      const content = await readFile(join(podfileDir, name));
+      return [name, createHash("sha256").update(content).digest("hex")];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [name, null];
+      throw error;
+    }
+  })) : [];
+  return createHash("sha256").update(JSON.stringify([rules, [...paths].sort(), declarations])).digest("hex");
 }
 
 /**
@@ -246,7 +256,7 @@ export async function directorySignature(root: string, kind: "product" | "source
           if (!skip) pending.push(path);
           continue;
         }
-        if (kind !== "product" && BUILD_RECEIPT_NAME.test(entry.name)) continue;
+        if (kind !== "product" && (entry.name === ".xcodebug-storage-sweep" || BUILD_RECEIPT_NAME.test(entry.name))) continue;
         if (kind === "package" && entry.isSymbolicLink()) {
           let target: string;
           try {
@@ -314,6 +324,7 @@ async function readGitStatus(repoRoot: string): Promise<{ ok: boolean; records: 
       // filter cannot disagree about which directories are agent state.
       ...AGENT_STATE_DIRS.flatMap((dir) => [`:!${dir}`, `:!*/${dir}`]),
       ":(glob,exclude)**/.xcodebug-build-cache/**",
+      ":(glob,exclude)**/.xcodebug-storage-sweep",
       ":(glob,exclude)**/.xcodebug-products-" + "[a-zA-Z0-9]".repeat(6) + "/**",
       ":(glob,exclude)**/.xcodebug-build-" + "[a-f0-9]".repeat(64) + ".json",
       ":(glob,exclude)**/.xcodebug-build-" + "[a-f0-9]".repeat(64) + ".json.*.tmp",
@@ -524,7 +535,7 @@ export async function detectChanges(cwd: string, containerPath?: string, options
   let reason: string | undefined;
   let sourceList: string | undefined;
   if (options.podSources && podSourceError === undefined) {
-    try { sourceList = await podSourceList(repoRoot, pods, changed); }
+    try { sourceList = await podSourceList(repoRoot, pods, changed, containerPath ? dirname(resolve(cwd, containerPath)) : undefined); }
     catch (error) { podSourceError = (error as Error).message; }
   }
   try {
@@ -543,7 +554,7 @@ export async function detectChanges(cwd: string, containerPath?: string, options
   }
   reason = podSourceError ?? reason;
   const fingerprint = hashString(
-    [tree ?? "no commit", ...signatures.sort(), ...dependencySignatures, options.podGeneration ?? ""].join("\n"),
+    [tree ?? "no commit", ...signatures.sort(), ...dependencySignatures, sourceList ?? "", options.podGeneration ?? ""].join("\n"),
   );
 
   return {

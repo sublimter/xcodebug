@@ -948,7 +948,7 @@ test("clearing the focused capture preserves legacy implicit read and command se
   assert.equal(run.details.captureId, undefined);
   const terminate = await s.call({ action: "terminate" });
   assert.equal(terminate.isError, true);
-  assert.match(terminate.content[0].text, /requires bundleId or an active capture/);
+  assert.match(terminate.content[0].text, /unverified|requires bundleId or an active capture/);
   assert.equal((await s.capture()).running, true);
 });
 
@@ -1047,7 +1047,7 @@ test("an unreadable Pods source list blocks build and launch", async t => {
   for (const action of ["build", "launch"]) {
     const result = await s.call({ action, ...s.built });
     assert.equal(result.isError, true);
-    assert.match(result.content[0].text, /Cannot verify the Pods source list.*Cannot enumerate local pod sources/);
+    assert.match(result.content[0].text, /Cannot verify the Pods installation inputs.*Cannot enumerate local pod sources/);
   }
   assert.equal(await s.count("builds"), 0);
   assert.equal(await s.count("installs"), 0);
@@ -2487,6 +2487,139 @@ test("terminate checks the installed container before signaling a same-name proc
   assert.equal((await readFile(join(s.root, "terminated"), "utf8")).trim(), "4001");
 });
 
+// Override only read-only device queries, keeping real extension/capture lifecycle behavior.
+async function terminationFixture(s) {
+  const command = join(s.root, "bin", "xcrun");
+  const original = join(s.root, "bin", "original-xcrun");
+  await writeFile(original, await readFile(command, "utf8"), { mode: 0o755 });
+  await writeFile(command, `#!/bin/sh
+root='${s.root}'
+case " $* " in
+  *" device info processes "*)
+    echo queried >> "$root/termination-process-queries"
+    if [ -f "$root/termination-processes" ]; then /bin/cat "$root/termination-processes"; exit 0; fi ;;
+  *" device info apps "*)
+    echo queried >> "$root/termination-app-queries"
+    if [ -f "$root/termination-apps" ]; then /bin/cat "$root/termination-apps"; exit 0; fi ;;
+esac
+exec '${original}' "$@"
+`, { mode: 0o755 });
+  return rows => s.flag("termination-processes", JSON.stringify({ result: { runningProcesses: rows } }));
+}
+
+const TERMINATION_PROBE = { executable: "file:///private/X/Probe.app/Probe", processIdentifier: 4001 };
+const TERMINATION_OTHER = { executable: "file:///private/X/Other%20Container/Probe.app/Probe", processIdentifier: 5002 };
+
+test("terminate resolves a bare bundle through its installed main process, not the focused app", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  const processes = await terminationFixture(s);
+  await processes([TERMINATION_PROBE, TERMINATION_OTHER,
+    { executable: "file:///private/X/Probe.app/PlugIns/Widget.appex/Widget", processIdentifier: 55 }]);
+  await s.ok({ action: "syslog", device: s.prebuilt.device, bundleId: "test.other", processName: "Probe" });
+  const result = await s.ok({ action: "terminate", device: s.prebuilt.device, bundleId: "test.probe" });
+  assert.equal(result.details.pid, 4001);
+  assert.equal(await s.count("termination-app-queries"), 1);
+  assert.equal(await s.count("termination-process-queries"), 1);
+  assert.equal((await readFile(join(s.root, "terminated"), "utf8")).trim(), "4001");
+});
+
+test("bare bundle termination distinguishes absence from ambiguous or unverified identity", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  const processes = await terminationFixture(s);
+  const options = { action: "terminate", device: s.prebuilt.device, bundleId: "test.probe" };
+  await processes([TERMINATION_OTHER,
+    { executable: "file:///private/X/Probe.app/PlugIns/Widget.appex/Probe", processIdentifier: 55 }]);
+  const absent = await s.ok(options);
+  assert.match(absent.content[0].text, /no running process/);
+  assert.ok(await s.count("termination-process-queries") > 0);
+  await processes([TERMINATION_PROBE,
+    { executable: "file:///private/X/Probe.app/Helper", processIdentifier: 4002 }]);
+  const ambiguous = await s.call(options);
+  assert.equal(ambiguous.isError, true);
+  assert.match(ambiguous.content[0].text, /unique running process/);
+  await s.flag("termination-processes", "invalid-json");
+  const failed = await s.call(options);
+  assert.equal(failed.isError, true);
+  assert.match(failed.content[0].text, /unique running process/);
+  await s.flag("termination-apps", JSON.stringify({ result: { apps: [{ bundleIdentifier: "test.probe" }] } }));
+  const unverified = await s.call(options);
+  assert.equal(unverified.isError, true);
+  assert.match(unverified.content[0].text, /installed app bundle.*Pass processName/);
+  assert.doesNotMatch(unverified.content[0].text, /no running process/);
+  assert.equal(await s.count("terminated"), 0);
+});
+
+test("terminate binds captureId to its device, bundle and current instance", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  await s.flag("second-device");
+  const launched = (await s.ok({ action: "launch", ...s.prebuilt })).details.capture;
+  assert.equal(launched.appPid, 4001);
+  const processes = await terminationFixture(s);
+  await processes([TERMINATION_PROBE, TERMINATION_OTHER]);
+  const other = (await s.ok({ action: "syslog", device: s.prebuilt.device, bundleId: "test.other", processName: "Probe" })).details.capture;
+  const ambiguous = await s.call({ action: "terminate", device: s.prebuilt.device });
+  assert.equal(ambiguous.isError, true);
+  assert.match(ambiguous.content[0].text, /Several apps/);
+  for (const selectors of [
+    { captureId: "unknown" },
+    { captureId: launched.id, device: "second-device" },
+    { captureId: launched.id, bundleId: "test.other" },
+    { captureId: launched.id, processName: "Other" },
+    { captureId: other.id },
+  ]) {
+    const rejected = await s.call({ action: "terminate", ...selectors });
+    assert.equal(rejected.isError, true, JSON.stringify(selectors));
+    assert.doesNotMatch(rejected.content[0].text, /no running process/);
+  }
+  assert.equal(await s.count("terminated"), 0);
+  const terminated = await s.ok({ action: "terminate", captureId: launched.id });
+  assert.equal(terminated.details.pid, 4001);
+  assert.equal(terminated.details.target.captureId, launched.id);
+  assert.equal(terminated.details.target.deviceId, s.prebuilt.device);
+  await processes([{ ...TERMINATION_PROBE, processIdentifier: 4002 }, TERMINATION_OTHER]);
+  const replaced = await s.call({ action: "terminate", captureId: launched.id });
+  assert.equal(replaced.isError, true);
+  assert.match(replaced.content[0].text, /stale or changed/);
+  await processes([TERMINATION_OTHER]);
+  const gone = await s.call({ action: "terminate", captureId: launched.id });
+  assert.equal(gone.isError, true);
+  assert.match(gone.content[0].text, /stale or changed/);
+  await s.ok({ action: "stop", captureId: launched.id, keepApp: true });
+  const stale = await s.call({ action: "terminate", captureId: launched.id });
+  assert.equal(stale.isError, true);
+  assert.match(stale.content[0].text, /ended.*stale/);
+  assert.equal((await readFile(join(s.root, "terminated"), "utf8")).trim(), "4001");
+});
+
+test("terminate rejects missing bundle selectors without borrowing focused process identity", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  const missing = await s.call({ action: "terminate", device: s.prebuilt.device });
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0].text, /requires bundleId/);
+  await s.ok({ action: "syslog", device: s.prebuilt.device, bundleId: "test.other", processName: "Probe" });
+  const processOnly = await s.call({ action: "terminate", device: s.prebuilt.device, processName: "Probe" });
+  assert.equal(processOnly.isError, true);
+  assert.match(processOnly.content[0].text, /requires bundleId/);
+  assert.equal(await s.count("terminated"), 0);
+});
+
+test("same-device captures retain distinct bundles with the same executable and retire process-only syslog", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  const first = (await s.ok({ action: "syslog", device: s.prebuilt.device, bundleId: "test.other", processName: "Probe" })).details.capture;
+  const launched = (await s.ok({ action: "launch", ...s.prebuilt })).details.capture;
+  const second = (await s.ok({ action: "syslog", device: s.prebuilt.device, bundleId: "test.probe", processName: "Probe" })).details.capture;
+  const status = (await s.ok({ action: "status" })).details.captures;
+  assert.equal(status.find(capture => capture.id === first.id).running, true);
+  assert.equal(status.find(capture => capture.id === launched.id).running, false);
+  assert.equal(status.find(capture => capture.id === second.id).running, true);
+  await s.ok({ action: "stop", keepApp: true });
+  const processOnly = (await s.ok({ action: "syslog", device: s.prebuilt.device, processName: "Probe" })).details.capture;
+  const identified = (await s.ok({ action: "syslog", device: s.prebuilt.device, bundleId: "test.probe", processName: "Probe" })).details.capture;
+  const replaced = (await s.ok({ action: "status" })).details.captures;
+  assert.equal(replaced.find(capture => capture.id === processOnly.id).running, false);
+  assert.equal(replaced.find(capture => capture.id === identified.id).running, true);
+});
+
 test("missing or malformed native launch results never fall back to table PID or app name", { timeout: 60_000 }, async t => {
   const nativeResult = { info: { commandType: "devicectl.device.process.launch", outcome: "success" },
     result: { process: { processIdentifier: 4001, executable: "/private/X/Probe.app/Probe" } } };
@@ -2689,7 +2822,8 @@ test("the first run of a session clears the logs nothing has written to for a mo
 
   await s.ok({ action: "syslog", device: "test-device", processName: "Quiet" });
   const left = await readdir(s.logs);
-  for (const name of stale) assert.ok(!left.includes(name), `${name} should be gone`);
+  assert.ok(left.includes(stale[0]), "the stale build log is referenced by the current reusable build receipt");
+  for (const name of stale.slice(1)) assert.ok(!left.includes(name), `${name} should be gone`);
   assert.ok(left.includes("notes.txt"), "a file xcodebug did not name is not its to delete");
   assert.ok(left.includes("build-Probe-2026-11-18_00-00-00-000.log"));
 });

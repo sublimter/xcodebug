@@ -5,7 +5,7 @@ import { runtimeVersion } from "./version.ts";
 
 export const BUILD_REMINDER_SECONDS = 3_600;
 
-const actions = ["devices", "changes", "build", "buildStatus", "install", "launch", "syslog", "logs", "wait", "history", "status", "stop", "terminate", "doctor", "restart", "await", "export", "feedback"] as const;
+const actions = ["devices", "changes", "build", "buildStatus", "install", "launch", "syslog", "logs", "wait", "history", "status", "stop", "terminate", "doctor", "restart", "await", "export", "feedback", "cleanup"] as const;
 const text = (description?: string) => Type.Optional(Type.String({ description }));
 const flag = (description: string) => Type.Optional(Type.Boolean({ description }));
 const strings = (description: string) => Type.Optional(Type.Array(Type.String(), { description }));
@@ -43,7 +43,9 @@ const parameterType = Type.Object({
   })),
   force: flag("Build even when unchanged"), installPods: flag("Install Pods when needed (default true)"),
   dualChannel: flag("launch: also capture idevicesyslog as a companion (default true)"),
-  changes: flag("Report local changes without building"), terminateExisting: flag("launch: replace a running instance (default true)"),
+  changes: flag("Read-only dry run: map launch or build to changes; never build, install, launch or run command"), terminateExisting: flag("launch: replace a running instance (default true)"),
+  scope: Type.Optional(Type.Enum(["logs", "products", "cache"] as const, { description: "cleanup only: storage to inspect or remove in the current local root; omit for all" })),
+  apply: Type.Optional(Type.Boolean({ default: false, description: "cleanup only: remove eligible storage; false or omitted reports without changing files" })),
   keepApp: flag("stop: leave the app running (default true)"), build: flag("launch: build and install before launching"),
   args: strings("Arguments passed to the app at launch"),
   environment: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Extra app launch environment variables" })),
@@ -68,6 +70,15 @@ export function validateParameters(input: unknown): ToolParams {
     const [error] = Value.Errors(parameters, input);
     invalid(`${error?.instancePath || "arguments"} ${error?.message ?? "failed validation"}`);
   }
+  if (input.changes === true && !["changes", "launch", "build"].includes(input.action)) invalid("changes=true requires action=changes, launch, or build");
+  if ((input.changes === true || input.action === "changes") && input.command !== undefined) invalid("changes is read-only and does not accept command");
+  if (input.action === "cleanup") {
+    const irrelevant = Object.keys(input).find(key => !["action", "scope", "apply", "push"].includes(key));
+    if (irrelevant !== undefined) invalid(`cleanup does not accept ${irrelevant}`);
+    if (input.push !== undefined && input.push !== "off") invalid("cleanup only accepts push=off");
+    return input.apply === undefined ? { ...input, apply: false } : input;
+  }
+  if (input.scope !== undefined || input.apply !== undefined) invalid("scope and apply require action=cleanup");
   if (input.absent && input.action !== "wait") invalid("absent requires action=wait");
   if (input.context !== undefined && (input.action !== "logs" || !input.grep)) invalid("context requires action=logs with grep; omit context for other actions, even when it is 0");
   if (input.command !== undefined && input.action === "history") invalid("history is read-only and does not accept command");
@@ -90,7 +101,7 @@ export function validateParameters(input: unknown): ToolParams {
     if (input.title.includes("\0") || input.body?.includes("\0")) invalid("feedback title and body cannot contain NUL characters");
     if (input.command !== undefined) invalid("feedback does not accept command");
   }
-  return input;
+  return input.changes === true && input.action !== "changes" ? { ...input, action: "changes" } : input;
 }
 
 // Keep quotes until the key is known: shell commands and JSON use them differently.

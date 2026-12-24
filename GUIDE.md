@@ -12,6 +12,19 @@ A bare in-session invocation launches the app. Use `status` to inspect an existi
 capture without launching. For terminal builds and installs, see the
 [standalone CLI](README.md#standalone-cli).
 
+### Storage cleanup
+
+Use `/xcodebug cleanup` to inspect the private storage root. It is preview-only unless `apply=true` is supplied. Limit the preview or deletion with `scope=logs`, `scope=products`, or `scope=cache`. Do not use `apply=true` while another client is actively building or installing; active locks are protected, but a later retry is safer.
+
+The standalone command is equivalent:
+
+```bash
+xcodebug cleanup
+xcodebug cleanup --scope cache --apply
+```
+
+Saved build receipts protect reusable App products. Clearing cache removes incremental Xcode intermediates and can make the next build slower; it does not delete project `Pods`, user-selected external DerivedData, or device apps.
+
 ### Terminal build and install
 
 Use the terminal CLI when you want to install a development build with your

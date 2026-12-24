@@ -277,7 +277,7 @@ for (const name in properties) {
   nullableFields.add(name);
 }
 
-const CWD_FREE_ACTIONS = { devices: true, logs: true, wait: true, history: true, export: true, status: true, stop: true, feedback: true };
+const CWD_FREE_ACTIONS = { devices: true, logs: true, wait: true, history: true, export: true, status: true, stop: true, feedback: true, cleanup: true };
 
 // The Mod cannot import this parser's runtime dependencies into its sandbox.
 const commandTool = {
@@ -318,7 +318,7 @@ function commandInput(input: unknown): Record<string, unknown> {
   for (const key in args) {
     if (Object.hasOwn(args, key) && args[key] === null && nullableFields.has(key)) delete args[key];
   }
-  validateParameters(args);
+  args = validateParameters(args);
   if (cwd != null) {
     if (typeof cwd !== "string" || !isAbsolute(cwd)) invalid("cwd must be an absolute project directory path.");
     args.cwd = cwd;
@@ -352,16 +352,16 @@ async function callTool(
   stopBoundary?: StopBoundary,
 ): Promise<ToolResult> {
   // Preserve invalid input for validation; spreading null or a number hides its type.
-  const { cwd, ...args } = input && typeof input === "object" && !Array.isArray(input)
+  const { cwd, ...nativeArgs } = input && typeof input === "object" && !Array.isArray(input)
     ? input as Record<string, unknown> : { ...validateParameters(input), cwd: undefined };
-  if (stopBoundary) validateParameters(args);
+  const args = validateParameters(nativeArgs);
   const deferredShell = args.action === "stop" && args.command && process.platform === "win32"
     ? shellUnavailable("stop") : undefined;
   let projectCwd: string | undefined;
   if (cwd !== undefined && (typeof cwd !== "string" || !isAbsolute(cwd))) {
     invalid("cwd must be an absolute project directory path.");
   }
-  if (cwd !== undefined && !deferredShell) {
+  if (cwd !== undefined && !deferredShell && args.action !== "cleanup") {
     const statDirectory = (path: string) => stat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
       throw error;
@@ -500,18 +500,21 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
       }
       const result = await callTool(params.arguments === undefined ? {} : params.arguments, controller!.signal, params._meta?.progressToken, stopBoundary);
       const details = asRecord(result.details), command = asRecord(details?.command);
+      const primary = asRecord(details.primary);
+      const cleanupPending = details.cleanupPending === true || primary.cleanupPending === true
+        ? true : details.cleanupPending ?? primary.cleanupPending;
       const availability = details?.code === "unsupported_platform" || details?.code === "unsupported_shell" ? details
         : command?.code === "unsupported_platform" || command?.code === "unsupported_shell" ? command : undefined;
       const { action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
         verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
         historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
-        buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded } = details;
+        buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, storage } = details;
       const goal = params.name === commandTool.name ? asRecord(params.arguments).goal : undefined;
-      replyTool(id, result, availability ?? {
+      replyTool(id, result, availability ? { ...availability, cleanupPending } : {
         action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
         verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
         historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
-        buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, goal,
+        buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, storage, cleanupPending, goal,
       });
     } catch (error) {
       reply(id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
@@ -648,20 +651,25 @@ input.on("line", (line) => {
         if (Object.hasOwn(args, key) && args[key] === null && nullableFields.has(key)) delete args[key];
       }
     }
-    const unavailable = availabilityError(typeof args.action === "string" ? args.action : "",
-      typeof args.command === "string" ? args.command : undefined);
-    if (controller && unavailable) {
+    if (controller) {
       try {
         const { cwd, ...nativeArgs } = args;
-        validateParameters(nativeArgs);
-        if (cwd !== undefined && typeof cwd !== "string") invalid("cwd must be an absolute project directory path.");
-        replyTool(message.id, unavailable, unavailable.details);
+        const input = params.arguments === undefined ? {} : params.arguments;
+        const checked = validateParameters(input && typeof input === "object" && !Array.isArray(input) ? nativeArgs : input);
+        if (cwd !== undefined && (typeof cwd !== "string" || !isAbsolute(cwd))) invalid("cwd must be an absolute project directory path.");
+        Object.assign(args, checked);
+        params.arguments = args;
+        const unavailable = availabilityError(checked.action, checked.command);
+        if (unavailable) {
+          replyTool(message.id, unavailable, unavailable.details);
+          if (inflight.get(message.id) === controller) inflight.delete(message.id);
+          return;
+        }
       } catch (error) {
         reply(message.id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
-      } finally {
         if (inflight.get(message.id) === controller) inflight.delete(message.id);
+        return;
       }
-      return;
     }
   }
   const stop = controller && actionTool && asRecord(params.arguments)?.action === "stop";

@@ -378,11 +378,13 @@ export async function installApp(
   appPath: string,
   options: { timeoutMs: number; signal?: AbortSignal },
 ): Promise<{ ok: boolean; message: string; exitCode: number; timedOut: boolean }> {
-  const result = await runCommand(
+  const install = () => runCommand(
     "xcrun",
     ["devicectl", "device", "install", "app", "--device", device.id, appPath],
-    { timeoutMs: options.timeoutMs, maxBytes: 2_000_000, signal: options.signal },
+    { timeoutMs: options.timeoutMs, maxBytes: 2_000_000, signal: options.signal, workspaceLock: "hold" },
   );
+  const directory = await realpath(dirname(appPath)).catch(() => dirname(appPath));
+  const result = await install();
   if (result.code === 0) return { ok: true, message: "installed", exitCode: 0, timedOut: false };
   return {
     ok: false,
