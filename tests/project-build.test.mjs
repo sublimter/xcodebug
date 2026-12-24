@@ -540,14 +540,14 @@ test("a manifest replaced while inspecting the generated project invalidates ins
   assert.equal(first.isError, true, first.content[0].text);
   assert.match(first.content[0].text, /Manifest\.lock|Pods installation changed/i);
   assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, true);
-  armOnApp = (await s.ok("build", options)).details.appPath;
+  armOnApp = (await s.ok("build", options)).details.target.appPath;
   const preview = await s.ok("buildStatus", options);
   assert.equal(preview.details.buildState, "stale");
   assert.equal(preview.details.podInstallNeeded, true);
-  armOnApp = (await s.ok("build", options)).details.appPath;
+  armOnApp = (await s.ok("build", options)).details.target.appPath;
   const launch = await s.invoke("launch", options);
   assert.ok(launch.isError, launch.content[0].text);
-  assert.match(launch.content[0].text, /Pods installation changed|missing/);
+  assert.match(launch.content[0].text, /Manifest\.lock/);
   assert.ok((await s.calls()).every(call => call.name !== "xcrun" || !call.args.includes("install")));
 });
 
@@ -556,7 +556,7 @@ test("Pods removed during cached product validation invalidate status and block 
   await configurePodsWorkspace(s);
   const options = { scheme: "Host" };
   const first = await s.ok("build", options);
-  let cachedApp = first.details.appPath;
+  let cachedApp = first.details.target.appPath;
   const podsProject = join(s.repo, "Client/Pods/Pods.xcodeproj");
   const original = fs.promises.readdir;
   let armed = true;
@@ -578,19 +578,23 @@ test("Pods removed during cached product validation invalidate status and block 
   assert.match(changes, /rebuild needed: yes/);
   assert.match(changes, /pod install needed: yes/);
 
-  cachedApp = (await s.ok("build", options)).details.appPath;
+  cachedApp = (await s.ok("build", options)).details.target.appPath;
   assert.equal((await s.ok("buildStatus", options)).details.buildState, "reusable");
   armed = true;
   const managedLaunch = await s.invoke("launch", options);
   assert.equal(managedLaunch.isError, true);
   assert.match(managedLaunch.content[0].text, /Missing Pods project.*verifying the cached app/);
-  cachedApp = (await s.ok("build", options)).details.appPath;
+  await s.ok("build", options);
+  // This option changes dependency fingerprinting; seed the same mode before testing cached validation.
+  const withoutAutomaticInstall = { ...options, installPods: false };
+  cachedApp = (await s.ok("build", withoutAutomaticInstall)).details.target.appPath;
   const podCalls = (await s.calls()).filter(call => call.name === "pod").length;
   armed = true;
-  const launch = await s.invoke("launch", { ...options, installPods: false });
+  const launch = await s.invoke("launch", withoutAutomaticInstall);
   assert.equal(launch.isError, true);
   assert.equal((await s.calls()).filter(call => call.name === "pod").length, podCalls);
-  assert.ok((await s.calls()).every(call => call.name !== "xcrun" || !call.args.includes("install")));
+  assert.equal((await s.calls()).filter(call => call.name === "xcrun" && call.args.includes("install")).length, 0,
+    "neither failed cached verification may install an App");
 
   await s.ok("build", options);
   const recovered = await s.ok("buildStatus", options);

@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { getEventListeners } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdtemp, mkdir, readFile, readdir, rm, truncate, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -48,7 +48,7 @@ const INFO_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 //   edit-during-build  the build finds the sources changed under it
 async function session(t) {
   const setPlatform = mockPlatform(t, "darwin");
-  const root = await mkdtemp(join(tmpdir(), "xcodebug-run-test-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "xcodebug-run-test-")));
   const bin = join(root, "bin");
   const repo = join(root, "repo");
   const agent = join(root, "agent");
@@ -1136,81 +1136,104 @@ test("native stop cancels a no-capture build and already-admitted tool and nativ
   assert.equal(s.messages.at(-1).details.isError, false, "calls after the stop boundary remain usable");
 });
 
-test("stop cancels cache scanning before eviction and the next build retries it", { timeout: 20_000 }, async t => {
+function maintenanceFinished(t, root) {
+  const completion = Promise.withResolvers();
+  const watcher = fs.watch(root, (_event, name) => {
+    if (String(name) === ".xcodebug-storage-sweep") completion.resolve();
+  });
+  const timer = setTimeout(() => completion.reject(new Error("automatic maintenance did not finish")), 8_000);
+  const close = () => { clearTimeout(timer); watcher.close(); };
+  t.after(close);
+  return completion.promise.finally(close);
+}
+
+test("stop cancels background cache scanning after a successful build and the next run retries it", { timeout: 20_000 }, async t => {
   const s = await session(t);
   const products = join(s.logs, ".xcodebug-build-cache", "a".repeat(64), "Products");
-  const nested = join(products, "objects");
-  const payload = join(nested, "artifact");
-  const bytes = 21 * 1024 ** 3;
+  const nested = join(products, "objects"), payload = join(nested, "artifact");
   await mkdir(nested, { recursive: true, mode: 0o700 });
-  await writeFile(payload, "");
-  await truncate(payload, bytes);
-  const reading = Promise.withResolvers();
-  const resume = Promise.withResolvers();
+  await writeFile(payload, "expired cache");
+  const old = new Date(Date.now() - 31 * 86_400_000);
+  await utimes(products, old, old);
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers();
   const original = fs.promises.lstat;
   const mock = t.mock.method(fs.promises, "lstat", async (path, ...args) => {
     const info = await original(path, ...args);
     if (path === nested) { reading.resolve(); await resume.promise; }
     return info;
   });
-  const listing = t.mock.method(fs.promises, "readdir");
   syncBuiltinESMExports();
-  const building = s.call({ action: "build", ...s.built });
   try {
-    await Promise.race([reading.promise, building.then(() => assert.fail("build never began cache accounting"))]);
+    const built = await s.ok({ action: "build", ...s.built });
+    await reading.promise;
     const stopping = s.ok({ action: "stop" });
     resume.resolve();
-    const [cancelled, stopped] = await Promise.all([building, stopping]);
-    assert.equal(cancelled.details.cancelled, true);
+    const stopped = await stopping;
     assert.notEqual(stopped.details.cleanupPending, true);
-    assert.equal(await s.count("builds"), 0);
-    assert.equal(listing.mock.calls.some(call => call.arguments[0] === nested), false);
-    assert.equal((await original(payload)).size, bytes);
-    await s.ok({ action: "build", ...s.built });
+    assert.equal(await s.count("builds"), 1, "the completed build is not cancelled retroactively");
+    assert.equal(await readFile(payload, "utf8"), "expired cache", "stop interrupts maintenance before eviction");
+    await assert.rejects(readFile(join(s.logs, ".xcodebug-storage-sweep")), { code: "ENOENT" });
+    const completed = maintenanceFinished(t, s.logs);
+    const reused = await s.ok({ action: "build", ...s.built });
+    await completed;
     await assert.rejects(original(payload), { code: "ENOENT" });
-    assert.equal(await s.count("builds"), 1);
+    assert.equal(reused.details.target.appPath, built.details.target.appPath);
+    assert.equal(await s.count("builds"), 1, "retrying maintenance must not force another compilation");
   } finally {
     resume.resolve();
-    await Promise.allSettled([building]);
     mock.mock.restore();
-    listing.mock.restore();
     syncBuiltinESMExports();
   }
 });
 
-test("a session retries maintenance after the other sweep is cancelled", { timeout: 20_000 }, async t => {
+test("a session retries background maintenance after a busy sweep is cancelled", { timeout: 20_000 }, async t => {
   const s = await session(t);
-  const products = join(s.logs, ".xcodebug-build-cache", "a".repeat(64), "Products");
-  const payload = join(products, "artifact");
-  const bytes = 21 * 1024 ** 3;
+  const products = join(s.logs, ".xcodebug-build-cache", "a".repeat(64), "Products"), payload = join(products, "artifact");
   await mkdir(products, { recursive: true, mode: 0o700 });
-  await writeFile(payload, "");
-  await truncate(payload, bytes);
-  const reading = Promise.withResolvers();
-  const resume = Promise.withResolvers();
-  const original = fs.promises.lstat;
-  const mock = t.mock.method(fs.promises, "lstat", async (path, ...args) => {
-    const info = await original(path, ...args);
+  await writeFile(payload, "expired cache");
+  const old = new Date(Date.now() - 31 * 86_400_000);
+  await utimes(products, old, old);
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers(), automaticFinished = Promise.withResolvers();
+  const originalStat = fs.promises.lstat, originalOpen = fs.promises.open;
+  const statHook = t.mock.method(fs.promises, "lstat", async (path, ...args) => {
+    const info = await originalStat(path, ...args);
     if (path === payload) { reading.resolve(); await resume.promise; }
     return info;
+  });
+  let rootOpens = 0;
+  const openHook = t.mock.method(fs.promises, "open", async (path, ...args) => {
+    const handle = await originalOpen(path, ...args);
+    if (path === s.logs && ++rootOpens === 2) {
+      const close = handle.close.bind(handle);
+      handle.close = async () => { await close(); automaticFinished.resolve(); };
+    }
+    return handle;
   });
   syncBuiltinESMExports();
   const controller = new AbortController();
   const first = pruneLogs(s.logs, 30 * 86_400_000, controller.signal);
+  void first.catch(() => {});
   try {
-    await Promise.race([reading.promise, first.then(() => assert.fail("maintenance never inspected the cache"))]);
-    await s.ok({ action: "build", ...s.built });
+    await reading.promise;
+    const built = await s.ok({ action: "build", ...s.built });
+    await automaticFinished.promise;
+    await s.ok({ action: "status" });
+    assert.equal(await readFile(payload, "utf8"), "expired cache");
+    await assert.rejects(readFile(join(s.logs, ".xcodebug-storage-sweep")), { code: "ENOENT" });
     controller.abort();
     resume.resolve();
     await assert.rejects(first, { name: "AbortError" });
-    assert.equal((await original(payload)).size, bytes);
-    await s.ok({ action: "build", ...s.built });
-    await assert.rejects(original(payload), { code: "ENOENT" });
+    const completed = maintenanceFinished(t, s.logs);
+    const reused = await s.ok({ action: "build", ...s.built });
+    await completed;
+    await assert.rejects(originalStat(payload), { code: "ENOENT" });
+    assert.equal(reused.details.target.appPath, built.details.target.appPath);
+    assert.equal(await s.count("builds"), 1);
   } finally {
     controller.abort();
     resume.resolve();
     await first.catch(() => {});
-    mock.mock.restore();
+    statHook.mock.restore(); openHook.mock.restore();
     syncBuiltinESMExports();
   }
 });
@@ -2820,10 +2843,12 @@ test("the first run of a session clears the logs nothing has written to for a mo
   await s.ok({ action: "status" });
   assert.equal((await readdir(s.logs)).length, 5, "reading state is not a run");
 
+  const completed = maintenanceFinished(t, s.logs);
   await s.ok({ action: "syslog", device: "test-device", processName: "Quiet" });
+  await completed;
+  assert.equal((await fs.promises.stat(s.logs)).mode & 0o077, 0, "capture startup restricts its own log directory before maintenance");
   const left = await readdir(s.logs);
-  assert.ok(left.includes(stale[0]), "the stale build log is referenced by the current reusable build receipt");
-  for (const name of stale.slice(1)) assert.ok(!left.includes(name), `${name} should be gone`);
+  for (const name of stale) assert.ok(!left.includes(name), `${name} should be gone`);
   assert.ok(left.includes("notes.txt"), "a file xcodebug did not name is not its to delete");
   assert.ok(left.includes("build-Probe-2026-11-18_00-00-00-000.log"));
 });

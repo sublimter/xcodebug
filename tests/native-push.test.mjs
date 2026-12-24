@@ -94,6 +94,31 @@ test("native reconnect preserves unsent evidence without replaying an already se
   assert.equal(s.messages.filter(message => message.content.includes("IMPORTANT_FINAL_FAILURE")).length, 1);
 });
 
+test("native wait ignores reconnect diagnostics while retaining similarly prefixed app logs", { timeout: 10_000 }, async t => {
+  let ready;
+  const reattached = new Promise(resolve => { ready = resolve; });
+  const s = await session(t, root => `
+    const fs = require('node:fs');
+    const marker = ${JSON.stringify(join(root, "started"))};
+    console.log('[connected:test-udid]');
+    if (!fs.existsSync(marker)) fs.writeFileSync(marker, '');
+    else {
+      console.log('[xcodebug] syslog bridge reattached legitimate application event');
+      console.log('REATTACHED_READY');
+      setInterval(()=>{},1000);
+    }
+  `, message => { if (message.content.includes("REATTACHED_READY")) ready(); });
+  const id = (await s.call({ action: "syslog", device: "test-device", processName: "Review", push: "context" })).details.capture.id;
+  await reattached;
+  const logs = await s.call({ action: "logs", captureId: id, since: 0, grep: "syslog bridge reattached" });
+  assert.equal(logs.details.total, 2, "the diagnostic remains readable beside the similarly worded app event");
+  const result = await s.call({ action: "wait", captureId: id, since: 0, match: "syslog bridge reattached", timeoutSeconds: 1 });
+  assert.equal(result.details.matched, 1, "an internal reconnect diagnostic must not satisfy an application wait");
+  assert.equal(result.details.missing, 0);
+  assert.match(result.content[0].text, /\[xcodebug\] syslog bridge reattached legitimate application event/);
+  await s.call({ action: "stop", captureId: id });
+});
+
 test("session shutdown retains the drained tail on disk without queuing another turn", { timeout: 10_000 }, async t => {
   const s = await session(t, () => `
     process.stdout.write('[connected:test-udid]\\nREADY_TO_STOP\\nFINAL_SHUTDOWN_FAILURE');

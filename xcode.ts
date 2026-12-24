@@ -5,11 +5,11 @@
  * bridges the app's stdout/stderr and, with OS_ACTIVITY_DT_MODE=YES, its
  * os_log output as well. No jailbreak and no debugger attach are involved.
  */
-import { mkdtemp, readdir, readlink, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { lutimes, mkdtemp, readdir, readlink, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { asRecord, asString, lastLines, prepareLogDirectory, runCommand, timestamp } from "./exec.ts";
-import { withBuildCache } from "./build-cache.ts";
+import { PRODUCT_DIRECTORY, withBuildCache, withStorageLock } from "./build-cache.ts";
 import { appBuildSettings } from "./project.ts";
 import { BuildProgressTracker, formatProgress } from "./progress.ts";
 import { BUILD_REMINDER_SECONDS } from "./parameters.ts";
@@ -199,7 +199,7 @@ export async function buildForDevice(
     await writeFile(join(directory, "owner.json"), JSON.stringify({
       kind: "xcodebug.build-products", version: 1, pid: process.pid, createdAt: Date.now(),
     }), { mode: 0o600, flag: "wx" });
-    outcome = await withBuildCache(cache, options.signal, async products => {
+    outcome = await withStorageLock(directory, options.signal, () => withBuildCache(cache, options.signal, async products => {
       await options.beforeBuild?.();
       const derivedDataPath = target.derivedDataPath ? join(target.derivedDataPath, key) : join(cache, "DerivedData");
       const objectRoot = resolve(options.cwd, derivedDataPath, "Build", "Intermediates.noindex");
@@ -354,7 +354,7 @@ export async function buildForDevice(
       }
       await options.afterBuild?.(outcome);
       return outcome;
-    }, () => reportProgress("build · waiting for this target's product cache"));
+    }, () => reportProgress("build · waiting for this target's product cache")));
     return outcome;
   } finally {
     if (!saved) {
@@ -384,7 +384,14 @@ export async function installApp(
     { timeoutMs: options.timeoutMs, maxBytes: 2_000_000, signal: options.signal, workspaceLock: "hold" },
   );
   const directory = await realpath(dirname(appPath)).catch(() => dirname(appPath));
-  const result = await install();
+  const result = PRODUCT_DIRECTORY.test(basename(directory)) ? await withStorageLock(directory, options.signal, async () => {
+    const result = await install();
+    if (result.code === 0) {
+      const now = new Date();
+      await lutimes(directory, now, now);
+    }
+    return result;
+  }) : await install();
   if (result.code === 0) return { ok: true, message: "installed", exitCode: 0, timedOut: false };
   return {
     ok: false,

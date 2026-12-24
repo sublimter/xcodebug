@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,7 +14,7 @@ const OLD = NOW - 2 * AGE;
 const DEAD_PID = process.pid + 10_000;
 
 async function fixture(t, kill = () => { throw Object.assign(new Error("absent"), { code: "ESRCH" }); }) {
-  const dir = await mkdtemp(join(tmpdir(), "xcodebug-archive-test-"));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "xcodebug-archive-test-")));
   t.after(() => rm(dir, { recursive: true, force: true }));
   t.mock.method(Date, "now", () => NOW);
   t.mock.method(process, "kill", (pid, signal) => {
@@ -278,19 +278,25 @@ test("cache pruning removes expired and over-budget payloads while preserving ac
     await age(join(root, "Products"), at);
     return root;
   };
-  const expired = await seed("a", OLD);
-  const oversized = await seed("b", NOW - 1_000);
-  await truncate(join(oversized, "DerivedData", "build.db"), 21 * 1024 ** 3);
+  const expired = await seed("a", NOW - 31 * AGE);
+  const oversized = await seed("b", NOW - 4 * AGE);
   const fresh = await seed("c", NOW);
-  const active = await seed("d", OLD);
+  const active = await seed("d", NOW - 31 * AGE);
+  const original = fs.promises.lstat;
+  mockFilesystem(t, "lstat", async (path, ...args) => {
+    const info = await original(path, ...args);
+    // Pressure is allocated disk cost, not a huge sparse file's logical length.
+    if (path === join(oversized, "DerivedData", "build.db")) info.blocks = 21 * 1024 ** 3 / 512;
+    return info;
+  });
   await withBuildCache(active, undefined, async products => {
     await age(join(active, "lock"));
-    await pruneLogs(dir, AGE);
+    await pruneLogs(dir, 30 * AGE);
     assert.equal(await readFile(join(products, "artifact"), "utf8"), "product");
     assert.equal(await readFile(join(active, "DerivedData", "build.db"), "utf8"), "cache");
   });
   for (const root of [expired, oversized]) {
-    assert.deepEqual(await readdir(root), ["lock"]);
+    for (const payload of ["Products", "DerivedData"]) await assert.rejects(lstat(join(root, payload)), { code: "ENOENT" });
   }
   assert.equal(await readFile(join(fresh, "DerivedData", "build.db"), "utf8"), "cache");
 });
@@ -301,9 +307,8 @@ test("overlapping cache sweeps apply one budget to both idle entries", { timeout
   const bytes = 12 * 1024 ** 3;
   for (const [i, path] of files.entries()) {
     await mkdir(path, { recursive: true, mode: 0o700 });
-    await writeFile(join(path, "artifact"), "");
-    await truncate(join(path, "artifact"), bytes);
-    await age(path, NOW - i * 1000);
+    await writeFile(join(path, "artifact"), "small allocated-cost fixture");
+    await age(path, NOW - 4 * AGE - i * 1000);
   }
   const [newer, older] = files.map(path => join(path, "artifact"));
   const newerRead = Promise.withResolvers();
@@ -313,15 +318,16 @@ test("overlapping cache sweeps apply one budget to both idle entries", { timeout
   const original = fs.promises.lstat;
   mockFilesystem(t, "lstat", async (path, ...args) => {
     const info = await original(path, ...args);
+    if (path === newer || path === older) info.blocks = bytes / 512;
     if (path === newer) { newerRead.resolve(); await resumeNewer.promise; }
     if (path === older) { olderRead.resolve(); await resumeOlder.promise; }
     return info;
   });
-  const first = pruneLogs(dir, AGE);
+  const first = pruneLogs(dir, 30 * AGE);
   let second;
   try {
     await Promise.race([newerRead.promise, first.then(() => assert.fail("cleanup never inspected the newer cache"))]);
-    second = pruneLogs(dir, AGE);
+    second = pruneLogs(dir, 30 * AGE);
     const skipped = await Promise.race([second.then(() => true), olderRead.promise.then(() => false)]);
     if (skipped) resumeOlder.resolve();
     resumeNewer.resolve();
@@ -331,7 +337,7 @@ test("overlapping cache sweeps apply one budget to both idle entries", { timeout
     resumeOlder.resolve();
     await Promise.all([first, second]);
   }
-  assert.equal((await original(newer)).size, bytes);
+  assert.equal(await readFile(newer, "utf8"), "small allocated-cost fixture");
   await assert.rejects(original(older), { code: "ENOENT" });
 });
 

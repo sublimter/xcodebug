@@ -29,7 +29,7 @@ import { describeDevices, diagnoseDevices, installedAppPath, listDevices, lookup
 import { asRecord, asString, combineSignals, lastLines, prepareLogDirectory, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
 import { buildCacheDirectory, buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
 import { checkPodLockSync, describeChanges, detectChanges, directorySignature, hashString, runPodInstall, type ChangeReport } from "./changes.ts";
-import { readBuildReceipt, retainBuildReceipt, writeBuildReceipt, withPodWorkspace, type CachedBuild, type PodWorkspace } from "./build-cache.ts";
+import { readBuildReceipt, retainBuildReceipt, writeBuildReceipt, withStorageLock, withPodWorkspace, type CachedBuild, type PodWorkspace } from "./build-cache.ts";
 import { clearArchives, describeStorage, manageStorage, STORAGE_RETENTION } from "./archive.ts";
 import { exportDiagnostics } from "./diagnostic-export.ts";
 import { detectContainer, projectBuildArgs, readConfigDetails, selectContainer, withContainer, type ProjectConfig } from "./project.ts";
@@ -408,9 +408,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
   const captureStarts = new Map<Promise<void>, Capture>();
   const stoppingCleanups = new Set<Promise<void>>();
   const maintenance = new Map<string, { controller: AbortController; done: Promise<void> }>();
-  const protectedLogs = () => new Set([...state.captures.values(), ...captureStarts.values()]
-    .filter(capture => capture.running || capture.starting || !capture.stoppedByUser)
-    .map(capture => capture.logFile));
+  const protectedLogs = () => new Set([...ownedCaptures, ...state.captures.values(), ...captureStarts.values()]
+    .filter(capture => capture.running || capture.starting || state.watchdogs.has(capture.id))
+    .flatMap(capture => [capture.logFile, ...capture.retainedLogFiles]));
   const scheduleMaintenance = (ctx: ExtensionContext) => {
     if (shuttingDown || !ctx.hasUI) return;
     const root = logDir(ctx);
@@ -423,7 +423,14 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       .finally(() => maintenance.delete(root));
     maintenance.set(root, { controller, done });
   };
-  const readStorage = async <T,>(ctx: ExtensionContext, _signal: AbortSignal | undefined, read: (root: string) => Promise<T>) => read(logDir(ctx));
+  const readStorage = async <T,>(ctx: ExtensionContext, signal: AbortSignal | undefined, read: (root: string) => Promise<T>) => {
+    const root = logDir(ctx);
+    const exists = await stat(root).then(() => true, error => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    });
+    return exists ? withStorageLock(root, signal, () => read(root)) : read(root);
+  };
   const retiredCleanupWarnings: string[] = [];
   let shuttingDown = false;
   type OwnedOperation = {
@@ -455,7 +462,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       });
     };
     const unsubscribe = capture.onExit(() => { unsubscribe(); release(); });
-    const startup = capture.start(signal);
+    const startup = prepareLogDirectory(dirname(capture.logFile)).then(() => {
+      signal?.throwIfAborted();
+      if (capture.stoppedByUser) throw new Error(`Capture ${capture.id} stopped during startup.`);
+      return capture.start(signal);
+    });
     const settled = startup.then(() => {}, () => {});
     captureStarts.set(settled, capture);
     try {
@@ -1452,7 +1463,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     }
     const built = candidate.build;
     try {
-      return await (async () => {
+      return await withStorageLock(dirname(built.appPath), signal, async () => {
         const product = await directorySignature(built.appPath);
         const issue = await gate.recheckPods?.();
         if (issue) {
@@ -1467,10 +1478,10 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         if (reusable && cache) {
           // Refresh the reuse grace period before releasing the verification lock.
           await retainBuildReceipt(candidate.store.logDir, candidate.store.key, built,
-            candidate.fromHistory ? candidate.toolchain : undefined);
+            candidate.fromHistory ? candidate.toolchain : undefined, cache);
         }
         return { gate, needsBuild: !reusable };
-      })();
+      });
     } catch (error) {
       if (["ENOENT", "ENOTDIR", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) return { gate, needsBuild: true };
       throw error;
@@ -1572,6 +1583,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       execution.phase = "build";
       const cached = candidate?.build;
       const decision = await checkBuild(gate, root, candidate, force, signal, preview ? undefined : cache);
+      if (!preview && decision.gate !== gate) {
+        throw new Error(`${decision.gate.report.reason} while verifying the cached app. Run again to prepare the workspace before building.`);
+      }
       gate = decision.gate;
       const { needsBuild } = decision;
       let outcome: BuildOutcome | undefined;
@@ -2462,9 +2476,12 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       if (capture && capture.deviceId !== device.id) throw new Error(`Device does not match capture ${capture.id}.`);
       if (!capture && implicitCapture) {
         const candidates = [...state.captures.values()].filter(item => item.deviceId === device.id &&
-          item.mode === "console" && item.running && !item.stoppedByUser && !item.processExited && !isCompanion(item));
-        if (candidates.length > 1) throw new Error("Several apps have active captures on this device. Pass captureId or bundleId to terminate.");
-        capture = candidates[0];
+          item.running && !item.stoppedByUser && !item.processExited && !isCompanion(item));
+        const known = candidates.filter(item => item.mode === "console" || item.bundleId !== item.processName);
+        if (new Set(known.map(item => item.bundleId)).size > 1) {
+          throw new Error("Several apps have active captures on this device. Pass captureId or bundleId to terminate.");
+        }
+        capture = known.find(item => item.mode === "console") ?? known[0];
       }
       const bundleId = params.bundleId ?? capture?.bundleId ?? config.bundleId;
       if (!bundleId) throw new Error("terminate requires bundleId or an active capture.");

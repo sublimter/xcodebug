@@ -14,7 +14,11 @@ capture without launching. For terminal builds and installs, see the
 
 ### Storage cleanup
 
-Use `/xcodebug cleanup` to inspect the private storage root. It is preview-only unless `apply=true` is supplied. Limit the preview or deletion with `scope=logs`, `scope=products`, or `scope=cache`. Do not use `apply=true` while another client is actively building or installing; active locks are protected, but a later retry is safer.
+Use `/xcodebug cleanup` to inspect the private storage root without writing or
+deleting files. Add `apply=true` only when deletion is intended. Limit either
+operation with `scope=logs`, `scope=products`, or `scope=cache`; omitting `scope`
+includes all three. Inspect `eligibleBytes` before applying and `removedBytes`
+afterward: preview is not a reservation, and changed or busy targets are retained.
 
 The standalone command is equivalent:
 
@@ -23,7 +27,28 @@ xcodebug cleanup
 xcodebug cleanup --scope cache --apply
 ```
 
-Saved build receipts protect reusable App products. Clearing cache removes incremental Xcode intermediates and can make the next build slower; it does not delete project `Pods`, user-selected external DerivedData, or device apps.
+Saved build receipts and retained run history protect referenced App products
+and build logs. Active captures keep every rotated segment, including quiet old
+ones; unfinished commands and pending crash collection retain their evidence.
+Cleanup keeps lock files and build-invalidation tombstones rather than making an
+old product reusable again. A busy sweep reports `busy=true`; do not manually
+remove its locks.
+
+Automatic maintenance runs after successful work, in the background, at most
+once a day per root. When free disk space is below 10 GiB it may retry after an
+hour. Unreferenced build/pod logs expire after 14 days, other logs after 30 days.
+Above 2 GiB of capture logs, idle segments older than 24 hours may be reclaimed;
+active and recent logs stay protected. Unreferenced, marked products require
+24 hours of age and a definitely dead owner. Cache entries expire after 30 days.
+Above 20 GiB of allocated cache data,
+eligible entries older than 72 hours are evicted oldest-first toward 16 GiB;
+recent or active entries can leave the store above that target.
+
+Cache eviction can make the next build slower. Allocated-block accounting avoids
+charging sparse files for their logical size, but filesystem-shared blocks mean
+reported removal bytes are not a promise of recovered free space. Cleanup does
+not follow symlinks or delete project `Pods`, external DerivedData, or device
+apps. See the [full policy](REFERENCE.md#storage-cleanup).
 
 ### Terminal build and install
 

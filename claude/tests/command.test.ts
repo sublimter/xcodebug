@@ -102,6 +102,36 @@ test('failed native results are shown without asking the model or retrying', asy
   expect(calls).toBe(1)
 })
 
+test('cleanup previews and applies once and reports the completed results', async ($, on) => {
+  const clock = mock.clock(on)
+  const calls: string[] = []
+  const shown: string[] = []
+  const prompts: string[] = []
+  on('session.start', () => ({ cwd: '/work' }))
+  on('command.register', ($, e) => ({ value: { command: e.name } }))
+  on('command.list', () => ({ value: [] }))
+  on('tool.list', () => ({ value: [nativeTool] }))
+  on('session.cwd', () => ({ value: '/work' }))
+  on('ui.log', ($, e) => { shown.push(e.text); return { value: undefined } })
+  on('prompt.submit', ($, e) => { prompts.push(e.text); return { text: e.text } })
+  on('mcp.call', ($, e) => {
+    if (e.tool === 'xcodebug_ui') return emptyUI
+    const args = String(e.args?.args)
+    calls.push(args)
+    return reply({ action: 'cleanup', text: args.includes('apply=true') ? 'Removed eligible cache data' : 'Preview only; no files removed' })
+  })
+  await $.session.start(START)
+  await $.command.run(command('cleanup'))
+  await clock.advance(1)
+  await $.command.run(command('cleanup scope=cache apply=true'))
+  await clock.advance(1)
+  expect(calls).toEqual(['cleanup', 'cleanup scope=cache apply=true'])
+  expect(shown).toEqual(['Preview only; no files removed', 'Removed eligible cache data'])
+  expect(prompts.length).toBe(2)
+  expect(prompts[0]).toContain('Preview only; no files removed')
+  expect(prompts[1]).toContain('Removed eligible cache data')
+})
+
 test('stop can reach MCP while the previous native call is still awaiting its result', async ($, on) => {
   const clock = mock.clock(on)
   const calls: string[] = []

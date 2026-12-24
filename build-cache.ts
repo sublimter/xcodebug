@@ -29,7 +29,33 @@ export async function storageBytes(path: string, signal?: AbortSignal, seen = ne
   return bytes;
 }
 
-/** BSD flock and Linux flock both hold the lock on the inherited open file description. */
+/** Lock an existing inode without creating a file during preview. Children inherit the open description. */
+export async function withStorageLock<T>(path: string, signal: AbortSignal | undefined,
+  work: () => Promise<T>, onBusy?: () => T): Promise<T> {
+  signal?.throwIfAborted();
+  if (osType() === "Windows_NT") return withCacheLock(path, signal, work, { onBusy });
+  const handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const before = await handle.stat();
+    if (!isPrivateDirectory(before)) throw new Error(`Cannot trust the storage directory: ${path}`);
+    return await withCommandLock(handle.fd, async () => {
+      const linux = osType() === "Linux";
+      const args = linux ? ["-E", "75", ...(onBusy ? ["-n"] : []), "3"]
+        : ["-s", ...(onBusy ? ["-t", "0"] : []), "3"];
+      const result = await runCommand(linux ? "/usr/bin/flock" : "/usr/bin/lockf", args,
+        { signal, timeoutMs: 0, workspaceLock: "acquire" });
+      signal?.throwIfAborted();
+      if (result.code === 75 && onBusy) return onBusy();
+      if (result.code !== 0) throw new Error(`Cannot lock storage (exit ${result.code}): ${path}`);
+      const current = await lstat(path);
+      if (current.dev !== before.dev || current.ino !== before.ino || !isPrivateDirectory(current)) {
+        throw new Error(`Storage directory changed while acquiring its lock: ${path}`);
+      }
+      return work();
+    });
+  } finally { await handle.close(); }
+}
+
 function isPrivateDirectory(info: Stats): boolean {
   return info.isDirectory() && (info.mode & 0o077) === 0 && (!process.getuid || info.uid === process.getuid());
 }
@@ -97,7 +123,8 @@ export async function pruneBuildCaches(logDir: string, cutoff: number, signal?: 
           remaining -= bytes;
         };
         if (apply) await withCacheLock(root, signal,
-          () => withStorageLock(root, signal, inspect, busy), { onBusy: busy, reclaimBefore: cutoff });
+          () => osType() === "Windows_NT" ? inspect() : withStorageLock(root, signal, inspect, busy),
+          { onBusy: busy, reclaimBefore: cutoff });
         else {
           const lock = join(root, "lock");
           if (await cacheEntry(lock) && (await readdir(lock)).length) busy();
@@ -198,7 +225,7 @@ export async function withBuildCache<T>(directory: string, signal: AbortSignal |
   signal?.throwIfAborted();
   await prepareLogDirectory(directory);
   const root = await realpath(directory);
-  return withCacheLock(root, signal, async () => {
+  const build = async () => {
     const products = join(root, "Products");
     await prepareLogDirectory(products);
     try { return await work(products); }
@@ -206,7 +233,9 @@ export async function withBuildCache<T>(directory: string, signal: AbortSignal |
       const now = new Date();
       await lutimes(products, now, now).catch(() => {});
     }
-  }, { onWait, startTime: await lockOwnerStartTime(process.pid, signal) });
+  };
+  return withCacheLock(root, signal, () => osType() === "Windows_NT" ? build() : withStorageLock(root, signal, build),
+    { onWait, startTime: await lockOwnerStartTime(process.pid, signal) });
 }
 
 export interface CachedBuild {
@@ -228,25 +257,34 @@ export async function readBuildReceipt(logDir: string, key: string): Promise<Bui
   return readReceipt(path, digest);
 }
 
-async function readReceipt(path: string, digest: string): Promise<BuildReceipt | undefined> {
+async function readReceipt(path: string, digest: string, strict = false): Promise<BuildReceipt | undefined> {
+  const invalid = (): BuildReceipt => {
+    if (strict) throw new Error(`Cannot establish the saved build reference: ${path}`);
+    return {};
+  };
   try {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const info = await file.stat();
       if (!info.isFile() || (info.mode & 0o077) !== 0 || info.size > 64 * 1024 ||
-          (process.getuid && info.uid !== process.getuid())) return {};
+          (process.getuid && info.uid !== process.getuid())) return invalid();
       const value = asRecord(JSON.parse(await file.readFile("utf8")));
+      if (value.version !== 1 || value.key !== digest) return invalid();
+      if (value.build === undefined) return {};
       const build = asRecord(value.build);
       const fingerprint = asString(build.fingerprint), appPath = asString(build.appPath);
       const product = asString(build.product), logFile = asString(build.logFile), toolchain = asString(value.toolchain);
-      if (value.version !== 1 || value.key !== digest || !fingerprint || !appPath || !product || !logFile || !toolchain) return {};
+      if (!fingerprint || !appPath || !product || !logFile || !toolchain) return invalid();
       return { toolchain, build: { fingerprint, appPath, product, logFile,
         gitHead: asString(build.gitHead), bundleId: asString(build.bundleId) || undefined,
         executable: asString(build.executable) || undefined } };
     } finally { await file.close(); }
   } catch (error) {
     if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
-    if (error instanceof SyntaxError || ["ELOOP", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) return {};
+    if (error instanceof SyntaxError || ["ELOOP", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      if (strict) throw error;
+      return {};
+    }
     throw error;
   }
 }
@@ -255,7 +293,7 @@ export async function referencedBuilds(logDir: string): Promise<CachedBuild[]> {
   const builds: CachedBuild[] = [];
   for (const name of await readdir(logDir)) {
     if (!BUILD_RECEIPT_NAME.test(name) || !name.endsWith(".json")) continue;
-    const receipt = await readReceipt(join(logDir, name), name.slice(".xcodebug-build-".length, -5));
+    const receipt = await readReceipt(join(logDir, name), name.slice(".xcodebug-build-".length, -5), true);
     if (receipt?.build) builds.push(receipt.build);
   }
   return builds;
@@ -276,11 +314,17 @@ export async function writeBuildReceipt(logDir: string, key: string, build?: Cac
   } finally { await rm(temporary, { force: true }); }
 }
 
-export async function retainBuildReceipt(logDir: string, key: string, build: CachedBuild, legacyToolchain?: string): Promise<void> {
+export async function retainBuildReceipt(logDir: string, key: string, build: CachedBuild,
+  legacyToolchain?: string, cache?: string): Promise<void> {
   if (legacyToolchain) await writeBuildReceipt(logDir, key, build, legacyToolchain, true);
   const now = new Date();
   await lutimes(dirname(build.appPath), now, now);
   await lutimes(receiptAddress(logDir, key).path, now, now);
+  if (cache) {
+    const products = join(cache, "Products");
+    // Eviction may have already removed intermediates; it must not invalidate a saved App.
+    await lutimes(products, now, now).catch(error => { if (error.code !== "ENOENT") throw error; });
+  }
 }
 
 

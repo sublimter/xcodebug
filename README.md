@@ -36,7 +36,10 @@ See the [practical guide](GUIDE.md) for examples or the [reference](REFERENCE.md
 
 ### Storage cleanup
 
-xcodebug keeps console/build logs, verified `.app` snapshots and Xcode build caches in its private agent directory. Cleanup is automatic after successful build/launch work when the store is due for maintenance; active captures, current reusable products, active locks and user-owned external DerivedData are retained. Cache accounting uses allocated filesystem blocks, so sparse Xcode files are not counted by their logical size.
+xcodebug keeps logs, verified `.app` snapshots and Xcode build caches in its
+private agent directory. Cleanup runs in the background after successful work,
+at most once a day per storage root. Low disk space permits an hourly retry;
+maintenance does not block startup.
 
 Inspect without deleting:
 
@@ -52,14 +55,32 @@ Apply only when deletion is intended:
 /xcodebug cleanup scope=products apply=true
 ```
 
-`cleanup` operates on the current client’s xcodebug storage root, not the project and not the phone. `logs`, `products` and `cache` are separate scopes. Cache eviction can make the next compilation slower; saved reusable Apps are protected when a build receipt still references them. The standalone CLI also supports `xcodebug cleanup [--scope logs|products|cache] [--apply]`.
+Omitting `scope` inspects all three categories. Preview writes and deletes
+nothing; the report separates eligible bytes from bytes actually removed.
+The standalone CLI supports
+`xcodebug cleanup [--scope logs|products|cache] [--apply]`.
+
+Cleanup retains active captures and their rotated logs, pending command/crash
+evidence, referenced App products and build logs, and active build/install
+locks. Unreferenced build/pod logs expire after 14 days; other logs after 30
+days. Above 2 GiB of capture logs, idle segments older than 24 hours may be
+reclaimed. Marked, unreferenced products require a dead owner and 24 hours of age.
+Caches expire after 30 days or, above 20 GiB, evict eligible entries older than
+72 hours toward 16 GiB. Cache eviction can make the next compilation slower.
+Accounting uses allocated filesystem blocks, not sparse-file logical lengths;
+shared filesystem blocks mean reported bytes are not guaranteed free space.
+
+Cleanup only operates on the current client's private xcodebug storage root.
+It does not follow symlinks, touch external DerivedData or project `Pods`, or
+remove apps from the phone. See the [safe cleanup policy](REFERENCE.md#storage-cleanup)
+for retained metadata, byte counters and busy operations.
 
 ### Requirements
 
 | Need | Why |
 |---|---|
 | macOS + Xcode (command-line tools) | only Xcode/device actions: `xcodebuild`, `xcrun devicectl` |
-| USB-connected physical iOS device | required for device-targeted build, install, launch and syslog; not for doctor or feedback |
+| USB-connected physical iOS device | required for device-targeted build, install, launch and syslog; not for doctor, cleanup or feedback |
 | `idevicesyslog` from libimobiledevice | optional; only `syslog` and the dual-channel safety net |
 | Git | Git-backed Marketplace downloads and project change detection |
 | CocoaPods | optional; only projects with a `Podfile` |

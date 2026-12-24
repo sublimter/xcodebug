@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { access, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -840,6 +840,46 @@ if (hold) {
   await request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "stop-test", version: "1" } });
   return { root, bin, child, replies, exited, request, action, alive, assertStopped };
 };
+
+test("MCP changes=true remains read-only for structured and native launch requests", { timeout: 8_000 }, async t => {
+  const { root, bin, request, action } = await stopFixture(t);
+  const marker = join(root, "forbidden-command");
+  for (const name of ["xcodebuild", "xcrun", "pod", "idevicesyslog"]) {
+    await writeFile(join(bin, name), `#!/bin/sh\nprintf '%s' '${name}' > '${marker}'\nexit 91\n`, { mode: 0o755 });
+  }
+  await writeFile(join(root, "Probe.swift"), "let probe = 1\n");
+  await writeFile(join(root, "Podfile"), "# no pods\n");
+  const snapshot = async () => JSON.parse((await request("tools/call", { name: "xcodebug_ui", arguments: {} })).content[0].text);
+  const initial = await snapshot();
+  await readFile(initial.file, "utf8");
+  const before = (await readdir(root, { recursive: true })).sort();
+  const native = args => request("tools/call", { name: "xcodebug_command", arguments: { args, cwd: root } });
+  for (const actionName of ["launch", "build"]) {
+    for (const run of [
+      () => action({ action: actionName, changes: true, installPods: true, force: true, cwd: root }),
+      () => native(`${actionName} changes=true installPods=true force=true`),
+      () => native(JSON.stringify({ action: actionName, changes: true, installPods: true, force: true })),
+    ]) {
+      const result = await run();
+      assert.notEqual(result.isError, true, result.content[0].text);
+      assert.equal(result.structuredContent.action, "changes");
+      assert.match(result.structuredContent.text, /rebuild needed:/);
+      assert.deepEqual((await snapshot()).live, {});
+    }
+  }
+  for (const run of [
+    () => action({ action: "launch", changes: true, command: `touch '${marker}'`, cwd: root }),
+    () => native(`launch changes=true command="touch '${marker}'"`),
+  ]) {
+    const result = await run();
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /read-only.*command/);
+  }
+  await assert.rejects(access(marker), { code: "ENOENT" });
+  assert.deepEqual((await readdir(root, { recursive: true })).sort(), before, "dry runs must not create logs, cache or build products");
+  assert.equal(await readFile(join(root, "Probe.swift"), "utf8"), "let probe = 1\n");
+  assert.deepEqual((await snapshot()).rows, []);
+});
 
 test("native textual stop cancels both native and structured admitted work and settles children", { timeout: 30_000 }, async t => {
   const { root, bin, action, request, alive, assertStopped } = await stopFixture(t);

@@ -74,3 +74,48 @@ test("multiline failure evidence is readable without starting a model turn", asy
   assert.deepEqual(state.shown, ["build failed:", "missing dependency", "undefined symbol"]);
   assert.deepEqual(state.prompts, []);
 });
+
+test("Claude reconnect status refreshes from its snapshot and stop clears the folded display", async () => {
+  const { mod, $, state, next, drain } = await fixture();
+  let tick, cancelled = 0, reads = 0;
+  let snapshot = { file: "/fixture/ui.json", seq: 1, live: { status: "reconnecting · waiting for App logs" } };
+  $.clock.every = (_ms, callback) => { tick = callback; return { cancel() { cancelled++; } }; };
+  $.fs = { read: async () => JSON.stringify(snapshot) };
+  $.ui.invalidate = () => {};
+  $.ui.resolve = () => ({ Box: props => props, Text: props => props.children.join("") });
+  $.mcp.call = async (_server, tool) => {
+    if (tool === "xcodebug_ui") {
+      reads++;
+      return { content: [{ type: "text", text: JSON.stringify(snapshot) }] };
+    }
+    snapshot = { ...snapshot, seq: snapshot.seq + 1, live: {} };
+    return { content: [{ type: "text", text: JSON.stringify({ action: "stop", text: "capture stopped" }) }] };
+  };
+  const band = { surface: "terminal", props: { isCollapsed: true } };
+  const hint = { surface: "terminal", props: { tail: "Native hint" } };
+  const render = () => mod.render($, band, () => "native band");
+  const tail = () => mod.renderHint($, hint, event => event.props.tail);
+  mod.watch($, "xcodebug");
+  await tick();
+  assert.deepEqual((await render()).children, ["reconnecting · waiting for App logs"]);
+  assert.equal(tail(), "Native hint · reconnecting · waiting for App logs");
+  snapshot = { ...snapshot, seq: 2, live: { status: "capturing · waiting for App logs" } };
+  await tick();
+  assert.equal(reads, 1, "a live snapshot must reuse the existing connection's file");
+  assert.equal(tail(), "Native hint · capturing · waiting for App logs");
+  snapshot = { ...snapshot, seq: 3, live: { status: "capturing", rows: ["[xcodebug] App log from fixture"] } };
+  await tick();
+  assert.deepEqual((await render()).children, ["[xcodebug] App log from fixture"]);
+  assert.equal(tail(), "Native hint", "application evidence replaces progress rather than being mistaken for a diagnostic");
+  snapshot = { ...snapshot, seq: 4, live: { status: "reconnecting" } };
+  await tick();
+  assert.deepEqual((await render()).children, ["reconnecting"]);
+  await mod.runNativeCommand($, { command: "xcodebug", args: "stop" }, next, "xcodebug");
+  await drain();
+  await tick();
+  assert.equal(cancelled, 1);
+  assert.equal(await render(), "native band");
+  assert.equal(tail(), "Native hint");
+  assert.deepEqual(state.shown, ["capture stopped"]);
+  assert.deepEqual(state.prompts, []);
+});

@@ -1,6 +1,6 @@
 ---
 name: xcodebug
-description: "Builds, launches, and captures console logs from physical iOS devices using the registered native xcodebug tool or a connected xcodebug MCP server. Also submits explicitly requested xcodebug feedback as public GitHub issues. Use when the user invokes xcodebug, requests its doctor/devices/status/logs/wait/stop/restart/feedback actions, or wants to verify an iOS app on a real device using its console."
+description: "Builds, launches, and captures console logs from physical iOS devices using the registered native xcodebug tool or a connected xcodebug MCP server. Also previews or cleans private xcodebug storage and submits explicitly requested feedback as public GitHub issues. Use when the user invokes xcodebug, requests its doctor/devices/status/logs/wait/stop/restart/cleanup/feedback actions, or wants to verify an iOS app on a real device using its console."
 ---
 
 # xcodebug
@@ -41,10 +41,16 @@ Both explicit invocation and a matching natural-language request can use this sk
   report a launch error without substituting a status query or another action.
   Only the pre-execution argument correction below permits a second call.
 - For `status`, call `{"action":"status"}` to inspect captures without launching.
-- For storage inspection, use `{"action":"cleanup"}`. Set `apply=true` only
-  when the user asks to delete eligible files. Optional `scope=logs|products|cache`
-  limits the action to that category. Cleanup uses the server's storage, not the
-  project directory, and does not affect the phone.
+- For storage inspection, use `{"action":"cleanup"}` once. Preview writes and
+  deletes nothing. Set `apply=true` only when the user asks to delete eligible
+  files. Optional `scope=logs|products|cache` limits the action to that category;
+  omitting it includes all three. Report `eligibleBytes` separately from actual
+  `removedBytes`, and report `busy=true` rather than claiming cleanup completed.
+  Cleanup uses the selected server's private storage, not the project or phone.
+  Active captures/rotations, unfinished command/crash evidence, referenced Apps
+  and build logs, and active build/install locks are retained. It does not follow
+  symlinks or delete external DerivedData. Cache eviction may slow the next build;
+  allocated-block counters are not a guarantee of recovered free disk space.
 - For `feedback`, submit a public GitHub issue to `sublimter/xcodebug` only when the
   user explicitly asks. Pass `action="feedback"`, `title`, and optional `body`;
   a description following `feedback` supplies the title. If no title was supplied,
@@ -110,6 +116,8 @@ Both explicit invocation and a matching natural-language request can use this sk
 | `logs captureId=console-123 since=42 limit=100 grep="Weather Sync"` | `{"action":"logs","captureId":"console-123","since":42,"limit":100,"grep":"Weather Sync"}` |
 | `wait captureId=console-123 since=42 match="sync complete" timeoutSeconds=30` | `{"action":"wait","captureId":"console-123","since":42,"match":"sync complete","timeoutSeconds":30}` |
 | `history limit=5` | `{"action":"history","limit":5}` |
+| `cleanup` | `{"action":"cleanup"}` |
+| `cleanup scope=cache apply=true` | `{"action":"cleanup","scope":"cache","apply":true}` |
 | `stop captureId=console-123 keepApp=true` | `{"action":"stop","captureId":"console-123","keepApp":true}` |
 | `restart` | `{"action":"restart"}` |
 | `feedback title="Log read timed out" body="Steps and actual error"` | `{"action":"feedback","title":"Log read timed out","body":"Steps and actual error"}` |

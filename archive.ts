@@ -15,10 +15,12 @@
  * MySDK-style NSLog lines appear only in the live channel.
  */
 import { constants, type Stats } from "node:fs";
-import { lstat, mkdir, open, readdir, rm, rmdir, stat, unlink, utimes } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rm, rmdir, stat, statfs, unlink, utimes } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { type as osType } from "node:os";
 import { runCommand, timestamp } from "./exec.ts";
-import { BUILD_RECEIPT_NAME, pruneBuildCaches, referencedBuilds } from "./build-cache.ts";
+import { allocatedBytes, PRODUCT_DIRECTORY, pruneBuildCaches, referencedBuilds, storageBucket, storageBytes, withStorageLock } from "./build-cache.ts";
+import { pruneRunHistory, retainedRuns } from "./history.ts";
 
 export interface ArchiveResult {
   ok: boolean;
@@ -66,13 +68,13 @@ export async function clearArchives(workDir: string): Promise<{ removed: number;
 /** The files this extension writes: build, capture and pod install logs, and pulled crash reports. */
 const OWN_LOG = /^(?:build|console|syslog|pod-install|crash)-.+\.(?:log(?:\.\d+)?|ips)$/;
 const DIAGNOSTIC_DIRECTORY = /^diagnostics-[a-zA-Z0-9]{6}$/;
-const PRODUCT_DIRECTORY = /^\.xcodebug-products-[a-zA-Z0-9]{6}$/;
 
 const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino
   && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 
-async function pruneBuildProduct(path: string, cutoff: number): Promise<void> {
+async function pruneBuildProduct(path: string, cutoff: number, apply: boolean, signal?: AbortSignal): Promise<boolean> {
   const inspect = async (expectedDirectory?: Stats) => {
+    signal?.throwIfAborted();
     const directory = await lstat(path);
     if (!directory.isDirectory() || (expectedDirectory ? !same(directory, expectedDirectory) : directory.mtimeMs >= cutoff) ||
         (directory.mode & 0o077) !== 0 || (process.getuid && directory.uid !== process.getuid())) return;
@@ -113,16 +115,18 @@ async function pruneBuildProduct(path: string, cutoff: number): Promise<void> {
   };
 
   const initial = await inspect();
-  if (!initial) return;
+  if (!initial) return false;
+  if (!apply) return true;
   let expectedDirectory = initial.directory;
   try {
     for (const entry of initial.payload) {
       const current = await inspect(expectedDirectory);
       if (!current || current.text !== initial.text || !same(current.markerInfo, initial.markerInfo) ||
-          !same(await lstat(join(path, entry.name)), entry.info)) return;
+          !same(await lstat(join(path, entry.name)), entry.info)) return false;
+      signal?.throwIfAborted();
       await rm(join(path, entry.name), { recursive: true, force: true });
       expectedDirectory = await lstat(path);
-      if (expectedDirectory.dev !== initial.directory.dev || expectedDirectory.ino !== initial.directory.ino) return;
+      if (expectedDirectory.dev !== initial.directory.dev || expectedDirectory.ino !== initial.directory.ino) return false;
     }
   } catch (error) {
     // Our own partial cleanup must not postpone an otherwise-expired retry.
@@ -132,27 +136,34 @@ async function pruneBuildProduct(path: string, cutoff: number): Promise<void> {
     throw error;
   }
   const current = await inspect(expectedDirectory);
-  if (!current || current.payload.length || current.text !== initial.text || !same(current.markerInfo, initial.markerInfo)) return;
+  if (!current || current.payload.length || current.text !== initial.text || !same(current.markerInfo, initial.markerInfo)) return false;
+  signal?.throwIfAborted();
   await unlink(join(path, "owner.json"));
   await rmdir(path);
+  return true;
 }
 
-async function pruneDiagnosticBundle(path: string, cutoff: number): Promise<void> {
+async function pruneDiagnosticBundle(path: string, cutoff: number, apply: boolean, signal?: AbortSignal): Promise<boolean> {
   const directory = await lstat(path);
   if (!directory.isDirectory() || directory.mtimeMs >= cutoff || (directory.mode & 0o077) !== 0 ||
-      (process.getuid && directory.uid !== process.getuid())) return;
+      (process.getuid && directory.uid !== process.getuid())) return false;
   const names = await readdir(path);
   const archive = join(path, "diagnostics.tar.gz");
-  if (names.length !== 1 || names[0] !== "diagnostics.tar.gz") return;
+  if (names.length !== 1 || names[0] !== "diagnostics.tar.gz") return false;
   const info = await lstat(archive);
-  if (!info.isFile() || info.mtimeMs >= cutoff || (info.mode & 0o077) !== 0 || info.uid !== directory.uid) return;
+  if (!info.isFile() || info.mtimeMs >= cutoff || (info.mode & 0o077) !== 0 || info.uid !== directory.uid) return false;
+  if (!apply) return true;
+  if (!same(await lstat(path), directory) || !same(await lstat(archive), info)) return false;
+  signal?.throwIfAborted();
   await unlink(archive);
   await rmdir(path);
+  return true;
 }
 
 /** Reclaim only expired, marked launch results whose owning process is definitely gone. */
-async function pruneLaunchResult(path: string, cutoff: number): Promise<void> {
+async function pruneLaunchResult(path: string, cutoff: number, apply: boolean, signal?: AbortSignal): Promise<boolean> {
   const inspect = async (expectedDirectory?: Stats) => {
+    signal?.throwIfAborted();
     const directory = await lstat(path);
     if (!directory.isDirectory() || (expectedDirectory
       ? !same(directory, expectedDirectory) : !(directory.mtimeMs < cutoff))) return;
@@ -195,7 +206,8 @@ async function pruneLaunchResult(path: string, cutoff: number): Promise<void> {
   };
 
   const initial = await inspect();
-  if (!initial) return;
+  if (!initial) return false;
+  if (!apply) return true;
   let expectedDirectory = initial.directory;
   let removed = 0;
   // Sorted entries remove launch.json first, retaining proof of ownership if cleanup fails.
@@ -203,134 +215,172 @@ async function pruneLaunchResult(path: string, cutoff: number): Promise<void> {
     const current = await inspect(expectedDirectory);
     if (!current || current.ownerText !== initial.ownerText || current.files.length !== initial.files.length - removed
       || current.files.some((entry, index) => entry.name !== initial.files[index + removed].name
-        || !same(entry.info, initial.files[index + removed].info))) return;
+        || !same(entry.info, initial.files[index + removed].info))) return false;
+    signal?.throwIfAborted();
     await unlink(join(path, file.name));
     removed++;
     // Only our successful unlink may make an otherwise-expired directory fresh.
     expectedDirectory = await lstat(path);
     if (!expectedDirectory.isDirectory() || expectedDirectory.dev !== initial.directory.dev
-      || expectedDirectory.ino !== initial.directory.ino) return;
+      || expectedDirectory.ino !== initial.directory.ino) return false;
   }
-  if ((await readdir(path)).length === 0 && same(await lstat(path), expectedDirectory)) await rmdir(path);
+  if ((await readdir(path)).length !== 0 || !same(await lstat(path), expectedDirectory)) return false;
+  await rmdir(path);
+  return true;
 }
 
-/**
- * Delete this extension's logs that nothing has written to for `maxAgeMs`.
- *
- * Nothing else ever removes them, and they add up to hundreds of megabytes in
- * a few weeks. Age since the last write is the whole test: a capture still
- * running keeps its log fresh, and a file xcodebug did not name is left alone.
- * Owned launch-result leftovers additionally require an expired marker and a
- * definitely absent owner; unmarked or uncertain directories are left alone.
- * Returns false if another operation is already maintaining the build cache.
- */
+/** Maintenance uses the same retention and ownership checks as explicit cleanup. */
 export async function pruneLogs(logDir: string, maxAgeMs: number, signal?: AbortSignal): Promise<boolean> {
-  signal?.throwIfAborted();
-  let entries: string[];
   try {
-    const info = await lstat(logDir);
-    signal?.throwIfAborted();
-    if (!info.isDirectory()) return true;
-    entries = await readdir(logDir);
+    const info = await lstat(logDir).catch(error => { if (error.code !== "ENOENT") throw error; });
+    if (!info?.isDirectory()) return true;
+    const report = await manageStorage(logDir, { maxAgeMs, signal, apply: true });
+    return !report.busy && ![report.logs, report.products, report.cache].some(item => item.skipped);
   } catch {
     signal?.throwIfAborted();
-    return true;
+    return false;
   }
-  const cutoff = Date.now() - maxAgeMs;
-  for (const name of entries) {
-    signal?.throwIfAborted();
-    const launchResult = name.startsWith(".xcodebug-launch-") && name.length > ".xcodebug-launch-".length;
-    const diagnostics = DIAGNOSTIC_DIRECTORY.test(name);
-    const products = PRODUCT_DIRECTORY.test(name);
-    if (!OWN_LOG.test(name) && !BUILD_RECEIPT_NAME.test(name) && !launchResult && !diagnostics && !products) continue;
-    const path = join(logDir, name);
-    try {
-      if (launchResult) await pruneLaunchResult(path, cutoff);
-      else if (diagnostics) await pruneDiagnosticBundle(path, cutoff);
-      else if (products) await pruneBuildProduct(path, cutoff);
-      else if ((await stat(path)).mtimeMs < cutoff) await rm(path, { force: true });
-    } catch {
-      // A log or owned result that cannot be removed is not worth failing a run over.
-    }
-  }
-  let maintenanceComplete = true;
-  try { maintenanceComplete = await pruneBuildCaches(logDir, cutoff, signal); }
-  catch { /* Cache maintenance must not fail the action. */ }
-  signal?.throwIfAborted();
-  return maintenanceComplete;
 }
 
-export const STORAGE_RETENTION = 30 * 24 * 60 * 60 * 1000;
-type StorageBucket = { bytes: number; eligibleBytes: number; removedBytes: number; eligible: number; removed: number; protected: number; skipped: number };
-function emptyBucket(): StorageBucket { return { bytes: 0, eligibleBytes: 0, removedBytes: 0, eligible: 0, removed: 0, protected: 0, skipped: 0 }; }
-function diskBytes(info: Stats): number { return Number.isSafeInteger(info.blocks) ? info.blocks * 512 : info.size; }
-async function allocatedSize(path: string): Promise<number> {
-  const info = await lstat(path);
-  if (!info.isDirectory()) return diskBytes(info);
-  let total = diskBytes(info);
-  for (const entry of await readdir(path, { withFileTypes: true })) total += await allocatedSize(join(path, entry.name));
-  return total;
-}
+const DAY = 86_400_000;
+const LOG_BUDGET = 2 * 1024 ** 3;
+const SWEEP_STAMP = ".xcodebug-storage-sweep";
+export const STORAGE_RETENTION = 30 * DAY;
 
 export async function manageStorage(logDir: string, options: {
-  scope?: "logs" | "products" | "cache"; apply?: boolean; automatic?: boolean; maxAgeMs?: number; signal?: AbortSignal; protectedLogs?: ReadonlySet<string>;
+  scope?: "logs" | "products" | "cache"; apply?: boolean; automatic?: boolean; maxAgeMs?: number;
+  signal?: AbortSignal; protectedLogs?: ReadonlySet<string>;
 } = {}) {
-  const apply = options.apply === true;
-  const report = { root: logDir, apply, busy: false, logs: emptyBucket(), products: emptyBucket(), cache: emptyBucket() };
-  const info = await lstat(logDir).catch(error => error.code === "ENOENT" ? undefined : Promise.reject(error));
-  if (!info) return report;
-  if (!info.isDirectory() || (info.mode & 0o077) !== 0 || (process.getuid && info.uid !== process.getuid())) {
+  const { apply = false, automatic = false, signal, scope } = options;
+  const maxAgeMs = options.maxAgeMs ?? STORAGE_RETENTION;
+  const report = { root: resolve(logDir), apply, busy: false, logs: storageBucket(), products: storageBucket(), cache: storageBucket() };
+  signal?.throwIfAborted();
+  const directory = await lstat(logDir).catch(error => { if (error.code !== "ENOENT") throw error; });
+  if (!directory) return report;
+  if (!directory.isDirectory() || (directory.mode & 0o077) !== 0 || (process.getuid && directory.uid !== process.getuid())) {
     throw new Error(`Storage cleanup requires a private xcodebug directory: ${logDir}`);
   }
-  const cutoff = Date.now() - (options.maxAgeMs ?? STORAGE_RETENTION);
-  const referenced = await referencedBuilds(logDir);
-  const protectedProducts = new Set(referenced.map(build => resolve(dirname(build.appPath))));
-  const protectedLogs = new Set(referenced.flatMap(build => build.logFile ? [basename(build.logFile)] : []));
-  if (options.scope !== "cache") {
-    for (const name of await readdir(logDir)) {
-      options.signal?.throwIfAborted();
-      const path = join(logDir, name);
-      const product = PRODUCT_DIRECTORY.test(name);
-      const owned = OWN_LOG.test(name);
-      const result = name.startsWith(".xcodebug-launch-");
-      const diagnostics = DIAGNOSTIC_DIRECTORY.test(name);
-      if (options.scope === "products" ? !product : options.scope === "logs" ? !(owned || result || diagnostics) : !(product || owned || result || diagnostics)) continue;
-      const bucket = product ? report.products : report.logs;
-      try {
-        const item = await lstat(path);
-        if (product && protectedProducts.has(resolve(path))) { bucket.protected++; continue; }
-        if (!product && protectedLogs.has(name)) { bucket.protected++; continue; }
-        if (item.mtimeMs >= cutoff && !product) { bucket.protected++; continue; }
-        bucket.bytes += await allocatedSize(path);
-        if (product) {
-          if (apply) await pruneBuildProduct(path, Date.now() - 24 * 60 * 60 * 1000);
-        } else if (result) {
-          if (apply) await pruneLaunchResult(path, cutoff);
-        } else if (diagnostics) {
-          if (apply) await pruneDiagnosticBundle(path, cutoff);
-        } else if (apply) {
-          await rm(path, { force: true });
-        }
-        bucket.eligible++;
-        if (apply) bucket.removed++;
-      } catch { options.signal?.throwIfAborted(); bucket.skipped++; }
+  const root = await realpath(logDir);
+  report.root = root;
+  const stamp = join(root, SWEEP_STAMP);
+  const due = async () => {
+    const previous = await lstat(stamp).catch(error => { if (error.code !== "ENOENT") throw error; });
+    if (!previous) return true;
+    if (!previous.isFile() || (previous.mode & 0o077) !== 0 || previous.uid !== directory.uid) {
+      throw new Error(`Cannot trust the storage maintenance stamp: ${stamp}`);
     }
-  }
-  if (options.scope !== "logs" && options.scope !== "products") {
-    if (!await pruneBuildCaches(logDir, cutoff, options.signal, apply, report.cache)) report.busy = true;
-  }
-  return report;
+    if (previous.mtimeMs < Date.now() - DAY) return true;
+    const disk = await statfs(root).catch(() => undefined);
+    return Boolean(disk && disk.bavail * disk.bsize < 10 * 1024 ** 3 && previous.mtimeMs < Date.now() - 60 * 60_000);
+  };
+  if (automatic && apply && !await due()) return report;
+  const sweep = async () => {
+    if (automatic && apply && !await due()) return report;
+    const now = Date.now(), cutoff = now - maxAgeMs;
+    const logBase = (path: string) => basename(path).replace(/(\.log)\.\d+$/, "$1");
+    const protectedProducts = new Set<string>(), protectedFiles = new Set<string>(), captureFiles = new Set<string>();
+    const protectBuild = (build: { appPath: string; logFile?: string }) => {
+      protectedProducts.add(resolve(dirname(build.appPath)));
+      if (build.logFile) protectedFiles.add(basename(build.logFile));
+    };
+    if (scope !== "cache") {
+      for (const build of await referencedBuilds(root)) protectBuild(build);
+      for (const path of options.protectedLogs ?? []) captureFiles.add(logBase(path));
+      for (const run of retainedRuns(root)) {
+        if (run.build?.source !== "prebuilt" && run.build?.product) protectBuild(run.build);
+        if ((run.state !== "ended" && run.state !== "interrupted") || run.crashStatus === "pending" ||
+            (run.command !== undefined && run.command.endedAt === undefined)) {
+          for (const path of [run.logFile, ...run.logFiles]) captureFiles.add(logBase(path));
+          if (run.crashReport) protectedFiles.add(basename(run.crashReport));
+          if (run.build?.logFile) protectedFiles.add(basename(run.build.logFile));
+        }
+      }
+      const entries = [];
+      const links = { logs: new Set<string>(), products: new Set<string>() };
+      for (const name of await readdir(root)) {
+        signal?.throwIfAborted();
+        const path = join(root, name);
+        const product = PRODUCT_DIRECTORY.test(name), log = OWN_LOG.test(name);
+        const launchResult = name.startsWith(".xcodebug-launch-") && name.length > ".xcodebug-launch-".length;
+        const diagnostics = DIAGNOSTIC_DIRECTORY.test(name);
+        if (product ? scope === "logs" : scope === "products" || (!log && !launchResult && !diagnostics)) continue;
+        const bucket = product ? report.products : report.logs;
+        try {
+          const info = await lstat(path);
+          if (info.uid !== directory.uid || (log ? !info.isFile() : !info.isDirectory())) continue;
+          const bytes = log ? allocatedBytes(info) : await storageBytes(path, signal, product ? links.products : links.logs);
+          bucket.bytes += bytes;
+          entries.push({ name, path, product, log, launchResult, diagnostics, bucket, info, bytes });
+        } catch { signal?.throwIfAborted(); bucket.skipped++; }
+      }
+      let logBytes = entries.reduce((total, entry) => total + (entry.log && /^(?:console|syslog)-/.test(entry.name) ? entry.bytes : 0), 0);
+      for (const { name, path, product, log, launchResult, diagnostics, bucket, info, bytes } of entries.sort((a, b) => a.info.mtimeMs - b.info.mtimeMs)) {
+        signal?.throwIfAborted();
+        const capture = log && /^(?:console|syslog)-/.test(name);
+        const buildLog = log && /^(?:build|pod-install)-/.test(name);
+        const age = product ? Math.min(maxAgeMs, DAY)
+          : buildLog && options.maxAgeMs === undefined ? 14 * DAY : maxAgeMs;
+        const expired = info.mtimeMs < now - age;
+        const pressure = capture && logBytes > LOG_BUDGET && info.mtimeMs < now - DAY;
+        if ((product ? protectedProducts.has(path) : protectedFiles.has(name) || captureFiles.has(logBase(path))) || (!expired && !pressure)) {
+          bucket.protected++;
+          continue;
+        }
+        try {
+          const eligible = async () => {
+            if (!same(await lstat(path), info)) return false;
+            if (product) {
+              if (apply && (await referencedBuilds(root)).some(build => resolve(dirname(build.appPath)) === path)) return false;
+              return pruneBuildProduct(path, now - age, apply, signal);
+            }
+            if (launchResult) return pruneLaunchResult(path, cutoff, apply, signal);
+            if (diagnostics) return pruneDiagnosticBundle(path, cutoff, apply, signal);
+            if (apply) {
+              signal?.throwIfAborted();
+              await unlink(path);
+            }
+            return true;
+          };
+          const removed = product && !(osType() === "Windows_NT" && !apply)
+            ? await withStorageLock(path, signal, eligible, () => false) : await eligible();
+          if (!removed) { bucket.protected++; continue; }
+          bucket.eligible++;
+          bucket.eligibleBytes += bytes;
+          if (apply) { bucket.removed++; bucket.removedBytes += bytes; }
+          if (capture) logBytes -= bytes;
+        } catch { signal?.throwIfAborted(); bucket.skipped++; }
+      }
+      if (apply && !scope) pruneRunHistory(root, maxAgeMs);
+    }
+    if (scope !== "logs" && scope !== "products") report.busy = !await pruneBuildCaches(root, cutoff, signal, apply, report.cache);
+    if (automatic && apply && !report.busy && ![report.logs, report.products, report.cache].some(item => item.skipped)) {
+      signal?.throwIfAborted();
+      const handle = await open(stamp, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || (info.mode & 0o077) !== 0 || info.uid !== directory.uid) throw new Error(`Cannot trust storage maintenance stamp: ${stamp}`);
+        const finished = new Date(Date.now());
+        await handle.utimes(finished, finished);
+      } finally { await handle.close(); }
+    }
+    return report;
+  };
+  return apply ? withStorageLock(root, signal, sweep, () => ({ ...report, busy: true })) : sweep();
 }
 
 export function describeStorage(report: Awaited<ReturnType<typeof manageStorage>>, scope?: "logs" | "products" | "cache"): string {
-  const rows = (["logs", "products", "cache"] as const).filter(key => !scope || key === scope).map(key => {
-    const item = report[key];
-    return `${key}: ${item.bytes} bytes · ${item.eligible} eligible · ${item.removed} removed · ${item.protected} retained · ${item.skipped} skipped`;
-  });
-  return [`Xcodebug storage · ${report.root}`, ...rows, report.apply ? "Cleanup applied." : "Preview only. No files removed; use apply=true to remove eligible files."].join("\n");
+  const size = (bytes: number) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} GiB` : `${(bytes / 1024 ** 2).toFixed(2)} MiB`;
+  return [`Xcodebug storage · ${report.root}`,
+    ...(["logs", "products", "cache"] as const).filter(key => !scope || key === scope).map(key => {
+      const item = report[key];
+      return `${key}: ${size(item.bytes)} · ${item.eligible} eligible (${size(item.eligibleBytes)})${report.apply ? ` · ${item.removed} removed (${size(item.removedBytes)})` : ""} · ${item.protected} retained · ${item.skipped} skipped`;
+    }),
+    ...(report.busy ? ["Storage is busy; no protected work was interrupted."] : []),
+    report.apply ? "Sizes are estimates; shared filesystem blocks may remain allocated." : "Preview only. No files removed. Use apply=true to remove eligible items.",
+    ...(!scope || scope === "cache" ? ["Evicting build caches can slow the next compilation; saved reusable Apps are separate."] : []),
+  ].join("\n");
 }
 
-/** Recursive size of a file or directory, in bytes. */
 /** Recursive size of a file or directory, in bytes. */
 async function sizeOf(path: string): Promise<number> {
   const info = await stat(path);

@@ -6,6 +6,7 @@ import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earend
 import xcodebug from "./index.ts";
 import { asRecord, asString, combineSignals } from "./exec.ts";
 import { installApp } from "./xcode.ts";
+import { manageStorage } from "./archive.ts";
 
 async function main(signal: AbortSignal): Promise<number> {
   const argv = process.argv.slice(2);
@@ -42,9 +43,10 @@ async function main(signal: AbortSignal): Promise<number> {
   const runTool = execute;
   if (!runTool) throw new Error("xcodebug did not register its tool.");
 
+  const agentDir = process.env.XCODEBUG_AGENT_DIR ?? join(homedir(), ".xcodebug", "cli");
   const ctx = {
     cwd: process.cwd(),
-    agentDir: process.env.XCODEBUG_AGENT_DIR ?? join(homedir(), ".xcodebug", "cli"),
+    agentDir,
     hasUI: false,
     ui: { notify() { console.error("Build is still running. Press Ctrl-C to cancel."); } },
   } as unknown as ExtensionToolContext;
@@ -74,6 +76,12 @@ async function main(signal: AbortSignal): Promise<number> {
   signal.throwIfAborted();
   const installOutput = [install.message, `device: ${asString(target.device) ?? deviceId}`].join("\n");
   (install.ok ? console.log : console.error)(installOutput);
+  if (install.ok) {
+    await manageStorage(join(agentDir, "logs", "xcodebug"), { automatic: true, apply: true,
+      signal: combineSignals([signal, AbortSignal.timeout(1_000)]) }).catch(error => {
+      if (!signal.aborted && error?.name !== "TimeoutError") console.error(`xcodebug storage maintenance skipped: ${error.message}`);
+    });
+  }
   signal.throwIfAborted();
   return install.ok ? 0 : 1;
 }

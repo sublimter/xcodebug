@@ -5,7 +5,10 @@ examples of running a test and reading its logs, see the [practical guide](GUIDE
 
 ## Standalone CLI
 
-Storage maintenance is private to the xcodebug agent root. `cleanup` previews by default and accepts `scope=logs|products|cache` plus `apply=true`; the CLI spelling is `xcodebug cleanup [--scope ...] [--apply]`. Active captures and build locks are protected. A saved build receipt protects the referenced App and its build log. Cache accounting uses filesystem allocation blocks, not sparse-file logical lengths. User-configured external DerivedData is never automatically deleted.
+The CLI also provides
+`xcodebug cleanup [--scope logs|products|cache] [--apply]`.
+It previews private storage by default; see [storage cleanup](#storage-cleanup)
+for eligibility, protections and report fields.
 
 The terminal command `xcodebug` builds and installs from the current iOS project
 directory on macOS. It requires Bun on `PATH` and a physical device connected over
@@ -43,6 +46,61 @@ giving `<directory>/logs/xcodebug/`. Preparing a run restricts the final log
 directory to `0700`. It must be owned by the current user and must be a directory
 without a symbolic link. See [terminal examples](GUIDE.md#terminal-build-and-install).
 
+## Storage cleanup
+
+`/xcodebug cleanup` or `xcodebug action=cleanup` previews the current client's
+private `<agentDir>/logs/xcodebug` root. Preview writes and deletes nothing,
+including maintenance stamps and lock markers. Add `apply=true` to delete
+eligible data. `scope=logs`, `scope=products`, or `scope=cache` limits either
+operation; an omitted scope includes all three. The standalone spelling is
+`xcodebug cleanup [--scope logs|products|cache] [--apply]`.
+
+The root must be a private directory owned by the current user, not a symlink.
+Cleanup never follows symlinks into another directory. It does not delete
+project sources, project `Pods`, explicitly configured external DerivedData,
+or apps installed on a device. Unknown content, foreign ownership markers and
+uncertain owners are retained rather than guessed to be disposable.
+
+| Category | Default eligibility |
+|---|---|
+| `logs` | Unreferenced build and pod-install logs older than 14 days. Other recognized capture logs, crash reports and completed diagnostic bundles older than 30 days. Above 2 GiB of capture logs, older idle capture logs may be reclaimed after 24 hours toward that budget. Residual launch results also require a valid ownership marker, a definitely absent host owner, and an old directory and every known file. |
+| `products` | Marked `.xcodebug-products-*` directories older than 24 hours, with a definitely absent host owner and no retained build reference. Fresh, active, foreign or unexpected-content products are not eligible. |
+| `cache` | Idle target-specific `Products` and `DerivedData` payloads older than 30 days. Above 20 GiB of allocated cache data, eligible entries older than 72 hours are evicted oldest-first toward 16 GiB. Recent or active entries can prevent reaching that target. |
+
+Saved build receipts and retained run history protect referenced `.app` products
+and their build logs. Active captures protect the base log and all rotations,
+even when no recent line has arrived. An unfinished command or pending crash
+collection retains the run's evidence. Managed verification, installation and
+build operations hold storage locks; cleanup retains a locked target, including
+while an inheriting child is still running. Ownership markers survive a partial
+removal so a later sweep can retry safely. Build receipts, invalidation tombstones
+and persistent lock files are not age-pruned; deleting a tombstone could let old
+history restore an invalidated build.
+
+The structured result's `storage` contains `root`, `apply`, `busy`, and one
+bucket each for `logs`, `products`, and `cache`. Every bucket contains:
+
+| Field | Meaning |
+|---|---|
+| `bytes` | Allocated bytes inspected in this category. |
+| `eligibleBytes` | Allocated bytes eligible at inspection. |
+| `removedBytes` | Allocated bytes actually removed during this sweep; zero in preview. |
+| `eligible`, `removed` | Eligible items and successfully removed items. |
+| `protected`, `skipped` | Retained items and items that could not be safely inspected or removed. |
+
+Byte accounting uses filesystem allocation blocks, not sparse-file logical
+lengths, and avoids double-counting hard links within a measured payload.
+Filesystem clones or shared extents may keep blocks alive after removal, so
+`removedBytes` is not a guarantee of newly available disk space. Applying
+revalidates candidates; a concurrent change can make its results differ from
+preview. An overlapping sweep returns `busy=true` rather than waiting
+indefinitely or applying another eviction budget.
+
+Automatic maintenance runs in the background after successful work, not during
+startup. A persistent per-root stamp limits it to once a day across sessions.
+Below 10 GiB of free disk space it may retry after one hour. Manual cleanup does
+not require waiting for this automatic gate.
+
 ## Host availability
 
 Availability is checked on the xcodebug execution host, not the client. Shared
@@ -54,7 +112,7 @@ extension. MCP exposes the notice in the tool description, never as a stdout ban
 |---|---|
 | `devices`, `changes`, `build`, `buildStatus`, `install`, `launch`, `syslog`, `terminate`, `restart` | `unsupported_platform` before the execution queue, project/cwd checks or Xcode/device commands. `changes` currently resolves a device/target too. |
 | `doctor` | Reports platform and shell capabilities without Xcode probes; project cwd is not required when omitted. Missing optional metadata, such as the log directory, is reported without losing the rest of the diagnosis. |
-| `feedback`, `history`, `status`, `stop` | Remain available with their usual dependencies and session constraints. Feedback still needs authenticated `gh`; stop still cancels work and cleans up. |
+| `feedback`, `history`, `status`, `stop`, `cleanup` | Remain available with their usual dependencies and session constraints. Feedback still needs authenticated `gh`; stop still cancels work; cleanup only inspects or removes eligible private local storage. |
 | `logs`, `wait` | Still require a valid capture; no platform restriction is added to local capture queries. |
 | `await` or `command=` | Requires executable `/bin/sh`. Windows returns `unsupported_shell`; Linux/POSIX hosts are not blanket-disabled. |
 
@@ -388,14 +446,13 @@ Builds use a target-specific DerivedData subdirectory under `derivedDataPath`.
 Set this option directly. `xcodebuildArgs` cannot contain `-derivedDataPath`.
 Build preflight checks that every reported target's effective `OBJROOT` matches
 the isolated intermediates path, including when an xcconfig supplies settings.
-If omitted, xcodebug stores DerivedData in its build cache. On build, launch,
-syslog or export, maintenance runs at most once a day per session. A session
-that skips maintenance while the cache root is busy can retry on its next action.
-Stopping an action cancels its pending cache scan. The maintenance lock records
-the process start time when available to identify reused PIDs. Maintenance prunes
-inactive cache contents older than 30 days and retains up to 20 GiB of eligible
-cache contents. Active caches and explicitly configured DerivedData directories
-are excluded.
+If omitted, xcodebug stores DerivedData in its private, target-specific build
+cache. Successful work can schedule background maintenance without delaying
+startup. Idle caches expire after 30 days; allocated data above 20 GiB is evicted
+oldest-first toward 16 GiB, with at least 72 hours of pressure protection.
+Active caches and explicitly configured external DerivedData directories are
+excluded. See [storage cleanup](#storage-cleanup) for the per-root automatic gate,
+retained products and byte accounting.
 
 Define named overrides under `profiles`, for example
 `"profiles": {"qa": {"scheme": "MyAppQA", "configuration": "Release"}}`.
@@ -1085,15 +1142,15 @@ file, so a log that stops also says why. A crash report copied from the device
 lands beside the logs as `crash-<unique-id>-<name>.ips`. When the app PID is
 known, a report without that PID is not retained.
 
-Logs are kept for 30 days after their last write. The first `build`, `launch` or
-`syslog` of a session deletes older `build-`, `console-`, `syslog-` and
-`pod-install-` logs and `crash-*.ips` reports from this directory. The same
-retention window applies to residual launch-result directories, but only when
-the ownership marker is valid, the host PID is definitely absent, and the
-directory and all known files are old. Active or uncertain owners, unmarked
-legacy directories, malformed markers, symlinks and extra entries are retained.
-Pruning removes only validated `owner.json` / `launch.json` files and an empty
-directory, never recursively deleting a directory based on its prefix.
+Unreferenced build and pod-install logs expire 14 days after their last write;
+other recognized logs and crash reports expire after 30 days. Active captures,
+rotated segments, pending command/crash evidence and referenced build logs are
+retained. Residual launch results require a valid ownership marker, a definitely
+absent host owner, and an old directory and every known file. Active or uncertain
+owners, unmarked legacy directories, malformed markers, symlinks and extra
+entries are retained. Pruning removes only validated `owner.json` / `launch.json`
+files and an empty directory, never recursively deleting based on a prefix.
+See [storage cleanup](#storage-cleanup) for manual preview and automatic gating.
 
 A successful build clears `<agentDir>/logs/xcodebug/archive/` first, so snapshots
 from a previous binary cannot be mistaken for the run that is starting.
