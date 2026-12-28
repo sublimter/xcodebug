@@ -5,6 +5,7 @@
       "args": ["mcp/server.ts"],
       "cwd": ".",
       "env": { "XCODEBUG_REQUIRE_PROJECT_CWD": "1" },
+      "env_vars": ["GEM_HOME", "GEM_PATH"],
       "tool_timeout_sec": 5400
     }
   }

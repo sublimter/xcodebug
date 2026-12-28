@@ -284,6 +284,16 @@ the project directory as `cwd`. Direct project-scoped calls need the absolute
 path of an existing directory. `restart` reuses the last launch directory.
 If a symlink and `..` make the path ambiguous, pass the resolved directory.
 
+For CocoaPods projects, start Codex from a terminal where your Ruby environment
+is initialized. The Marketplace server inherits `GEM_HOME` and `GEM_PATH` when
+present, so RVM-installed gems remain visible alongside the selected `pod` and
+Ruby on `PATH`. Setting variables only in Codex's shell environment policy does
+not forward them to MCP servers. Existing MCP processes keep their startup
+environment. A new session may reuse a shared app-server daemon that still lacks
+these variables. Start a fresh process from the initialized terminal (where
+supported, `codex --no-daemon`), or restart the shared daemon with the correct
+environment. Restarting a shared daemon can interrupt other sessions.
+
 The [live footer](#codex-live-display-experimental) is optional. Verified with
 Codex CLI 0.172.0.
 
@@ -300,11 +310,23 @@ one-hour build reminder and optional per-stage `timeoutSeconds`.
 
 To raise it, run `codex mcp get xcodebug_marketplace` and copy the effective
 transport into a `[mcp_servers.xcodebug_marketplace]` override in your Codex
-`config.toml`. Keep the command, arguments, working directory, and environment
-from the installed server. Set `tool_timeout_sec = 10800`, or choose a budget
-for your project. The override requires the complete transport because Codex
-replaces the server entry. Verify with `codex mcp get xcodebug_marketplace --json`
-before opening a new session.
+`config.toml`. Keep the command, arguments, working directory, `env`, and
+`env_vars` from the installed server. Set `tool_timeout_sec = 10800`, or choose
+a budget for your project. The override requires the complete transport because
+Codex replaces the server entry.
+
+If you already have this override from an older installation, plugin updates do
+not add new fields to it. Preserve your existing values and add this line inside
+the existing `[mcp_servers.xcodebug_marketplace]` table:
+
+```toml
+env_vars = ["GEM_HOME", "GEM_PATH"]
+```
+
+Do not create an override just to forward these variables; without an override,
+the Marketplace server already declares them. Verify the effective entry with
+`codex mcp get xcodebug_marketplace --json` before starting a fresh process as
+described above.
 
 ## Special installation cases
 
