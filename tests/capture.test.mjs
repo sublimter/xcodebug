@@ -39,6 +39,38 @@ async function idleCapture(t, dir) {
   return c;
 }
 
+test("identity coverage gaps reach live reads, retained history and exported metadata", async t => {
+  const dir = await directory(t);
+  const c = await idleCapture(t, dir);
+  const history = new RunHistory(30 * 86_400_000);
+  history.begin(c, dir, { projectRoot: dir });
+  history.update(c, { state: "running" });
+  c.pushLine("out", "VERIFIED");
+  const checkpoint = c.status().cursor;
+  c.pushLine("out", "UNVERIFIED_INTERVAL");
+  c.interruptCoverage(Date.now(), checkpoint);
+  assert.equal(c.coverageSince, Infinity);
+  const firstGap = c.coverageGaps.at(-1);
+  c.interruptCoverage(firstGap.startedAt - 1, checkpoint - 1);
+  assert.equal(c.coverageGaps.at(-1).after, checkpoint - 1);
+  assert.equal(c.coverageGaps.at(-1).startedAt, firstGap.startedAt - 1);
+  assert.equal(c.confirmCoverage(), true);
+  const resumed = c.coverageSince;
+  c.pushLine("out", "VERIFIED_AGAIN");
+  const spanning = await formatLogLines(c, { since: checkpoint, limit: 20 });
+  assert.equal(spanning.coverageUnknown, true);
+  assert.equal((await formatLogLines(c, { since: resumed, limit: 20 })).coverageUnknown, false);
+  c.stop(false);
+  await c.waitForExit(3_000);
+  history.update(c, { state: "ended" });
+  const saved = await readHistoricalLogs(dir, { captureId: c.id, since: checkpoint, limit: 20 });
+  assert.equal(saved.coverageUnknown, true);
+  assert.equal(saved.coverageGaps.at(-1).resumesAfter, resumed);
+  const exported = await exportDiagnostics(dir, c.id, true);
+  const manifest = JSON.parse(execFileSync("tar", ["-xOf", exported.artifactPath, "manifest.json"], { encoding: "utf8" }));
+  assert.equal(manifest.runs[0].coverageGaps.at(-1).resumesAfter, resumed);
+});
+
 function holdLaunchResultRead(t, dir) {
   const { promise: reading, resolve: readStarted } = Promise.withResolvers();
   const { promise: released, resolve: release } = Promise.withResolvers();

@@ -63,13 +63,15 @@ uncertain owners are retained rather than guessed to be disposable.
 
 | Category | Default eligibility |
 |---|---|
-| `logs` | Unreferenced build and pod-install logs older than 14 days. Other recognized capture logs, crash reports and completed diagnostic bundles older than 30 days. Above 2 GiB of capture logs, older idle capture logs may be reclaimed after 24 hours toward that budget. Residual launch results also require a valid ownership marker, a definitely absent host owner, and an old directory and every known file. |
+| `logs` | Unreferenced build and pod-install logs older than 14 days. Other recognized capture logs, crash reports and completed diagnostic bundles older than 30 days. Settled run-history records are age/count-pruned with their eligible sidecars; preview and removal counters include them. Above 2 GiB of capture logs, older idle capture logs may be reclaimed after 24 hours toward that budget. Residual launch results also require a valid ownership marker, a definitely absent host owner, and an old directory and every known file. |
 | `products` | Marked `.xcodebug-products-*` directories older than 24 hours, with a definitely absent host owner and no retained build reference. Fresh, active, foreign or unexpected-content products are not eligible. |
 | `cache` | Idle target-specific `Products` and `DerivedData` payloads older than 30 days. Above 20 GiB of allocated cache data, eligible entries older than 72 hours are evicted oldest-first toward 16 GiB. Recent or active entries can prevent reaching that target. |
 
 Saved build receipts and retained run history protect referenced `.app` products
-and their build logs. Active captures protect the base log and all rotations,
-even when no recent line has arrived. An unfinished command or pending crash
+and their build logs, even when the build could not establish a reusable product
+signature. Retention does not make that build reusable. Active captures protect
+the base log and all rotations, even when no recent line has arrived.
+An unfinished command or pending crash
 collection retains the run's evidence. Managed verification, installation and
 build operations hold storage locks; cleanup retains a locked target, including
 while an inheriting child is still running. Ownership markers survive a partial
@@ -97,9 +99,12 @@ preview. An overlapping sweep returns `busy=true` rather than waiting
 indefinitely or applying another eviction budget.
 
 Automatic maintenance runs in the background after successful work, not during
-startup. A persistent per-root stamp limits it to once a day across sessions.
-Below 10 GiB of free disk space it may retry after one hour. Manual cleanup does
-not require waiting for this automatic gate.
+startup. Cache measurement and eviction do not hold the log root's read lock.
+A persistent per-root completion stamp limits it to once a day across sessions.
+Below 10 GiB of free disk space it may retry after one hour. An incomplete or
+timed-out attempt has a separate one-hour retry gate; it is not recorded as a
+successful sweep. Busy work and explicit cancellation do not postpone a retry.
+Manual cleanup does not require waiting for either automatic gate.
 
 ## Host availability
 
@@ -935,7 +940,24 @@ session.
   bridge; the exit hook handles reattachment.
 - A standalone `action=syslog` still reconnects if its bridge exits, but does
   not restart a live bridge on silence alone: an idle app and a stalled bridge
-  are indistinguishable without a console channel.
+  are indistinguishable without a console channel. Pass `bundleId` and
+  `processName` to isolate the installed app's verified PID. An absent,
+  ambiguous or unverified app does not fall back to a process-name filter.
+  A five-second watchdog rechecks PID-scoped bridges even while they remain
+  alive. Identity changes, absence or inconclusive queries invalidate coverage
+  since the last verified checkpoint and close the old bridge. Reattachment
+  resolves the same bundle again; a companion must agree with its primary
+  console's verified PID. Absence waits and command log assertions require a
+  fresh identity check before reporting completion, not an earlier watchdog
+  result. An unverified console waits for valid
+  PID evidence, then verifies and starts one companion; it never falls back to
+  a name-only companion. Stop and shutdown cancel and join these identity jobs.
+  `processName` alone retains name-scoped aggregation,
+  explicitly reported as not bundle-isolated.
+- Bare `terminate` refuses multiple primary app identities on the selected
+  device, including name-only captures whose bundle is unknown. Use an exact
+  `captureId` or `bundleId`; an unverified focused capture is never skipped
+  to terminate a different app.
 - In native pi/omp push modes, after 60s with no new lines the run says so once
   and keeps capturing. MCP users use `logs`/`wait` to inspect quiet captures.
 - In pi/omp, the footer shows build and launch progress. During a build it shows

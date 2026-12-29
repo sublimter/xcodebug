@@ -59,7 +59,7 @@ case " $* " in
       fi
       /bin/sleep 0.05
     done
-    printf '%s\\n' '[xcodebug] App log from fixture' >&2
+    printf '2026-12-09 19:01:53.159708+0800 Probe[%s:1] [xcodebug] App log from fixture\\n' "$app_pid" >&2
     exec /bin/sleep 120 ;;
 esac
 printf '%s\\n' '${JSON.stringify({ result: { devices: [device] } })}'

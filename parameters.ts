@@ -20,7 +20,7 @@ const parameterType = Type.Object({
   profile: text("Named project profile for changes, build, buildStatus, install, launch, syslog, terminate, or doctor"),
   xcodebuildArgs: strings("Additional xcodebuild arguments, one argv element per item"),
   extraArgs: strings("Alias for xcodebuildArgs"),
-  bundleId: text("Defaults to the built product's CFBundleIdentifier"),
+  bundleId: text("Defaults to the built product's CFBundleIdentifier; syslog uses this bundle's verified PID rather than aggregating same-name processes"),
   appPath: text("Install this .app instead of building"),
   processName: text("Executable/process name for syslog filtering"),
   captureId: text("Capture to query/control, or exact run for history. stop with an ID is scoped; without one it cancels executing/queued work and all captures."),

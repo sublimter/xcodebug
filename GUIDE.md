@@ -28,15 +28,20 @@ xcodebug cleanup --scope cache --apply
 ```
 
 Saved build receipts and retained run history protect referenced App products
-and build logs. Active captures keep every rotated segment, including quiet old
-ones; unfinished commands and pending crash collection retain their evidence.
+and build logs even when a build was not reusable. Eligible history files are
+included in the logs preview and removal counters. Active captures keep every
+rotated segment, including quiet old ones; unfinished commands and pending crash
+collection retain their evidence.
 Cleanup keeps lock files and build-invalidation tombstones rather than making an
 old product reusable again. A busy sweep reports `busy=true`; do not manually
 remove its locks.
 
 Automatic maintenance runs after successful work, in the background, at most
-once a day per root. When free disk space is below 10 GiB it may retry after an
-hour. Unreferenced build/pod logs expire after 14 days, other logs after 30 days.
+once a day per root. Cache scans do not block log reads. When free disk space is
+below 10 GiB it may retry after an hour. Timed-out or incomplete attempts retry
+at most hourly across sessions, without claiming successful cleanup; explicit
+stop and busy work remain retryable. Manual cleanup bypasses these gates.
+Unreferenced build/pod logs expire after 14 days, other logs after 30 days.
 Above 2 GiB of capture logs, idle segments older than 24 hours may be reclaimed;
 active and recent logs stay protected. Unreferenced, marked products require
 24 hours of age and a definitely dead owner. Cache entries expire after 30 days.
@@ -288,10 +293,15 @@ xcodebug action=wait captureId=<id> since=<cursor> match="unexpected error" abse
 xcodebug action=history limit=5
 xcodebug action=logs captureId=<saved-id> grep=MySDK
 
+# attach without relaunching; isolate an app even if another has the same name
+xcodebug action=syslog bundleId=com.example.myapp processName=MyApp
+# PID changes close the old bridge and report a coverage gap before reattachment.
+# An initially unverified console adds its companion after valid PID evidence arrives.
+
 # wrap up
 xcodebug action=status
 xcodebug action=stop keepApp=true
-xcodebug action=terminate
+xcodebug action=terminate captureId=<id>
 
 # run a command alongside the capture
 xcodebug action=await command="cd /repo && npm run test:weather"

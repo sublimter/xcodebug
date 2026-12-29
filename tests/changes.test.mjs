@@ -209,6 +209,8 @@ test("source scans exclude generated products but product scans still include th
   t.after(() => rm(root, { recursive: true, force: true }));
   await writeFile(join(root, "Source.swift"), "// source\n");
   const before = await directorySignature(root, "source");
+  await writeFile(join(root, ".xcodebug-storage-attempt"), "retry");
+  await writeFile(join(root, ".xcodebug-storage-sweep"), "done");
   const products = join(root, ".xcodebug-products-abc123");
   await mkdir(products);
   await writeFile(join(products, "Info.plist"), "generated metadata");
@@ -225,6 +227,8 @@ test("committed code is part of the fingerprint, so a clean tree is not always t
   git("add", "-A");
   git("commit", "-q", "-m", "one");
   const first = await fingerprint();
+  await write(".xcodebug-storage-attempt", "retry");
+  await write(".xcodebug-storage-sweep", "done");
   assert.equal(await fingerprint(), first);
 
   await write("A.swift", "// two, and longer\n");

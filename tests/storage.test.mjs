@@ -14,7 +14,7 @@ import { manageStorage } from "../archive.ts";
 import { readBuildReceipt, storageBytes, withBuildCache, withStorageLock, writeBuildReceipt } from "../build-cache.ts";
 import { Capture } from "../capture.ts";
 import xcodebug from "../index.ts";
-import { RunHistory, retainedRuns } from "../history.ts";
+import { RunHistory, retainedRuns, runHistoryResult, savedBuildRuns } from "../history.ts";
 import { mockPlatform, platformPreload } from "./platform-host.mjs";
 
 const DAY = 86_400_000;
@@ -243,13 +243,15 @@ test("product preview does not mark fresh, foreign, live or unexpected-content r
   assert.match(await readFile(unrelated, "utf8"), /evidence/);
 });
 
-test("direct and retained-history build references preserve old apps/logs and invalidation tombstones", async t => {
+test("direct, cached and uncached retained-history builds preserve owned apps/logs and invalidation tombstones", async t => {
   const { root } = await fixture(t);
   const direct = await product(root, "abc007");
   const historical = await product(root, "abc008");
+  const uncached = await product(root, "abc020");
   const unreferenced = await product(root, "abc009");
   const directLog = await log(root, "build-direct.log");
   const historyLog = await log(root, "build-history.log");
+  const uncachedLog = await log(root, "build-uncached.log");
   await writeBuildReceipt(root, "direct", { fingerprint: "source", product: "signature", appPath: join(direct, "Probe.app"),
     logFile: directLog }, "fixture-toolchain");
   await writeBuildReceipt(root, "invalidated");
@@ -259,19 +261,145 @@ test("direct and retained-history build references preserve old apps/logs and in
   const history = new RunHistory(30 * DAY);
   recordedCapture(root, history, { state: "ended" }, { source: "built", product: "old-signature", fingerprint: "old-source",
     appPath: join(historical, "Probe.app"), logFile: historyLog, scheme: "Probe" });
-  assert.equal(retainedRuns(root).length, 1);
+  const uncachedRun = recordedCapture(root, history, { state: "ended" }, { source: "built",
+    appPath: join(uncached, "Probe.app"), logFile: uncachedLog, scheme: "Probe" });
+  assert.equal(retainedRuns(root).length, 2);
+  assert.ok(!savedBuildRuns(root).some(run => run.captureId === uncachedRun.id), "retention cannot authorize uncached build recovery");
   const preview = await manageStorage(root);
   assert.equal(preview.products.eligible, 1);
-  assert.equal(preview.products.protected, 2);
+  assert.equal(preview.products.protected, 3);
   assert.equal(preview.logs.eligible, 0);
   const applied = await manageStorage(root, { apply: true });
   assert.equal(applied.products.removed, 1);
   await missing(unreferenced);
-  for (const path of [direct, historical]) assert.equal(await readFile(join(path, "Probe.app", "artifact"), "utf8"), "saved app");
-  for (const path of [directLog, historyLog]) assert.match(await readFile(path, "utf8"), /evidence/);
+  for (const path of [direct, historical, uncached]) assert.equal(await readFile(join(path, "Probe.app", "artifact"), "utf8"), "saved app");
+  for (const path of [directLog, historyLog, uncachedLog]) assert.match(await readFile(path, "utf8"), /evidence/);
   assert.equal(await readFile(tombstone, "utf8"), tombstoneBefore);
   assert.ok(!(await readBuildReceipt(root, "invalidated")).build, "cleanup cannot turn invalidation into an absent receipt");
   assert.equal((await readBuildReceipt(root, "direct")).build.appPath, join(direct, "Probe.app"));
+});
+
+test("prebuilt and unowned history references leave outside data untouched without protecting unrelated storage", async t => {
+  const { temp, root } = await fixture(t);
+  const history = new RunHistory(30 * DAY);
+  const outside = join(temp, "user-builds");
+  await mkdir(outside, { mode: 0o700 });
+  const externalApps = [];
+  for (const source of ["prebuilt", "built"]) {
+    const appPath = join(outside, `${source}.app`);
+    await mkdir(appPath, { mode: 0o700 });
+    await writeFile(join(appPath, "artifact"), "user app", { mode: 0o600 });
+    const logFile = await log(outside, `build-${source}.log`);
+    recordedCapture(root, history, { state: "ended" }, { source, appPath, logFile });
+    externalApps.push(appPath);
+  }
+  const expired = [await product(root, "abc021"), await product(root, "abc022"),
+    await log(root, "build-prebuilt.log"), await log(root, "build-built.log")];
+  const before = await snapshot(outside);
+  const preview = await manageStorage(root);
+  assert.equal(preview.products.eligible, 2);
+  assert.equal(preview.logs.eligible, 2);
+  const applied = await manageStorage(root, { apply: true });
+  assert.equal(applied.products.removed, 2);
+  assert.equal(applied.logs.removed, 2);
+  for (const path of expired) await missing(path);
+  assert.deepEqual(await snapshot(outside), before);
+  for (const app of externalApps) assert.equal(await readFile(join(app, "artifact"), "utf8"), "user app");
+});
+
+for (const scope of [undefined, "logs"]) {
+  test(`${scope ?? "all"} cleanup previews and applies history-only age/count/sidecar removals with identical counters`, async t => {
+    const { root } = await fixture(t);
+    const history = new RunHistory(30 * DAY);
+    const command = { label: "node", sha256: "completed-fixture-command", startedAt: NOW - DAY, endedAt: NOW, exitCode: 0, verdict: "passed" };
+    const capture = recordedCapture(root, history, { state: "ended", command });
+    const runs = join(root, "runs"), original = join(runs, `${capture.id}.json`);
+    const template = JSON.parse(await readFile(original, "utf8"));
+    template.startedAt = NOW - 1_000;
+    await writeFile(original, JSON.stringify(template));
+    const records = [];
+    for (let index = 0; index < 101; index++) {
+      const id = `console-${(index + 1).toString(36)}-${(index + 1).toString(16).padStart(8, "0")}`;
+      const path = join(runs, `${id}.json`);
+      await writeFile(path, JSON.stringify({ ...template, captureId: id, primaryCaptureId: id, startedAt: NOW - index,
+        logFile: join(root, `${id}.log`) }), { mode: 0o600 });
+      await age(path, NOW);
+      records.push(path);
+    }
+    const originalSidecars = ["evidence", "verdict"].map(kind => join(runs, `${capture.id}.${kind}.json`));
+    const countSidecars = [];
+    for (const [index, kind] of ["evidence", "verdict"].entries()) {
+      const path = records.at(-1).replace(/\.json$/, `.${kind}.json`);
+      await writeFile(path, await readFile(originalSidecars[index]), { mode: 0o600 });
+      countSidecars.push(path);
+    }
+    const orphans = ["console-orphan-00000001.evidence.json", "console-orphan-00000001.verdict.json",
+      ".console-orphan-00000001.00000000-0000-0000-0000-000000000000.tmp"].map(name => join(runs, name));
+    for (const path of orphans) await writeFile(path, "{}", { mode: 0o600 });
+    const freshOrphan = join(runs, "console-recent-00000002.evidence.json");
+    await writeFile(freshOrphan, "{}", { mode: 0o600 });
+    await age(freshOrphan, NOW);
+    const stale = [original, ...originalSidecars, ...countSidecars, ...orphans];
+    for (const path of stale) await age(path);
+    const removed = [...stale, records.at(-1)];
+    const historyBefore = await snapshot(runs);
+    for (const excluded of ["products", "cache"]) {
+      const preview = await manageStorage(root, { scope: excluded });
+      assert.equal(preview.logs.bytes, 0);
+      assert.equal(preview.logs.eligible, 0);
+      assert.equal((await manageStorage(root, { scope: excluded, apply: true })).logs.removed, 0);
+      assert.deepEqual(await snapshot(runs), historyBefore);
+    }
+    const expectedBytes = (await Promise.all((await readdir(runs)).map(name => storageBytes(join(runs, name))))).reduce((a, b) => a + b, 0);
+    const eligibleBytes = (await Promise.all(removed.map(path => storageBytes(path)))).reduce((a, b) => a + b, 0);
+    const before = await snapshot(root);
+    const preview = await manageStorage(root, { scope });
+    const otherPreview = await manageStorage(root, { scope: scope === "logs" ? undefined : "logs" });
+    assert.deepEqual(preview.logs, { bytes: expectedBytes, eligibleBytes, removedBytes: 0, eligible: removed.length,
+      removed: 0, protected: 101, skipped: 0 });
+    assert.deepEqual(preview.logs, otherPreview.logs);
+    assert.equal(preview.products.bytes, 0);
+    assert.equal(preview.cache.bytes, 0);
+    assert.deepEqual(await snapshot(root), before);
+    const applied = await manageStorage(root, { scope, apply: true });
+    assert.deepEqual(applied.logs, { ...preview.logs, removed: removed.length, removedBytes: eligibleBytes });
+    for (const path of removed) await missing(path);
+    for (const path of [...records.slice(0, -1), freshOrphan]) assert.ok((await lstat(path)).isFile());
+    const retained = runHistoryResult(root, { limit: 100 }).runs;
+    assert.equal(retained.length, 100);
+    assert.ok(!retained.some(run => run.captureId === capture.id));
+  });
+}
+
+test("failed history deletion is reported in logs and preserves dependent evidence and the maintenance gate", async t => {
+  const { root } = await fixture(t);
+  const history = new RunHistory(30 * DAY);
+  const capture = recordedCapture(root, history, { state: "ended", command: { label: "node", sha256: "fixture-command",
+    startedAt: NOW - DAY, endedAt: NOW, exitCode: 0, verdict: "passed" } });
+  const runs = join(root, "runs"), record = join(runs, `${capture.id}.json`);
+  const paths = (await readdir(runs)).map(name => join(runs, name));
+  for (const path of paths) await age(path);
+  const before = await snapshot(runs);
+  const original = fs.unlinkSync;
+  let denied = true;
+  t.mock.method(fs, "unlinkSync", path => {
+    if (path === record && denied) throw Object.assign(new Error("held fixture history"), { code: "EACCES" });
+    return original(path);
+  });
+  syncBuiltinESMExports();
+  const report = await manageStorage(root, { apply: true, automatic: true });
+  assert.equal(report.logs.removed, 0);
+  assert.equal(report.logs.removedBytes, 0);
+  assert.equal(report.logs.skipped, 1);
+  assert.equal(report.logs.protected, paths.length - 1);
+  assert.deepEqual(await snapshot(runs), before);
+  await missing(join(root, STAMP));
+  denied = false;
+  const retry = await manageStorage(root, { scope: "logs", apply: true });
+  assert.equal(retry.logs.removed, paths.length);
+  assert.equal(retry.logs.skipped, 0);
+  for (const path of paths) await missing(path);
+  await missing(join(root, STAMP));
 });
 
 test("an active base log protects every old rotation, not just paths named by the caller", async t => {
@@ -302,10 +430,12 @@ test("persisted live captures, unfinished commands and late crash collection ret
   for (const capture of [live, driving, crashing]) {
     protectedPaths.push(await log(root, relative(root, capture.logFile)), await log(root, `${relative(root, capture.logFile)}.1`));
   }
+  const historyFiles = (await readdir(join(root, "runs"))).map(name => join(root, "runs", name));
+  for (const path of historyFiles) await age(path);
   const expired = await log(root, "console-unrelated.log");
   const preview = await manageStorage(root, { scope: "logs" });
   assert.equal(preview.logs.eligible, 1);
-  assert.equal(preview.logs.protected, protectedPaths.length);
+  assert.equal(preview.logs.protected, protectedPaths.length + historyFiles.length);
   assert.equal((await manageStorage(root, { scope: "logs", apply: true })).logs.removed, 1);
   await missing(expired);
   for (const path of protectedPaths) assert.match(await readFile(path, "utf8"), /evidence/);

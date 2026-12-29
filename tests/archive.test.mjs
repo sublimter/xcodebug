@@ -428,6 +428,35 @@ test("cleanup errors fail closed without failing pruning or deleting unrelated c
   await pruneLogs(join(dir, "missing"), AGE);
 });
 
+test("maintenance prunes history-only evidence and reports a failed record deletion before retrying", async t => {
+  const dir = await fixture(t);
+  const runs = join(dir, "runs"), captureId = "console-ended-0123abcd";
+  await mkdir(runs, { mode: 0o700 });
+  const record = join(runs, `${captureId}.json`), evidence = join(runs, `${captureId}.evidence.json`);
+  await writeFile(record, JSON.stringify({ version: 1, captureId, primaryCaptureId: captureId, ownerPid: process.pid,
+    mode: "console", role: "primary", device: "Fixture", deviceId: "fixture", bundleId: "test.archive", projectRoot: dir,
+    logFile: join(dir, `${captureId}.log`), logFiles: [], startedAt: OLD, updatedAt: OLD,
+    state: "ended", running: false, relaunches: 0 }), { mode: 0o600 });
+  await writeFile(evidence, JSON.stringify({ updatedAt: OLD, cursor: 0, segments: [] }), { mode: 0o600 });
+  await age(record);
+  await age(evidence);
+  const before = await readFile(record, "utf8");
+  const original = fs.unlinkSync;
+  let denied = true;
+  t.mock.method(fs, "unlinkSync", path => {
+    if (path === record && denied) throw Object.assign(new Error("held fixture history"), { code: "EACCES" });
+    return original(path);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.equal(await pruneLogs(dir, AGE), false);
+  assert.equal(await readFile(record, "utf8"), before);
+  assert.equal(JSON.parse(await readFile(evidence, "utf8")).cursor, 0);
+  denied = false;
+  assert.equal(await pruneLogs(dir, AGE), true);
+  assert.deepEqual(await readdir(runs), []);
+});
+
 test("existing log pruning removes only old recognized logs and preserves other files and directories", async t => {
   const dir = await fixture(t);
   const oldLogs = ["build-old.log", "console-old.log.2", "syslog-old.log", "pod-install-old.log", "crash-old.ips"];

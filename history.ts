@@ -7,6 +7,7 @@ import {
 import { join } from "node:path";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
+import { allocatedBytes, storageBucket, type StorageBucket } from "./build-cache.ts";
 import type { Capture, CaptureGap, LogSegment } from "./capture.ts";
 
 const MAX_ENDED_RUNS = 100;
@@ -193,13 +194,13 @@ function newestFirst(a: RunRecord, b: RunRecord): number {
   return b.startedAt - a.startedAt || b.captureId.localeCompare(a.captureId);
 }
 
-function availableRuns(dir: string, captureId?: string): Array<{ run: RunRecord; info: Stats; path: string }> {
+function availableRuns(dir: string, captureId?: string, metadataOnly = false): Array<{ run: RunRecord; info: Stats; path: string }> {
   const records = [];
   for (const file of readdirSync(dir, { withFileTypes: true })) {
     const id = RECORD_NAME.exec(file.name)?.[1];
     if (!file.isFile() || !id || (captureId !== undefined && id !== captureId)) continue;
     const path = join(dir, file.name);
-    const entry = readRecord(dir, id);
+    const entry = readRecord(dir, id, metadataOnly);
     if (entry) records.push({ ...entry, path, run: observedState(entry.run) });
   }
   return records.sort((a, b) => newestFirst(a.run, b.run));
@@ -220,26 +221,68 @@ export function retainedRuns(logDir: string): RunRecord[] {
   return runs;
 }
 
-export function pruneRunHistory(logDir: string, maxAgeMs: number): void {
+interface HistoryFile { path: string; info: Stats; remove: boolean; parent?: string }
+
+function planRunHistory(logDir: string, maxAgeMs: number, bucket: StorageBucket, signal?: AbortSignal) {
+  const files: HistoryFile[] = [], removed = new Set<string>();
   const dir = runDirectory(logDir);
-  if (!dir) return;
+  if (!dir) return { files, removed };
   const cutoff = Date.now() - maxAgeMs;
-  const ended = availableRuns(dir).filter(({ run }) => run.state === "ended" || run.state === "interrupted");
-  for (const [i, { info, path }] of ended.entries()) {
-    if (i < MAX_ENDED_RUNS && info.mtimeMs >= cutoff) continue;
-    // A concurrent late crash/command update publishes a different inode.
-    const current = lstatSync(path, { throwIfNoEntry: false });
-    if (current?.ino === info.ino && current.dev === info.dev) removeIfPresent(path);
+  let ended = 0;
+  for (const { run, info, path } of availableRuns(dir, undefined, true)) {
+    signal?.throwIfAborted();
+    const settled = (run.state === "ended" || run.state === "interrupted") && run.crashStatus !== "pending" &&
+      (run.command === undefined || run.command.endedAt !== undefined);
+    const remove = settled && (ended++ >= MAX_ENDED_RUNS || info.mtimeMs < cutoff);
+    files.push({ path, info, remove });
+    if (remove) removed.add(path);
   }
   for (const file of readdirSync(dir, { withFileTypes: true })) {
+    signal?.throwIfAborted();
     if (!file.isFile()) continue;
     const sidecar = VERDICT_NAME.exec(file.name) ?? EVIDENCE_NAME.exec(file.name);
     if (!sidecar && !TEMP_NAME.test(file.name)) continue;
-    const path = join(dir, file.name);
-    if (sidecar && lstatSync(join(dir, `${sidecar[1]}.json`), { throwIfNoEntry: false })) continue;
-    const info = lstatSync(path, { throwIfNoEntry: false });
-    if (info?.isFile() && privateToUser(info) && info.mtimeMs < cutoff) removeIfPresent(path);
+    try {
+      const path = join(dir, file.name), info = lstatSync(path, { throwIfNoEntry: false });
+      if (!info?.isFile() || !privateToUser(info)) continue;
+      const parent = sidecar ? join(dir, `${sidecar[1]}.json`) : undefined;
+      const remove = info.mtimeMs < cutoff && (!parent || removed.has(parent) || !lstatSync(parent, { throwIfNoEntry: false }));
+      files.push({ path, info, remove, parent });
+    } catch { signal?.throwIfAborted(); bucket.skipped++; }
   }
+  return { files, removed };
+}
+
+/** Two-argument callers still apply retention; cleanup can preview the identical file plan. */
+export function pruneRunHistory(logDir: string, maxAgeMs: number, options: {
+  apply?: boolean; signal?: AbortSignal; bucket?: StorageBucket;
+} = {}): StorageBucket {
+  const { apply = true, signal } = options;
+  const bucket = options.bucket ?? storageBucket();
+  signal?.throwIfAborted();
+  const { files, removed } = planRunHistory(logDir, maxAgeMs, bucket, signal);
+  for (const { path, info, remove, parent } of files) {
+    signal?.throwIfAborted();
+    const bytes = allocatedBytes(info);
+    bucket.bytes += bytes;
+    if (!remove) { bucket.protected++; continue; }
+    try {
+      // Late crash/command updates replace records and sidecars atomically.
+      const current = lstatSync(path, { throwIfNoEntry: false });
+      if (!current?.isFile() || !privateToUser(current) || current.dev !== info.dev || current.ino !== info.ino ||
+          current.size !== info.size || current.mtimeMs !== info.mtimeMs || current.ctimeMs !== info.ctimeMs ||
+          (parent && (apply || !removed.has(parent)) && lstatSync(parent, { throwIfNoEntry: false }))) {
+        removed.delete(path);
+        bucket.protected++;
+        continue;
+      }
+      if (apply) { signal?.throwIfAborted(); unlinkSync(path); }
+      bucket.eligible++;
+      bucket.eligibleBytes += bytes;
+      if (apply) { bucket.removed++; bucket.removedBytes += bytes; }
+    } catch { signal?.throwIfAborted(); removed.delete(path); bucket.skipped++; }
+  }
+  return bucket;
 }
 
 function removeIfPresent(path: string): void {

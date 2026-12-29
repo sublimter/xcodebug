@@ -39,7 +39,9 @@ See the [practical guide](GUIDE.md) for examples or the [reference](REFERENCE.md
 xcodebug keeps logs, verified `.app` snapshots and Xcode build caches in its
 private agent directory. Cleanup runs in the background after successful work,
 at most once a day per storage root. Low disk space permits an hourly retry;
-maintenance does not block startup.
+cache scans do not block log reads. Incomplete or timed-out scans retry at most
+hourly across sessions without being stamped as successful. Manual cleanup
+bypasses these gates, and explicit stop or busy work can be retried immediately.
 
 Inspect without deleting:
 
@@ -316,11 +318,18 @@ a budget for your project. The override requires the complete transport because
 Codex replaces the server entry.
 
 If you already have this override from an older installation, plugin updates do
-not add new fields to it. Preserve your existing values and add this line inside
-the existing `[mcp_servers.xcodebug_marketplace]` table:
+not add new fields to it. Preserve your existing values. If `env_vars` is absent,
+add it inside the existing `[mcp_servers.xcodebug_marketplace]` table:
 
 ```toml
 env_vars = ["GEM_HOME", "GEM_PATH"]
+```
+
+If `env_vars` already exists, append the two names to its existing list without
+duplicating them or adding a second TOML key. For example, keep `DEVELOPER_DIR`:
+
+```toml
+env_vars = ["DEVELOPER_DIR", "GEM_HOME", "GEM_PATH"]
 ```
 
 Do not create an override just to forward these variables; without an override,

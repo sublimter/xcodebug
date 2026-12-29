@@ -245,6 +245,8 @@ export async function pruneLogs(logDir: string, maxAgeMs: number, signal?: Abort
 const DAY = 86_400_000;
 const LOG_BUDGET = 2 * 1024 ** 3;
 const SWEEP_STAMP = ".xcodebug-storage-sweep";
+const SWEEP_ATTEMPT = ".xcodebug-storage-attempt";
+const RETRY_INTERVAL = 60 * 60_000;
 export const STORAGE_RETENTION = 30 * DAY;
 
 export async function manageStorage(logDir: string, options: {
@@ -262,37 +264,58 @@ export async function manageStorage(logDir: string, options: {
   }
   const root = await realpath(logDir);
   report.root = root;
-  const stamp = join(root, SWEEP_STAMP);
-  const due = async () => {
-    const previous = await lstat(stamp).catch(error => { if (error.code !== "ENOENT") throw error; });
-    if (!previous) return true;
-    if (!previous.isFile() || (previous.mode & 0o077) !== 0 || previous.uid !== directory.uid) {
-      throw new Error(`Cannot trust the storage maintenance stamp: ${stamp}`);
+  const stamp = join(root, SWEEP_STAMP), attempt = join(root, SWEEP_ATTEMPT);
+  const maintenanceFile = async (path: string) => {
+    const info = await lstat(path).catch(error => { if (error.code !== "ENOENT") throw error; });
+    if (info && (!info.isFile() || (info.mode & 0o077) !== 0 || info.uid !== directory.uid)) {
+      throw new Error(`Cannot trust the storage maintenance stamp: ${path}`);
     }
-    if (previous.mtimeMs < Date.now() - DAY) return true;
-    const disk = await statfs(root).catch(() => undefined);
-    return Boolean(disk && disk.bavail * disk.bsize < 10 * 1024 ** 3 && previous.mtimeMs < Date.now() - 60 * 60_000);
+    return info;
+  };
+  const touchMaintenance = async (path: string) => {
+    signal?.throwIfAborted();
+    const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || (info.mode & 0o077) !== 0 || info.uid !== directory.uid) throw new Error(`Cannot trust storage maintenance stamp: ${path}`);
+      const time = new Date(Date.now());
+      await handle.utimes(time, time);
+      return await handle.stat();
+    } finally { await handle.close(); }
+  };
+  const due = async () => {
+    const now = Date.now(), previous = await maintenanceFile(stamp);
+    if (previous && previous.mtimeMs >= now - DAY) {
+      const disk = await statfs(root).catch(() => undefined);
+      if (!disk || disk.bavail * disk.bsize >= 10 * 1024 ** 3 || previous.mtimeMs >= now - RETRY_INTERVAL) return false;
+    }
+    const pending = await maintenanceFile(attempt);
+    return !pending || pending.mtimeMs < now - RETRY_INTERVAL;
   };
   if (automatic && apply && !await due()) return report;
+  const now = Date.now(), cutoff = now - maxAgeMs;
+  let attempted: Stats | undefined, swept = false, completed = false;
   const sweep = async () => {
     if (automatic && apply && !await due()) return report;
-    const now = Date.now(), cutoff = now - maxAgeMs;
+    if (automatic && apply) attempted = await touchMaintenance(attempt);
+    swept = true;
     const logBase = (path: string) => basename(path).replace(/(\.log)\.\d+$/, "$1");
     const protectedProducts = new Set<string>(), protectedFiles = new Set<string>(), captureFiles = new Set<string>();
     const protectBuild = (build: { appPath: string; logFile?: string }) => {
-      protectedProducts.add(resolve(dirname(build.appPath)));
-      if (build.logFile) protectedFiles.add(basename(build.logFile));
+      const product = resolve(dirname(build.appPath));
+      if (dirname(product) === root && PRODUCT_DIRECTORY.test(basename(product))) protectedProducts.add(product);
+      if (build.logFile && dirname(resolve(build.logFile)) === root) protectedFiles.add(basename(build.logFile));
     };
     if (scope !== "cache") {
       for (const build of await referencedBuilds(root)) protectBuild(build);
       for (const path of options.protectedLogs ?? []) captureFiles.add(logBase(path));
       for (const run of retainedRuns(root)) {
-        if (run.build?.source !== "prebuilt" && run.build?.product) protectBuild(run.build);
+        if (run.build && run.build.source !== "prebuilt") protectBuild(run.build);
         if ((run.state !== "ended" && run.state !== "interrupted") || run.crashStatus === "pending" ||
             (run.command !== undefined && run.command.endedAt === undefined)) {
           for (const path of [run.logFile, ...run.logFiles]) captureFiles.add(logBase(path));
           if (run.crashReport) protectedFiles.add(basename(run.crashReport));
-          if (run.build?.logFile) protectedFiles.add(basename(run.build.logFile));
+          if (run.build?.logFile && dirname(resolve(run.build.logFile)) === root) protectedFiles.add(basename(run.build.logFile));
         }
       }
       const entries = [];
@@ -350,22 +373,28 @@ export async function manageStorage(logDir: string, options: {
           if (capture) logBytes -= bytes;
         } catch { signal?.throwIfAborted(); bucket.skipped++; }
       }
-      if (apply && !scope) pruneRunHistory(root, maxAgeMs);
-    }
-    if (scope !== "logs" && scope !== "products") report.busy = !await pruneBuildCaches(root, cutoff, signal, apply, report.cache);
-    if (automatic && apply && !report.busy && ![report.logs, report.products, report.cache].some(item => item.skipped)) {
-      signal?.throwIfAborted();
-      const handle = await open(stamp, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
-      try {
-        const info = await handle.stat();
-        if (!info.isFile() || (info.mode & 0o077) !== 0 || info.uid !== directory.uid) throw new Error(`Cannot trust storage maintenance stamp: ${stamp}`);
-        const finished = new Date(Date.now());
-        await handle.utimes(finished, finished);
-      } finally { await handle.close(); }
+      if (!scope || scope === "logs") pruneRunHistory(root, maxAgeMs, { apply, signal, bucket: report.logs });
     }
     return report;
   };
-  return apply ? withStorageLock(root, signal, sweep, () => ({ ...report, busy: true })) : sweep();
+  try {
+    const result = apply ? await withStorageLock(root, signal, sweep, () => ({ ...report, busy: true })) : await sweep();
+    if (result.busy || !swept) return result;
+    // Cache walks and recursive eviction must not hold the lock used by log readers.
+    if (scope !== "logs" && scope !== "products") report.busy = !await pruneBuildCaches(root, cutoff, signal, apply, report.cache);
+    if (automatic && apply && !report.busy && ![report.logs, report.products, report.cache].some(item => item.skipped)) {
+      await withStorageLock(root, signal, () => touchMaintenance(stamp));
+      completed = true;
+    }
+    return report;
+  } finally {
+    if (attempted && (completed || report.busy || (signal?.aborted && signal.reason?.name !== "TimeoutError"))) {
+      try {
+        const current = await maintenanceFile(attempt);
+        if (current && same(current, attempted)) await unlink(attempt);
+      } catch (error) { console.error("[xcodebug] storage retry marker cleanup failed:", error); }
+    }
+  }
 }
 
 export function describeStorage(report: Awaited<ReturnType<typeof manageStorage>>, scope?: "logs" | "products" | "cache"): string {

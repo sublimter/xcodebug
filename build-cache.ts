@@ -68,7 +68,33 @@ async function cacheEntry(path: string): Promise<Stats | undefined> {
   }
 }
 
-export function storageBucket() {
+async function removeCachePayload(path: string, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (!signal) return rm(path, { recursive: true, force: true });
+  try {
+    const info = await cacheEntry(path);
+    signal.throwIfAborted();
+    if (!info) return;
+    if (info.isDirectory()) {
+      for (const entry of await readdir(path)) {
+        signal.throwIfAborted();
+        await removeCachePayload(join(path, entry), signal);
+      }
+      signal.throwIfAborted();
+      await rmdir(path);
+    } else await unlink(path);
+  } catch (error) {
+    signal.throwIfAborted();
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+export interface StorageBucket {
+  bytes: number; eligibleBytes: number; removedBytes: number;
+  eligible: number; removed: number; protected: number; skipped: number;
+}
+
+export function storageBucket(): StorageBucket {
   return { bytes: 0, eligibleBytes: 0, removedBytes: 0, eligible: 0, removed: 0, protected: 0, skipped: 0 };
 }
 
@@ -113,8 +139,22 @@ export async function pruneBuildCaches(logDir: string, cutoff: number, signal?: 
               !same(await lstat(products), before) || (derived ? !now || !same(derived, now) : now)) return busy();
           if (apply) {
             signal?.throwIfAborted();
-            if (derived) await rm(data, { recursive: true, force: true });
-            await rm(products, { recursive: true, force: true });
+            if (derived) await removeCachePayload(data, signal);
+            signal?.throwIfAborted();
+            try { await removeCachePayload(products, signal); }
+            catch (error) {
+              // Partial eviction must not restart the remaining payload's reuse grace.
+              try {
+                const retained = await cacheEntry(products);
+                if (retained && retained.dev === before.dev && retained.ino === before.ino &&
+                    retained.mtimeMs !== before.mtimeMs) {
+                  await lutimes(products, retained.atimeMs / 1_000, before.mtimeMs / 1_000);
+                }
+              } catch (restoreError) {
+                console.error(`xcodebug build cache grace restore failed (${products}): ${(restoreError as Error).message}`);
+              }
+              throw error;
+            }
             report.removed++;
             report.removedBytes += bytes;
           }

@@ -97,7 +97,7 @@ function isRelevant(path: string): boolean {
   // must not trigger a device build.
   if (AGENT_STATE_DIRS.some((dir) => normalized.includes(`/${dir}/`))) return false;
   if (path.split("/").some(segment => segment === ".xcodebug-build-cache" || segment === ".xcodebug-storage-sweep" ||
-    PRODUCT_DIRECTORY.test(segment) || BUILD_RECEIPT_NAME.test(segment))) return false;
+    segment === ".xcodebug-storage-attempt" || PRODUCT_DIRECTORY.test(segment) || BUILD_RECEIPT_NAME.test(segment))) return false;
   // Anything else git reports can feed the build: a Podfile.rb, an .xcconfig,
   // an image dropped into a folder the project takes whole. A build that is
   // reused must not be older than its inputs, so the list is of what is known
@@ -256,7 +256,8 @@ export async function directorySignature(root: string, kind: "product" | "source
           if (!skip) pending.push(path);
           continue;
         }
-        if (kind !== "product" && (entry.name === ".xcodebug-storage-sweep" || BUILD_RECEIPT_NAME.test(entry.name))) continue;
+        if (kind !== "product" && (entry.name === ".xcodebug-storage-sweep" || entry.name === ".xcodebug-storage-attempt" ||
+          BUILD_RECEIPT_NAME.test(entry.name))) continue;
         if (kind === "package" && entry.isSymbolicLink()) {
           let target: string;
           try {
@@ -325,6 +326,7 @@ async function readGitStatus(repoRoot: string): Promise<{ ok: boolean; records: 
       ...AGENT_STATE_DIRS.flatMap((dir) => [`:!${dir}`, `:!*/${dir}`]),
       ":(glob,exclude)**/.xcodebug-build-cache/**",
       ":(glob,exclude)**/.xcodebug-storage-sweep",
+      ":(glob,exclude)**/.xcodebug-storage-attempt",
       ":(glob,exclude)**/.xcodebug-products-" + "[a-zA-Z0-9]".repeat(6) + "/**",
       ":(glob,exclude)**/.xcodebug-build-" + "[a-f0-9]".repeat(64) + ".json",
       ":(glob,exclude)**/.xcodebug-build-" + "[a-f0-9]".repeat(64) + ".json.*.tmp",

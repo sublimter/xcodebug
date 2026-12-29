@@ -454,6 +454,20 @@ export class Capture {
     return this.child !== undefined;
   }
 
+  /** Identity uncertainty invalidates evidence since the last verified checkpoint. */
+  interruptCoverage(at = Date.now(), after = this.cursor): void {
+    const gap = this.bridgeGaps.at(-1);
+    if (gap && gap.resumedAt === undefined) {
+      this.bridgeGaps = [...this.bridgeGaps.slice(0, -1),
+        { ...gap, after: Math.min(gap.after, after), startedAt: Math.min(gap.startedAt, at) }];
+    } else {
+      this.bridgeGaps = [...this.bridgeGaps.slice(-63), {
+        after: Math.max(after, gap?.resumesAfter ?? after), startedAt: Math.max(at, gap?.resumedAt ?? at),
+      }];
+    }
+    this.changedSegments();
+  }
+
   confirmCoverage(at = Date.now(), after = this.cursor): boolean {
     const gap = this.bridgeGaps.at(-1);
     if (!gap || gap.resumedAt !== undefined || !this.running || this.stoppedByUser) return false;
