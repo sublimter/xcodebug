@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -555,9 +555,8 @@ done
   assert.equal(waitSettled, false);
   assert.ok(duringWait.rows.some(row => row.includes("UI heartbeat")));
   const footer = await Promise.race([statusline(codexState), delay(700).then(() => { throw new Error("statusline was blocked by wait"); })]);
-  assert.match(footer.children[0], /capturing/);
-  assert.match(footer.children[1], /UI heartbeat/);
-  assert.doesNotMatch(footer.children[0], /\/xcodebug stop/);
+  assert.match(footer, /capturing.* · UI heartbeat \d+$/);
+  assert.doesNotMatch(footer, /\/xcodebug stop/);
   assert.match(duringWait.status, /\/xcodebug stop/);
   await waiting;
   await action({ action: "stop" });
@@ -711,7 +710,7 @@ for (const [how, end, code] of [
   });
 }
 
-const stopFixture = async (t, hold) => {
+const stopFixture = async (t, hold, { marketplace = false } = {}) => {
   const root = await mkdtemp(join(tmpdir(), "xcodebug-mcp-stop-"));
   const bin = join(root, "bin");
   await mkdir(bin);
@@ -794,7 +793,9 @@ if (hold) {
 }
 `);
   const child = spawn("bun", ["--preload", platformPreload, "--preload", preload, new URL("../mcp/server.ts", import.meta.url).pathname], {
-    cwd: root, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, XCODEBUG_AGENT_DIR: root, XCODEBUG_TEST_PLATFORM: "darwin" },
+    cwd: marketplace ? join(root, "held-project") : root,
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, XCODEBUG_AGENT_DIR: root, XCODEBUG_TEST_PLATFORM: "darwin",
+      XCODEBUG_REQUIRE_PROJECT_CWD: marketplace ? "1" : "0" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const replies = [];
@@ -847,6 +848,56 @@ if (hold) {
   await request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "stop-test", version: "1" } });
   return { root, bin, child, replies, exited, request, action, alive, assertStopped };
 };
+
+test("Marketplace rejects empty and relative storage before writing to the plugin cache", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "xcodebug-mcp-storage-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cache = join(root, "plugin");
+  await mkdir(cache);
+  const snapshot = (agentDir, marketplace = true) => spawnSync("bun", [new URL("../mcp/server.ts", import.meta.url).pathname], {
+    cwd: cache, encoding: "utf8", timeout: 5_000,
+    env: { ...process.env, HOME: root, XCODEBUG_REQUIRE_PROJECT_CWD: marketplace ? "1" : "0", XCODEBUG_AGENT_DIR: agentDir },
+    input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "xcodebug_ui", arguments: {} } }) + "\n",
+  });
+  for (const value of ["", ".data"]) {
+    const result = snapshot(value);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /XCODEBUG_AGENT_DIR.*absolute path.*unset/);
+  }
+  assert.deepEqual(await readdir(cache), []);
+  const defaults = snapshot(undefined);
+  assert.equal(defaults.status, 0, defaults.stderr);
+  await access(join(root, ".xcodebug", "ui"));
+  const manual = snapshot(".data", false);
+  assert.equal(manual.status, 0, manual.stderr);
+  await access(join(cache, ".data", "ui"));
+});
+
+test("Marketplace device discovery and logs survive removal of the plugin working directory", { timeout: 10_000 }, async t => {
+  const { root, bin, action } = await stopFixture(t, undefined, { marketplace: true });
+  await rm(join(root, "held-project"), { recursive: true });
+  await writeFile(join(bin, "idevicesyslog"), `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'idevicesyslog fake'; exit 0; fi
+printf '%s' "$$" > '${root}/capture.pid'
+/bin/pwd -P >/dev/null || exit 1
+echo 'bridge ready'
+exec /bin/sleep 120
+`);
+  const project = await realpath(root);
+  const command = await action({ action: "await", cwd: project, command: "/bin/pwd -P" });
+  assert.ok(command.content[0].text.split("\n").includes(project), command.content[0].text);
+  const capture = await action({ action: "syslog", cwd: project, device: "test-device", processName: "Probe" });
+  assert.ok(!capture.isError, capture.content[0].text);
+  assert.ok(capture.details.capture.logFile.startsWith(join(root, "logs", "xcodebug") + "/"));
+  await access(capture.details.capture.logFile);
+  await assert.rejects(access(join(root, "held-project")), { code: "ENOENT" });
+  const captureId = capture.details.capture.id;
+  await action({ action: "wait", captureId, match: "bridge ready", timeoutSeconds: 2 });
+  const logs = await action({ action: "logs", captureId });
+  assert.match(logs.content[0].text, /bridge ready/);
+  assert.doesNotMatch(logs.content[0].text, /getcwd|job-working-directory/);
+  assert.match((await action({ action: "stop", captureId })).content[0].text, /stopped 1 capture/);
+});
 
 test("MCP changes=true remains read-only for structured and native launch requests", { timeout: 8_000 }, async t => {
   const { root, bin, request, action } = await stopFixture(t);

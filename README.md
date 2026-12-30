@@ -22,7 +22,7 @@ the app. `syslog` attaches to an already-running process instead.
 | Client | Recommended installation | Entry point |
 |---|---|---|
 | [pi/omp extension](#piomp-extension) | Native package | `/xcodebug` |
-| [Claude Code](#claude-code) | Marketplace plugin | `/xcodebug` |
+| [Claude Code](#claude-code) | Marketplace plugin | `/xcodebug:xcodebug` or `/xcodebug` with the interactive Mod |
 | [Codex](#codex) | Marketplace plugin | `xcodebug:xcodebug` in the `$` picker |
 | [Terminal](#standalone-cli) | npm package | `xcodebug` |
 
@@ -178,15 +178,21 @@ loaded in the session; explicitly disabling it is not overridden.
 
 ### Claude Code Marketplace installation
 
+We recommend the Marketplace plugin. It bundles the skill, MCP server and
+live display Mod. Put Git and [Bun](https://bun.sh) on `PATH`. If you already
+registered `xcodebug` manually or linked the standalone Mod, read the
+[migration steps](#migrating-from-manual-mcp) before switching.
+
 ```bash
 claude plugin marketplace add sublimter/xcodebug
 claude plugin install xcodebug@sublimter-xcodebug --scope user
 ```
 
-Open a new Claude session in the project and run `/xcodebug doctor`.
-The plugin bundles the skill, MCP server, and live display Mod. Check `/plugin`
-for the enabled plugin. In `/mcp`, confirm `plugin:xcodebug:xcodebug` is
-connected. Native commands require the Mod command API; otherwise use the skill.
+Restart Claude Code in the project. Check `/plugin` for the enabled plugin and
+`/mcp` for a connected `plugin:xcodebug:xcodebug`. Run `/xcodebug:xcodebug doctor`
+and check that `source:` points to the installed plugin. The namespaced command
+also works through the bundled skill when the Mod command API is unavailable.
+Skip the manual MCP registration, skill link and standalone Mod for this client.
 
 ### Claude Code live display
 
@@ -196,8 +202,8 @@ later in an interactive terminal. For an existing manual setup, see
 
 #### Use and expected display
 
-In your project session, run `/xcodebug launch scheme=MyApp`. The Marketplace
-spelling `/xcodebug:xcodebug` is also supported.
+With the Marketplace plugin, run `/xcodebug:xcodebug launch scheme=MyApp`.
+The interactive Mod and the manual skill also accept `/xcodebug launch scheme=MyApp`.
 
 In an interactive terminal with the Mod command API, explicit slash commands
 run directly on the existing MCP connection, without a model turn while the
@@ -264,27 +270,52 @@ Codex does not load this Claude-only Mod.
    the plugin files does not restart an existing MCP server. `claude -p`
    sessions do not draw the band.
 
-For manual setup, `claude plugin disable xcodebug-live@skills-dir` disables the
-native commands and band after reopening Claude Code; the manual skill and MCP
-registration remain. Disabling the Marketplace plugin also disables its bundled
-skill and MCP server.
+For a manual installation, `claude plugin disable xcodebug-live@skills-dir`
+disables the standalone Mod after restarting Claude Code. The manual MCP server
+and any separately linked skill remain. Disabling the Marketplace plugin also
+disables its bundled skill and MCP server.
 
 ## Codex
 
 ### Codex Marketplace installation
+
+We recommend installing xcodebug from the Codex Marketplace. The plugin bundles
+both the skill and the `xcodebug_marketplace` MCP server. If you use a manual
+server, [save your existing settings](#migrating-from-manual-mcp) before switching.
+
+For a new installation, put Git and [Bun](https://bun.sh) on `PATH`. Skip the
+first command if you already added this marketplace. Save `installedPath` from
+the second command. If the plugin is already installed, go straight to verification.
 
 ```bash
 codex plugin marketplace add sublimter/xcodebug
 codex plugin add xcodebug@sublimter-xcodebug --json
 ```
 
+This installation needs no separate npm package or skill link. Running
+`xcodebug-setup-codex` without arguments can register a second MCP server and
+change your footer settings.
+
 Open a new project session, select `xcodebug:xcodebug` in the `$` picker, and
-ask for `doctor`. Confirm `source:` points to the installed plugin. Its MCP
-server is named `xcodebug_marketplace` so an old manual `xcodebug` registration
-cannot hide it. The plugin sets a 5400-second tool timeout, and its skill passes
+ask for `doctor`. Check that `source:` points to the saved `installedPath`.
+For an existing installation, check `codex plugin list --marketplace sublimter-xcodebug --json`
+for an enabled installed plugin. Without a server override, the `source:` directory
+reported by the Marketplace server is the installed plugin directory. If you
+cannot verify that path, use `/statusline` for migration and skip the helper.
+
+For the optional [live footer](#codex-live-display), we recommend Codex CLI
+**0.178.0 or later**. Open `/statusline` and select
+`xcodebug_marketplace / xcodebug_ui` under **Choose a status line provider**.
+
+The plugin sets a 5400-second tool timeout, and its skill passes
 the project directory as `cwd`. Direct project-scoped calls need the absolute
 path of an existing directory. `restart` reuses the last launch directory.
 If a symlink and `..` make the path ambiguous, pass the resolved directory.
+
+Leave `XCODEBUG_AGENT_DIR` unset to store MCP data under `~/.xcodebug`. If you
+set it in the Marketplace server's environment, use an absolute path outside
+Codex's replaceable plugin cache. An empty or relative value prevents startup.
+See [MCP logs and display](REFERENCE.md#mcp-logs-and-display).
 
 For CocoaPods projects, start Codex from a terminal where your Ruby environment
 is initialized. The Marketplace server inherits `GEM_HOME` and `GEM_PATH` when
@@ -296,26 +327,31 @@ these variables. Start a fresh process from the initialized terminal (where
 supported, `codex --no-daemon`), or restart the shared daemon with the correct
 environment. Restarting a shared daemon can interrupt other sessions.
 
-The [live footer](#codex-live-display-experimental) is optional. Verified with
-Codex CLI 0.172.0.
-
-Selecting this plugin in the `$` tool picker does not enable or select the live footer.
-Enable `tui_extensions_statusline` and choose `xcodebug_marketplace / xcodebug_ui` in
-`/statusline` (manual MCP: `xcodebug / xcodebug_ui`). The CLI options below enable and
-select it for one session without changing `config.toml`.
-
 ### Long builds in Codex
 
 The Marketplace server's 5400-second tool timeout covers the entire request,
 including build, install, and launch. It applies independently of xcodebug's
 one-hour build reminder and optional per-stage `timeoutSeconds`.
 
-To raise it, run `codex mcp get xcodebug_marketplace` and copy the effective
-transport into a `[mcp_servers.xcodebug_marketplace]` override in your Codex
-`config.toml`. Keep the command, arguments, working directory, `env`, and
-`env_vars` from the installed server. Set `tool_timeout_sec = 10800`, or choose
-a budget for your project. The override requires the complete transport because
-Codex replaces the server entry.
+To raise the timeout, check which configuration supplies the server first.
+`codex mcp get xcodebug_marketplace --json` shows the effective transport and
+may contain secrets. The plain-text output masks values and combines `env`
+with `env_vars`. Never copy a project or profile's transport into user settings.
+
+- If a project or profile overrides the server, review its timeout in that
+  scope with its owner. A user-level change may have no effect there.
+- To change an existing `[mcp_servers.xcodebug_marketplace]` entry in your
+  user `config.toml`, update only `tool_timeout_sec`.
+- For a new user override, inspect the JSON outside any project, without a
+  profile override. Compare `command`, `args`, `env` and `env_vars` with
+  `mcp/codex.json` in the verified plugin installation. Its `cwd` of `.` means
+  the plugin directory. Check that the effective `cwd` resolves to that directory.
+  If the source or values differ, resolve the discrepancy before proceeding.
+- Codex replaces the entire server entry. In the new user table
+  `[mcp_servers.xcodebug_marketplace]`, set `command`, `args`, the absolute
+  `cwd`, `env` and `env_vars` from the verified transport. Keep literal `env`
+  values separate from `env_vars` names. Set `tool_timeout_sec = 10800` or
+  choose a budget for your project.
 
 If you already have this override from an older installation, plugin updates do
 not add new fields to it. Preserve your existing values. If `env_vars` is absent,
@@ -346,108 +382,230 @@ described above.
   the extension under `<agentDir>/extensions/xcodebug/`. When upgrading from
   `xcodebug-extension`, remove the old package first with
   `pi remove npm:xcodebug-extension` or `omp plugin uninstall npm:xcodebug-extension`.
-- **Claude Code and Codex**. To test a local checkout as a Marketplace source,
-  pass its absolute path to `plugin marketplace add`. For changes that should
-  run directly from the working tree, use manual MCP with Bun and the absolute
-  path to `mcp/server.ts`. In Claude Code, use
-  `claude mcp add --scope user xcodebug -- bun /absolute/path/to/xcodebug/mcp/server.ts`.
-  In Codex, use Node.js 20 or later and run `node bin/xcodebug-setup-codex.mjs`
-  from the checkout. An existing npm installation provides `xcodebug-setup-codex`.
-  See the [manual entry point](REFERENCE.md#install-the-manual-entry-point) for
-  the optional skill link. For the standalone Claude display Mod, link the
-  checkout's `claude/` directory at
-  `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/xcodebug-live` if that path is free.
-  Keep the linked checkout in place, restart the client after edits, and use
-  `doctor` to confirm the source path and digest.
+
+For Claude Code or Codex, you can test a local Marketplace source by replacing
+`sublimter/xcodebug` in the marketplace add command with the checkout's absolute
+path. To run directly from a checkout or maintain a legacy npm installation,
+use the manual instructions below for that client only. Keep the source in place
+and restart the client after changes. Check `doctor` for the loaded path and digest.
+
+For either manual server, put Bun on `PATH` and set `XCODEBUG_DIR="$PWD"` from
+inside the xcodebug checkout or `XCODEBUG_DIR="$(npm root -g)/xcodebug"` for an
+existing global npm installation. Run the registration command in the same shell.
+
+#### Manual Claude Code server
+
+In the project, check `claude mcp get xcodebug` first. Only add a missing server.
+
+```bash
+test -f "$XCODEBUG_DIR/mcp/server.ts" &&
+  claude mcp add --scope user xcodebug -- bun "$XCODEBUG_DIR/mcp/server.ts"
+```
+
+Use `--scope local` from the project instead if only that project should use it.
+The [manual skill and standalone Mod](REFERENCE.md#install-the-manual-entry-point)
+are separate options. The skill provides `/xcodebug` for model-driven calls.
+The Mod adds direct commands and the live band in supported interactive terminals.
+Both use the manual `xcodebug` connection. Check it in `/mcp` after restarting.
+
+#### Manual Codex server
+
+Check `codex mcp get xcodebug` and the global `[mcp_servers.xcodebug]` entry
+before adding a server. Only run this command for a new manual registration.
+
+```bash
+test -f "$XCODEBUG_DIR/mcp/server.ts" &&
+  codex mcp add xcodebug -- bun "$XCODEBUG_DIR/mcp/server.ts"
+```
+
+This registers the server only. You can [link the skill](REFERENCE.md#install-the-manual-entry-point)
+for the `$` picker and select `xcodebug / xcodebug_ui` in `/statusline`.
+
+Alternatively, the legacy setup helper registers a missing `xcodebug` server
+and supplies a 5400-second timeout if none is configured. It keeps an existing
+registration even if it points elsewhere.
+
+If the helper detects Codex CLI 0.171.0 or later, it enables
+`features.tui_extensions_statusline` even if you explicitly disabled it.
+It also selects `xcodebug / xcodebug_ui` when the user provider is absent or
+`default`, preserving custom providers. On older versions or if version
+detection fails, the helper leaves both footer settings unchanged. Registration
+and timeout setup still apply.
+
+If you want those changes, use Node.js 20 or later to run
+`node bin/xcodebug-setup-codex.mjs` from the checkout or `xcodebug-setup-codex`
+from a global npm installation.
 
 ### Migrating from manual MCP
 
-Install and verify the Marketplace plugin before retiring the old server. Stop
-old captures in the session that started them and save the old MCP entry,
-including custom arguments, environment variables, and timeouts. Marketplace
-installation leaves existing registrations in place.
+Migrate one client at a time. Stop old captures in the session that started
+them. Save the manual MCP entry privately, including its scope, arguments,
+environment and timeouts. Record any skill links, standalone Mod and footer
+selection. Installing the plugin leaves these in place.
 
-- **Claude Code**. Confirm `plugin:xcodebug:xcodebug` in `/mcp`. If Claude
-  deduplicates it against a manual server with the same command and file,
-  verify the plugin in a separate Claude configuration first. Use
-  `claude mcp get xcodebug` to identify the old registration and run
-  `claude mcp remove --scope user xcodebug` or
-  `claude mcp remove --scope local xcodebug` from the original project, as
-  applicable. Check again because a local entry can hide a user entry. If
-  enabled, disable the standalone Mod with
-  `claude plugin disable xcodebug-live@skills-dir`.
-- **Codex**. Confirm `doctor` reports the installed plugin. If the footer points
-  to the old manual `xcodebug` server, change the provider to `xcodebug_marketplace`
-  in the config that selects it. For the user config, you can also run
-  `node "/verified/installedPath/bin/xcodebug-setup-codex.mjs" --migrate-marketplace`
-  with Node.js 20 or later. Use `installedPath` from the verified installation
-  JSON. The MCP `transport.cwd` can be overridden independently of that path.
-  The script requires a user-enabled plugin and preserves default or custom
-  providers. Use `codex mcp get xcodebug` to confirm the old user-level entry,
-  then remove it with `codex mcp remove xcodebug`.
+#### Claude Code migration
 
-Review shared project settings with their owner before removing entries. Move
-an unused manual skill symlink outside the skills directory only after checking
-that no other client uses it. Open a new session and verify `doctor` again.
+1. In the original project, run `claude mcp get xcodebug` and check the scope.
+   A local entry can hide a user entry. Open Claude's active configuration file
+   (normally `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` with a custom
+   configuration directory). For user scope, copy the object at `mcpServers.xcodebug`.
+   For local scope, copy `projects["<absolute project path>"].mcpServers.xcodebug`.
+   Save just that object in a private `entry.json` outside the repository. The
+   output of `claude mcp get` cannot be used as the JSON backup. For project
+   scope, coordinate changes to `.mcp.json` with its owners.
 
-For rollback, disable the Claude Marketplace plugin with
-`claude plugin disable xcodebug@sublimter-xcodebug --scope user` or remove the
-Codex plugin with `codex plugin remove xcodebug@sublimter-xcodebug`. Restore the
-saved MCP entry, skill link, and footer selection as applicable. In Claude Code,
-use `claude mcp add-json --scope user xcodebug - < /path/to/saved-entry.json`
-for a user entry or `--scope local` from the original project for a local entry.
-Re-enable the standalone Claude Mod if you disabled it.
+   Check `/plugin` for the standalone `xcodebug-live@skills-dir` Mod.
+   If enabled, disable it with
+   `claude plugin disable xcodebug-live@skills-dir` to avoid two handlers for
+   `/xcodebug`.
+2. [Install the Marketplace plugin](#claude-code-marketplace-installation).
+   Verify `plugin:xcodebug:xcodebug` and `/xcodebug:xcodebug doctor` before
+   removing the manual server. If both registrations run Bun with the same
+   `server.ts` path, Claude can list only the manual `xcodebug` server. In that
+   case, first verify the plugin in a separate Claude configuration without
+   the manual entry. A `Not checked` result in an untrusted folder does not
+   confirm a connection.
+3. Remove only the entry you saved. For user scope, run
+   `claude mcp remove --scope user xcodebug`. For local scope, run
+   `claude mcp remove --scope local xcodebug` from the original project.
+   Check `claude mcp get xcodebug` again before acting on any remaining entry.
+   Restart Claude Code and confirm `plugin:xcodebug:xcodebug` is connected in
+   `/mcp` in the original project.
 
-## Codex live display (experimental)
+#### Codex migration
 
-The optional footer requires a Codex CLI and app server that expose
-`tui_extensions_statusline` and MCP status-line providers; a version number alone
-does not guarantee support. Check `codex features list` and
-`codex app-server daemon version` before enabling it. This integration was exercised
-with Codex CLI 0.174.0; the local CLI and app server 0.175.0 also expose the feature.
-Enable `features.tui_extensions_statusline` in your configuration, or pass
-`--enable tui_extensions_statusline` for one session. Marketplace installation
-leaves provider selection unchanged.
+1. [Install or verify the Marketplace plugin](#codex-marketplace-installation).
+   Run `doctor` through `xcodebug:xcodebug`. If you have a server override,
+   `transport.cwd` and `source:` can point elsewhere. Use only a verified
+   plugin directory for the optional helper below.
+2. Check `status_line_provider` under `[tui]` in the user file
+   `${CODEX_HOME:-$HOME/.codex}/config.toml` even if the current footer shows
+   another provider. A project or profile can hide a user selection that other
+   projects still use. Review project and profile settings separately, including
+   other projects that rely on the global manual server.
 
-Only the interactive `codex` TUI draws this footer; `codex exec` does not.
-The selected provider must expose `xcodebug_ui` on the same MCP connection used
-for the device operation. `doctor` alone starts no operation or capture.
+   Replace `xcodebug / xcodebug_ui` with `xcodebug_marketplace / xcodebug_ui`
+   in each affected scope. Preserve the default and unrelated custom providers.
+   For a user selection, use `/statusline` in a session without overrides or
+   update the [user configuration](#codex-live-display) directly.
 
-If your running app server is too old, finish active tasks and captures before
-running `codex app-server daemon update --from-cli --yes`, then
-`codex app-server daemon restart`. Opening a new TUI does not update the server.
+   Alternatively, to migrate just the user selection with Node.js 20 or later,
+   set `installedPath` to the verified plugin directory from step 1 and run
+   this command from the original project.
 
-Start a new Codex session after setup or after updating the service or MCP
-server. To change providers, open `/statusline`, enter **Choose a status line
-provider**, then select `xcodebug_marketplace / xcodebug_ui` for Marketplace or
-`xcodebug / xcodebug_ui` for a manual installation. A project-level override of
-the same MCP server name can make the provider unavailable.
+   ```bash
+   node "$installedPath/bin/xcodebug-setup-codex.mjs" --migrate-marketplace
+   ```
 
-Codex CLI 0.171.0 has a five-second provider-discovery deadline. In that version,
-if the global MCP inventory stalls, the picker can show only the default provider
-even though xcodebug is available. Specify the provider directly for one session:
+   This mode only changes a matching manual provider in the user configuration.
+   It requires the plugin to be enabled at user level and the bundled server to
+   be enabled. It refuses to migrate when a project or profile overrides the
+   selection or when `xcodebug_marketplace` is overridden, including for
+   [long builds](#long-builds-in-codex). If the helper refuses to migrate:
 
-```bash
-# Marketplace (for manual installs, use server="xcodebug" instead)
-codex --enable tui_extensions_statusline -c 'tui.status_line_provider={server="xcodebug_marketplace",tool="xcodebug_ui"}'
-```
+   - Keep a user-level timeout override and try `/statusline`.
+   - If the project overrides the server, plugin or marketplace, Codex may hide
+     the provider. Resolve the override with the project owner first.
+   - If a project or profile selects the old provider, change it in that scope.
 
-For a persistent selection, merge these keys into your existing `config.toml`
-tables. For manual MCP, use `server = "xcodebug"` instead. The manual setup
-script preserves a custom provider; leave it unchanged unless you intend to
-replace it. `tui.status_line` controls idle fields, not the provider selection.
+   Verify the user selection in a session without overrides and check the
+   original project separately. Keep the global manual server if any known
+   configuration still references it or if you could not verify the switch.
+
+3. `codex mcp get xcodebug` shows the effective registration. The command
+   `codex mcp remove xcodebug` edits only the global configuration. Before
+   running it, confirm that `[mcp_servers.xcodebug]` in
+   `${CODEX_HOME:-$HOME/.codex}/config.toml` is the manual entry you saved.
+   If the entry exists only in a project or profile, review that file separately
+   and skip the global removal command.
+
+#### Verify or roll back
+
+Move an unused manual skill link outside the skills directory only after checking
+that no other client uses it. Restart the client and verify `doctor` again.
+
+If you need to return to the manual installation, roll back only the affected client.
+
+- **Claude Code**. Disable the bundled plugin with
+  `claude plugin disable xcodebug@sublimter-xcodebug --scope user`. Restore a
+  removed user entry with `claude mcp add-json --scope user xcodebug - < "$backup"`,
+  where `backup` is the absolute path to the private `entry.json` you saved.
+  For a local entry, use `--scope local` from the original project. If you disabled the standalone
+  Mod, re-enable it with
+  `claude plugin enable xcodebug-live@skills-dir`.
+- **Codex**. Before uninstalling, check for `[mcp_servers.xcodebug_marketplace]`
+  overrides in your user, project and profile settings. Back up any entry that
+  depends on the plugin cache and remove it from its original scope with the
+  owner's agreement. Leave independent servers alone. Restore the manual server,
+  timeout and previous footer selection in their original scopes. Then run
+  `codex plugin remove xcodebug@sublimter-xcodebug` to uninstall the plugin and
+  remove its cache.
+
+Restore any skill links you moved, restart the client and check the manual
+connection with `doctor`.
+
+## Codex live display
+
+The live footer is optional and appears only in the interactive `codex` TUI.
+`codex exec` does not draw it. Run `codex --version` to check your CLI version.
+The requirements below apply only to the footer.
+
+| Codex CLI | Custom MCP status line support | What to do |
+|---|---|---|
+| [0.178.0](https://github.com/openai/codex/releases/tag/rust-v0.178.0) and later (recommended) | Stable and enabled by default for local sessions | Select a provider in `/statusline`. |
+| [0.171.0](https://github.com/openai/codex/releases/tag/rust-v0.171.0) through 0.177.x | Experimental and off by default | Start a session with `codex --enable tui_extensions_statusline`, then select a provider in `/statusline`. |
+| Earlier than 0.171.0 | No supported custom MCP footer | Upgrade Codex to use the footer. |
+
+The connected app server must also support custom providers. Its explicit settings
+and administrator policies take precedence over the CLI defaults.
+
+Marketplace installation preserves your provider selection, including one saved
+during the preview. If you have no selection, Codex uses its built-in footer.
+Choosing a skill in the `$` picker has no effect on the footer.
+
+Open `/statusline`, then **Choose a status line provider**. Select
+`xcodebug_marketplace / xcodebug_ui` for Marketplace or `xcodebug / xcodebug_ui`
+for a manual installation. Select **Default status line** to return to the
+built-in footer.
+
+The provider must use the same MCP connection as the device operation. Start a
+new session after installing the plugin or updating its MCP server. `doctor`
+alone starts no operation or capture.
+
+If you manage `config.toml` directly, add or update `status_line_provider` in
+the existing `[tui]` table. For manual MCP, use `server = "xcodebug"` instead.
+`tui.status_line` controls the fields shown while idle.
 
 ```toml
-[features]
-tui_extensions_statusline = true
-
 [tui]
 status_line_provider = { server = "xcodebug_marketplace", tool = "xcodebug_ui" }
 ```
 
-See Codex's
-[provider configuration](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/tui/src/app/status_line_settings.rs)
-and [discovery deadline](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/tui/src/statusline_provider.rs).
+On Codex CLI 0.171.0 through 0.177.x, persistent setup also requires
+`tui_extensions_statusline = true` in the `[features]` table. Merge the setting
+into the existing table if present. On 0.178.0 and later, the default is on.
+
+### If the provider is missing
+
+- Check `tui_extensions_statusline` in `codex features list`. The stage (such as
+  `stable`) describes maturity. The last column shows whether the feature is
+  enabled for this CLI invocation. If it reads `false`, check for an explicit
+  setting or policy before changing the configuration.
+- For Marketplace, check `codex mcp get xcodebug_marketplace --json`. Project
+  overrides of the server, plugin or marketplace can prevent provider discovery.
+- If you use a shared local daemon, try `codex --no-daemon` where supported.
+  Compare the CLI and running server versions with `codex app-server daemon version`.
+  A missing control socket does not establish that the daemon is outdated.
+  If the daemon is too old and the local CLI supports the footer, finish active
+  tasks and captures before replacing the shared daemon. The command
+  `codex app-server daemon update --from-cli` copies and pins the local CLI
+  package. Review the prompt before confirming, then restart the daemon with
+  `codex app-server daemon restart` if needed.
+- Codex CLI 0.171.0 has a [five-second discovery deadline](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/tui/src/statusline_provider.rs).
+  If the picker times out on that version, select the provider for one session
+  with `codex --enable tui_extensions_statusline -c 'tui.status_line_provider={server="xcodebug_marketplace",tool="xcodebug_ui"}'`.
+
+### Reading the footer
 
 The footer shows xcodebug's operation or one running capture's line count and
 latest log line, including between tool calls. The count is per capture, not a

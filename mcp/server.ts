@@ -69,8 +69,17 @@ interface StubPi {
   registerTool(tool: RegisteredTool): void;
 }
 
-const AGENT_DIR = process.env.XCODEBUG_AGENT_DIR ?? join(homedir(), ".xcodebug");
 const PROTOCOL_VERSION = "2024-11-05";
+const requireProjectCwd = process.env.XCODEBUG_REQUIRE_PROJECT_CWD === "1";
+const AGENT_DIR = process.env.XCODEBUG_AGENT_DIR ?? join(homedir(), ".xcodebug");
+if (requireProjectCwd) {
+  // Codex can replace its plugin cache while we run. Neither storage nor child processes should depend on it.
+  if (!isAbsolute(AGENT_DIR)) {
+    console.error("xcodebug-mcp: set XCODEBUG_AGENT_DIR to an absolute path outside the plugin cache or unset it to use ~/.xcodebug.");
+    process.exit(1);
+  }
+  process.chdir("/");
+}
 
 let registered: RegisteredTool | undefined;
 /** The extension's own teardown: it stops every capture the session started. */
@@ -381,7 +390,7 @@ async function callTool(
     }
     projectCwd = await realpath(normalized);
   }
-  if (process.env.XCODEBUG_REQUIRE_PROJECT_CWD === "1" && cwd === undefined && args.action !== "restart" &&
+  if (requireProjectCwd && cwd === undefined && args.action !== "restart" &&
       !(args.action === "doctor" && process.platform !== "darwin") && !deferredShell &&
       (args.command !== undefined || !Object.hasOwn(CWD_FREE_ACTIONS, String(args.action)))) {
     invalid("Pass cwd with the absolute path to your project directory.");
@@ -609,7 +618,7 @@ input.on("line", (line) => {
       : normalized;
     const latest = capturing ? normalizeStatusText(rows.at(-1)?.trim()) : undefined;
     const tree = preview && latest && latest !== "(waiting for the first line…)"
-      ? { type: "row", props: { gap: 2, wrap: "wrap" }, children: [preview, latest] }
+      ? `${preview} · ${latest}`
       : preview ?? null;
     reply(message.id, { contents: [{ uri, mimeType: statusResource.mimeType, text: JSON.stringify(tree) }] });
     return;

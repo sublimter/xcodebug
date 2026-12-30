@@ -187,10 +187,15 @@ To run `npm test` from a checkout, use Node.js 22.18 or later and put Bun on
 
 ## Install the manual entry point
 
-Marketplace plugins already include the [xcodebug skill](mcp/skills/xcodebug/SKILL.md).
-For manual MCP setup, link it to get `/xcodebug` in Claude Code or `xcodebug` in
-the Codex `$` picker. The skill uses your existing MCP registration; it does
-not start a server.
+Use the recommended Marketplace plugin for [Claude Code](README.md#claude-code-marketplace-installation)
+or [Codex](README.md#codex-marketplace-installation). Each bundles the
+[xcodebug skill](mcp/skills/xcodebug/SKILL.md) and its own MCP server. Skip the
+manual steps only for the client where you installed the xcodebug plugin.
+
+For a manual installation, first register the server for
+[Claude Code or Codex](README.md#local-development-or-manual-mcp).
+The optional skill link provides `/xcodebug` in Claude Code or `xcodebug` in the
+Codex `$` picker. It uses the existing connection and does not start a server.
 
 Set `XCODEBUG_DIR` to the absolute path of your checkout or to
 `"$(npm root -g)/xcodebug"`. Set `dest` for the client you are setting up:
@@ -221,6 +226,13 @@ If an old link points to `skills/xcodebug`, inspect it and move it aside before
 rerunning the recipe. An npm upgrade does not move the link. If the package
 lacks `mcp/skills/xcodebug/SKILL.md`, use a checkout that contains it. Keep the
 linked source in place and open a new client session.
+
+For the optional **standalone Claude Code Mod**, link `$XCODEBUG_DIR/claude`
+at `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/xcodebug-live` only if that path
+is free. This is a separate directory from the skill link above. The Mod uses
+the manual `xcodebug` server and provides the [live band](README.md#claude-code-live-display).
+Restart Claude Code and check `/plugin` for `xcodebug-live@skills-dir`. If the
+Marketplace plugin is already active in Claude Code, use its bundled Mod instead.
 
 ## Use
 
@@ -374,6 +386,11 @@ read may omit.
 MCP logs default to `~/.xcodebug/logs/xcodebug/`. To change the base directory,
 set `XCODEBUG_AGENT_DIR`. The tool reports the exact log path.
 
+The Codex Marketplace server (`XCODEBUG_REQUIRE_PROJECT_CWD=1`) rejects an
+empty or relative `XCODEBUG_AGENT_DIR` at startup. Remove the variable to use
+the default or specify a persistent absolute directory outside the plugin cache.
+If you previously used a relative path, back up its contents before updating
+or uninstalling the plugin. Changing the setting does not move old logs.
 
 MCP clients can list and read `xcodebug://capabilities` using `resources/list`
 and `resources/read`. It reports the execution host's platform, architecture,
@@ -1003,7 +1020,8 @@ session.
   editor opens when a live capture has App logs. The Claude Code
   [live display Mod](README.md#claude-code-live-display) shows one progress row
   above the prompt, then switches to live App logs when they are available.
-  Codex can enable the [experimental status line](README.md#codex-live-display-experimental).
+  In the Codex TUI, select the [optional live footer](README.md#codex-live-display)
+  in `/statusline` to see activity on the selected MCP connection.
 - Native pushed log batches are **hidden from the transcript** (`display: false`)
   but delivered to the model, subject to the per-batch limit. MCP does not push
   batches; neither MCP live display adds logs to model context.

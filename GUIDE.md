@@ -320,9 +320,10 @@ Every capture is mirrored to
 
 In pi/omp, `agentDir` comes from the host (`ctx.agentDir`, else the parent of the
 session directory), so each brand writes under its own prefix (`.pi` / `.omp` /
-`.omo` / `.senpi`). MCP defaults to `~/.xcodebug`, overridden by
-`XCODEBUG_AGENT_DIR`. The bundle id separates apps, and the timestamp includes
-milliseconds to separate runs.
+`.omo` / `.senpi`). MCP defaults to `~/.xcodebug`. For the Codex Marketplace
+plugin, leave `XCODEBUG_AGENT_DIR` unset or specify an absolute directory
+outside the plugin cache. The bundle id separates apps, and the timestamp
+includes milliseconds to separate runs.
 
 Memory holds up to 20,000 lines and 4 MiB. Disk logs rotate across three files
 of about 50 MiB each. Old data can be dropped, and a blocked shutdown can leave
@@ -350,13 +351,21 @@ turn or `push=off` to read logs. See [native push modes](README.md#pushing-logs-
 
 ## Claude Code
 
-Run `/xcodebug:xcodebug doctor`, then `/xcodebug:xcodebug launch scheme=MyApp`.
-The [live band](README.md#claude-code-live-display) shows work and recent lines;
-it is empty when the session has nothing to show.
+With the [Marketplace plugin](README.md#claude-code-marketplace-installation),
+run `/xcodebug:xcodebug doctor`, then `/xcodebug:xcodebug launch scheme=MyApp`.
+With the [manual skill](REFERENCE.md#install-the-manual-entry-point), use
+`/xcodebug doctor` and `/xcodebug launch scheme=MyApp`. The [live band](README.md#claude-code-live-display)
+requires the bundled or standalone Mod in an interactive terminal.
 
 ## Codex
 
-Select `xcodebug:xcodebug` in the `$` picker and ask it to run `doctor` or
-`launch scheme=MyApp`. The [optional live footer](README.md#codex-live-display-experimental)
-shows work and capture state. If `quiet` advances without a new line, use `status` and
-`logs captureId=<id>` in the same session to inspect that capture.
+Use the [recommended Marketplace installation](README.md#codex-marketplace-installation).
+In a new project session, select `xcodebug:xcodebug` in the `$` picker and ask it
+to run `doctor` or `launch scheme=MyApp`. With a [manual skill](REFERENCE.md#install-the-manual-entry-point),
+select `xcodebug` instead.
+
+For the [optional live footer](README.md#codex-live-display), use Codex CLI
+0.178.0 or later for stable support. In `/statusline`, select
+`xcodebug_marketplace / xcodebug_ui` for Marketplace or `xcodebug / xcodebug_ui`
+for manual MCP. If `quiet` advances without a new line,
+use `status` and `logs captureId=<id>` in the same session to inspect that capture.
