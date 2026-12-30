@@ -587,15 +587,23 @@ export interface PodInstallOutcome {
 
 export async function runPodInstall(
   podfileDir: string,
-  options: { timeoutMs: number; signal?: AbortSignal; logFile: string },
+  options: { timeoutMs: number; signal?: AbortSignal; logFile: string; onProgress?: (text: string) => void },
 ): Promise<PodInstallOutcome> {
   const started = Date.now();
   await prepareLogDirectory(dirname(options.logFile));
   const selectedPodfileDir = resolve(podfileDir);
   const args = ["install", "--no-repo-update", `--project-directory=${selectedPodfileDir}`];
   const rubyDirectory = dirname(fileURLToPath(new URL("./bin/xcodebug_podfile.rb", import.meta.url)));
+  let partial = "";
   const result = await runCommand("pod", args, {
     cwd: selectedPodfileDir,
+    onChunk: options.onProgress && ((stream, chunk) => {
+      if (stream !== "stdout") return;
+      const lines = (partial + chunk).split(/[\r\n]/);
+      partial = lines.pop()!.slice(0, 512);
+      const line = lines.findLast(value => value.trim())?.trim();
+      if (line) options.onProgress?.(`pod install · ${line}`);
+    }),
     env: {
       XCODEBUG_PODFILE_DIRECTORY: selectedPodfileDir,
       RUBYLIB: [rubyDirectory, process.env.RUBYLIB].filter(Boolean).join(delimiter),

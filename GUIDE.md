@@ -31,7 +31,8 @@ Saved build receipts and retained run history protect referenced App products
 and build logs even when a build was not reusable. Eligible history files are
 included in the logs preview and removal counters. Active captures keep every
 rotated segment, including quiet old ones; unfinished commands and pending crash
-collection retain their evidence.
+collection retain their evidence. If the host exits before recording the outcome,
+the run is marked interrupted and normal retention applies.
 Cleanup keeps lock files and build-invalidation tombstones rather than making an
 old product reusable again. A busy sweep reports `busy=true`; do not manually
 remove its locks.
@@ -301,7 +302,8 @@ xcodebug action=syslog bundleId=com.example.myapp processName=MyApp
 # wrap up
 xcodebug action=status
 xcodebug action=stop keepApp=true
-xcodebug action=terminate captureId=<id>
+# Optional: terminate the currently running instance after capture has stopped.
+xcodebug action=terminate bundleId=com.example.myapp
 
 # run a command alongside the capture
 xcodebug action=await command="cd /repo && npm run test:weather"

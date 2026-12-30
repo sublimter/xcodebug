@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -60,6 +60,7 @@ async function session(t) {
   *" --version "*) echo "fake devicectl" ;;
   *" list devices "*)
     echo queried >> "$root/device-queries"
+    while [ -f "$root/pause-devices" ]; do /bin/sleep 0.01; done
     if [ -f "$root/hold-devices" ]; then
       echo $$ > "$root/device-query.pid"
       exec /bin/sleep 120
@@ -399,6 +400,25 @@ test("standalone CLI builds from cwd and installs the resulting app on the same 
   assert.equal(await s.count("builds"), 3);
 });
 
+test("relative CLI storage writes an absolute build receipt protected from cleanup in another cwd", async t => {
+  const s = await session(t);
+  await mkdir(join(s.repo, "Probe.xcodeproj"));
+  const cli = fileURLToPath(new URL("../cli.ts", import.meta.url));
+  const invoke = (cwd, agent, ...args) => execFileSync(process.execPath, ["--import", platformPreload, cli, ...args], {
+    cwd, env: { ...process.env, XCODEBUG_TEST_PLATFORM: "darwin", XCODEBUG_AGENT_DIR: agent }, encoding: "utf8", timeout: 10_000,
+  });
+  invoke(s.repo, "../agent", "--scheme", "Probe", "--project", "Probe.xcodeproj");
+  const receipt = (await readdir(s.logs)).find(name => BUILD_RECEIPT_NAME.test(name) && name.endsWith(".json"));
+  const { build } = JSON.parse(await readFile(join(s.logs, receipt), "utf8"));
+  const old = new Date(Date.now() - 31 * 86_400_000);
+  assert.ok(build.logFile.startsWith(`${s.logs}/build-`));
+  await utimes(build.logFile, old, old);
+  for (const args of [[], ["--apply"]]) {
+    assert.match(invoke(s.root, s.context.agentDir, "cleanup", "--scope", "logs", ...args), /\b0 eligible/);
+    assert.match(await readFile(build.logFile, "utf8"), /build timeout budget/);
+  }
+});
+
 test("standalone CLI rejects unavailable paired metadata before building or installing", async t => {
   const s = await session(t);
   await mkdir(join(s.repo, "Probe.xcodeproj"));
@@ -643,7 +663,8 @@ test("a failed rebuild in another session invalidates a saved App even during a 
   let armed = true;
   const original = fs.promises.readdir;
   const hook = t.mock.method(fs.promises, "readdir", async (path, ...args) => {
-    if (armed && path === first.details.target.appPath) {
+    // Only the product signature walk requests Dirents. Background storage accounting reads names.
+    if (armed && path === first.details.target.appPath && args[0]?.withFileTypes) {
       armed = false;
       const failed = await other.execute("rebuild", { action: "build", ...s.built, force: true }, undefined, undefined, s.context);
       assert.equal(failed.isError, true);
@@ -696,6 +717,84 @@ test("a toolchain switch during compilation leaves the completed App out of the 
   assert.equal((await s.ok({ action: "build", ...s.built })).details.skipped, true);
   assert.equal(await s.count("builds"), 2);
 });
+test("legacy relative receipts and pre-receipt history restore the original build log across cwd changes", async t => {
+  const s = await session(t);
+  const first = await s.ok({ action: "launch", ...s.built });
+  await s.ok({ action: "stop" });
+  const receipt = join(s.logs, (await readdir(s.logs)).find(name => BUILD_RECEIPT_NAME.test(name)));
+  const history = join(s.logs, "runs", `${first.details.capture.id}.json`);
+  const original = JSON.parse(await readFile(receipt, "utf8")).build.logFile;
+  for (const path of [receipt, history]) {
+    const record = JSON.parse(await readFile(path, "utf8"));
+    record.build.logFile = relative(s.repo, original);
+    await writeFile(path, JSON.stringify(record));
+  }
+  const alias = join(s.root, "agent-alias");
+  await fs.promises.symlink(s.context.agentDir, alias);
+  s.context.agentDir = alias;
+  for (const source of ["receipt", "history"]) {
+    if (source === "history") await rm(receipt);
+    const status = await s.ok({ action: "buildStatus", ...s.built });
+    assert.equal(status.details.buildState, "reusable", source);
+    assert.equal(status.details.logFile, original, source);
+  }
+  const next = await s.ok({ action: "launch", ...s.built });
+  const run = await s.ok({ action: "history", captureId: next.details.capture.id });
+  assert.equal(run.details.runs[0].build.logFile, original);
+  assert.equal(await s.count("builds"), 1);
+});
+
+test("legacy recovery opens the original log when a parent alias changes just before open", async t => {
+  const s = await session(t);
+  const first = await s.ok({ action: "launch", ...s.built });
+  await s.ok({ action: "stop" });
+  const receipt = join(s.logs, (await readdir(s.logs)).find(name => BUILD_RECEIPT_NAME.test(name)));
+  const { build } = JSON.parse(await readFile(receipt, "utf8"));
+  await rm(receipt);
+  const original = s.context.agentDir, alias = join(s.root, "agent-alias"), other = join(s.root, "other");
+  await fs.promises.symlink(original, alias);
+  await mkdir(join(other, "logs", "xcodebug"), { recursive: true, mode: 0o700 });
+  await writeFile(join(other, relative(original, build.logFile)), "unrelated build\n");
+  s.context.agentDir = alias;
+  const open = fs.promises.open;
+  let switched = false;
+  const hook = t.mock.method(fs.promises, "open", async (path, ...args) => {
+    if (!switched && String(path).endsWith(relative(original, build.logFile))) {
+      await rm(alias);
+      await fs.promises.symlink(other, alias);
+      switched = true;
+    }
+    return open(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const status = await s.ok({ action: "buildStatus", ...s.built });
+    assert.equal(switched, true);
+    assert.equal(status.details.buildState, "reusable");
+    assert.equal(status.details.logFile, build.logFile);
+    assert.equal(status.details.target.appPath, first.details.target.appPath);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("build recovery and export refuse a symlink at the final storage directory", async t => {
+  const s = await session(t);
+  const { capture } = (await s.ok({ action: "launch", ...s.built })).details;
+  await s.ok({ action: "stop" });
+  const other = join(s.root, "linked-agent");
+  await mkdir(join(other, "logs"), { recursive: true });
+  await fs.promises.symlink(s.logs, join(other, "logs", "xcodebug"));
+  s.context.agentDir = other;
+  const before = await readdir(s.logs);
+  const status = await s.call({ action: "buildStatus", ...s.built });
+  assert.equal(status.isError, true);
+  assert.match(status.content[0].text, /Cannot trust the storage directory/);
+  assert.equal((await s.call({ action: "export", captureId: capture.id, includeLogs: true })).isError, true);
+  assert.deepEqual(await readdir(s.logs), before);
+});
+
 test("a fresh native runtime recovers a verified pre-receipt App without rebuilding", { timeout: 20_000 }, async t => {
   const s = await session(t);
   const first = await s.ok({ action: "launch", ...s.built });
@@ -2574,7 +2673,8 @@ root='${s.root}'
 case " $* " in
   *" device info processes "*)
     echo queried >> "$root/termination-process-queries"
-    if [ -f "$root/termination-hold" ]; then
+    if [ -f "$root/termination-hold" ] && { [ -f "$root/launches" ] || [ ! -f "$root/hold-after-launch" ]; }; then
+      if [ -s "$root/termination-hold" ]; then trap '' INT; fi
       echo $$ > "$root/termination-query.pid"
       while [ -f "$root/termination-hold" ]; do /bin/sleep 0.01; done
     fi
@@ -2589,6 +2689,11 @@ case " $* " in
     fi ;;
   *" device info apps "*)
     echo queried >> "$root/termination-app-queries"
+    if [ -f "$root/hold-app-query" ]; then
+      trap '' INT
+      echo $$ > "$root/termination-query.pid"
+      while [ -f "$root/hold-app-query" ]; do /bin/sleep 0.01; done
+    fi
     if [ -f "$root/termination-apps" ]; then /bin/cat "$root/termination-apps"; exit 0; fi ;;
 esac
 exec '${original}' "$@"
@@ -2642,8 +2747,12 @@ function identityTick(t) {
   const callbacks = [];
   const original = globalThis.setInterval;
   t.mock.method(globalThis, "setInterval", (callback, ms, ...args) => {
-    if (ms === 5_000) callbacks.push(() => callback(...args));
-    return original(callback, ms, ...args);
+    const timer = original(callback, ms, ...args);
+    if (ms === 5_000) {
+      clearInterval(timer);
+      callbacks.push(() => callback(...args));
+    }
+    return timer;
   });
   return () => Promise.all(callbacks.map(callback => callback()));
 }
@@ -2658,6 +2767,114 @@ async function monitoredSyslog(t) {
   const first = await s.ok({ action: "wait", captureId: capture.id, match: "PROBE_ONLY", since: 0, timeoutSeconds: 2 });
   return { s, tick, processes, capture, first };
 }
+
+test("implicit termination cannot skip a focused syslog waiting to reconnect", async t => {
+  const s = await session(t);
+  const tick = identityTick(t);
+  const primary = (await s.ok({ action: "launch", ...s.prebuilt })).details.capture;
+  const processes = await terminationFixture(s);
+  await processes([TERMINATION_PROBE, TERMINATION_OTHER]);
+  await isolatedSyslogFixture(s);
+  const other = (await s.ok({ action: "syslog", bundleId: "test.other", processName: "Probe" })).details.capture;
+  await processes([TERMINATION_PROBE]);
+  await tick();
+  await until(async () => !(await s.ok({ action: "status" })).details.captures.find(item => item.id === other.id).running,
+    "the focused bridge to enter reconnect backoff");
+  const implicit = await s.call({ action: "terminate" });
+  assert.equal(implicit.isError, true);
+  assert.match(implicit.content[0].text, /Several apps/);
+  assert.equal(await s.count("terminated"), 0);
+  assert.equal((await s.ok({ action: "terminate", captureId: primary.id })).details.pid, 4001);
+});
+
+for (const selector of ["implicit", "device", "capture"]) {
+  test(`termination follows the hardware across a CoreDevice refresh, selector=${selector}`, async t => {
+    const s = await session(t);
+    const { capture } = (await s.ok({ action: "launch", ...s.prebuilt })).details;
+    const processes = await terminationFixture(s);
+    await processes([TERMINATION_PROBE, TERMINATION_OTHER]);
+    await writeFile(join(s.repo, ".xcodebug.json"), JSON.stringify({ bundleId: "test.other" }));
+    const idle = { ...DEVICE, properties: { ...DEVICE.properties, connection: { state: "disconnected", transportType: "wired" } } };
+    await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+    await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [{ ...DEVICE, identifier: "new-device" }] } }));
+    const target = selector === "capture" ? { captureId: capture.id } : selector === "device" ? { device: capture.udid } : {};
+    const result = await s.ok({ action: "terminate", ...target });
+    assert.equal(result.details.target.deviceId, "new-device");
+    assert.equal(result.details.target.captureId, capture.id);
+    assert.equal((await readFile(join(s.root, "terminated"), "utf8")).trim(), "4001");
+  });
+}
+
+test("termination rejects a reused device identifier with a different hardware UDID", async t => {
+  const s = await session(t);
+  const { capture } = (await s.ok({ action: "launch", ...s.prebuilt })).details;
+  const processes = await terminationFixture(s);
+  await processes([TERMINATION_PROBE, TERMINATION_OTHER]);
+  await writeFile(join(s.repo, ".xcodebug.json"), JSON.stringify({ bundleId: "test.other" }));
+  await s.flag("device-list", JSON.stringify({ result: { devices: [{ ...SECOND_DEVICE, identifier: DEVICE.identifier }] } }));
+  for (const target of [{}, { device: DEVICE.identifier }, { device: DEVICE.identifier, captureId: capture.id }]) {
+    assert.equal((await s.call({ action: "terminate", ...target })).isError, true);
+  }
+  assert.equal(await s.count("terminated"), 0);
+});
+
+for (const change of ["focused syslog stopped", "sole capture stopped", "console relaunched", "other device stopped", "explicit console relaunched"]) {
+  const explicit = change === "explicit console relaunched";
+  test(`${explicit ? "explicit" : "implicit"} termination during device discovery, ${change}`, async t => {
+    const s = await session(t);
+    const otherDevice = change === "other device stopped";
+    if (otherDevice) await s.flag("second-device");
+    const primary = (await s.ok({ action: "launch", ...s.prebuilt })).details.capture;
+    assert.equal(primary.appPid, 4001);
+    let stopId = primary.id;
+    if (!change.endsWith("console relaunched")) {
+      const processes = await terminationFixture(s);
+      await processes([TERMINATION_PROBE, TERMINATION_OTHER]);
+      if (change === "sole capture stopped") {
+        await writeFile(join(s.repo, ".xcodebug.json"), JSON.stringify({ bundleId: "test.other" }));
+      } else {
+        await isolatedSyslogFixture(s);
+        stopId = (await s.ok({ action: "syslog", device: otherDevice ? "second-device" : s.prebuilt.device,
+          bundleId: "test.other", processName: "Probe" })).details.capture.id;
+      }
+    }
+    const queries = await s.count("device-queries");
+    await s.flag("pause-devices");
+    const terminating = s.call({ action: "terminate", ...(otherDevice ? { device: s.prebuilt.device } : {}),
+      ...(explicit ? { captureId: primary.id } : {}) });
+    try {
+      await until(async () => await s.count("device-queries") > queries, "termination device discovery");
+      if (change.endsWith("console relaunched")) {
+        await s.flag("drop");
+        await until(async () => (await s.capture()).appPid === 4002, "replacement instance in the same capture");
+      } else await s.ok({ action: "stop", captureId: stopId });
+    } finally { await rm(join(s.root, "pause-devices")); }
+    const result = await terminating;
+    if (otherDevice) {
+      assert.equal(result.details.pid, 4001);
+      assert.equal((await readFile(join(s.root, "terminated"), "utf8")).trim(), "4001");
+    } else {
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /changed|several apps/i);
+      assert.equal(await s.count("terminated"), 0);
+    }
+  });
+}
+
+test("configured syslog uses the bundle PID and explicit bundle termination works after stop", async t => {
+  const s = await session(t);
+  const processes = await terminationFixture(s);
+  await processes([TERMINATION_PROBE, TERMINATION_OTHER]);
+  await isolatedSyslogFixture(s);
+  await writeFile(join(s.repo, ".xcodebug.json"), JSON.stringify({ bundleId: "test.probe" }));
+  const { capture } = (await s.ok({ action: "syslog", processName: "Probe" })).details;
+  await s.ok({ action: "wait", captureId: capture.id, match: "PROBE_ONLY", timeoutSeconds: 2 });
+  assert.equal((await readFile(join(s.root, "syslog-starts"), "utf8")).trim(), "4001");
+  await s.ok({ action: "stop", keepApp: true });
+  assert.equal((await s.call({ action: "terminate", captureId: capture.id })).isError, true);
+  assert.equal(await s.count("terminated"), 0);
+  assert.equal((await s.ok({ action: "terminate", bundleId: "test.probe" })).details.pid, 4001);
+});
 
 async function snapshotIdentityQuery(s, tick) {
   await s.flag("delayed-table-snapshot");
@@ -2916,8 +3133,36 @@ test("a console relaunch rebinds its still-live PID companion without waiting fo
   assert.doesNotMatch(await s.text({ action: "logs", captureId: companion.id, since: 0 }), /OTHER_ONLY/);
 });
 
-test("caller cancellation interrupts an absence identity check without leaving its listener or query behind", async t => {
-  const { s, capture, first } = await monitoredSyslog(t);
+for (const changed of [false, true]) {
+  test(`command after a cancelled absence probe requests fresh identity while it drains, changed=${changed}`, async t => {
+    const { s, capture, first, processes } = await monitoredSyslog(t);
+    const caller = new AbortController();
+    const finish = finishAbsenceInterval(t);
+    await s.flag("termination-hold", "ignore SIGINT");
+    const waiting = s.call({ action: "wait", captureId: capture.id, since: first.details.cursor,
+      match: "UNOBSERVED", absent: true, timeoutSeconds: 1 }, caller.signal);
+    await finish();
+    await until(() => s.count("termination-query.pid"), "the original identity probe to start");
+    caller.abort();
+    assert.equal((await waiting).isError, true);
+    const pid = Number(await readFile(join(s.root, "termination-query.pid"), "utf8"));
+    const queries = await s.count("termination-process-queries");
+    if (changed) await processes([{ ...TERMINATION_PROBE, processIdentifier: 4002 }]);
+    const next = s.call({ action: "await", captureId: capture.id, failureMatch: "UNOBSERVED",
+      command: `printf verified > '${s.root}/case-ran'` });
+    await new Promise(setImmediate);
+    process.kill(pid, 0);
+    await rm(join(s.root, "termination-hold"));
+    const result = await next;
+    assert.equal(result.details.verdict, changed ? "capture_unavailable" : "passed", result.content[0].text);
+    assert.ok(await s.count("termination-process-queries") > queries);
+    if (changed) await assert.rejects(readFile(join(s.root, "case-ran")), { code: "ENOENT" });
+    else assert.equal(await readFile(join(s.root, "case-ran"), "utf8"), "verified");
+  });
+}
+
+test("caller cancellation interrupts an absence identity check without restarting the healthy bridge", async t => {
+  const { s, capture, first, tick } = await monitoredSyslog(t);
   await s.flag("termination-hold");
   const controller = new AbortController();
   const waiting = s.call({ action: "wait", captureId: capture.id, since: first.details.cursor, match: "UNOBSERVED", absent: true, timeoutSeconds: 1 }, controller.signal);
@@ -2927,10 +3172,126 @@ test("caller cancellation interrupts an absence identity check without leaving i
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /cancel/i);
   assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  const queryPid = Number(await readFile(join(s.root, "termination-query.pid"), "utf8"));
+  await until(() => {
+    try { process.kill(queryPid, 0); return false; }
+    catch (error) { return error.code === "ESRCH"; }
+  }, "the cancelled identity query to exit");
+  await rm(join(s.root, "termination-hold"));
+  await tick();
+  assert.equal((await s.capture()).pid, capture.pid);
+  await s.flag("emit-syslog-4001", "AFTER_CANCEL\n");
+  await s.ok({ action: "wait", captureId: capture.id, match: "AFTER_CANCEL", timeoutSeconds: 2 });
+  assert.equal((await s.ok({ action: "logs", captureId: capture.id, since: first.details.cursor })).details.coverageUnknown, false);
   const stopped = await s.ok({ action: "stop", captureId: capture.id });
   assert.notEqual(stopped.details.cleanupPending, true);
   assert.equal(await s.count("syslog-starts"), 1);
 });
+
+for (const firstAbort of ["timeout", "caller"]) {
+  test(`absence identity query respects the first abort while draining, first=${firstAbort}`, async t => {
+    const { s, capture, first, tick } = await monitoredSyslog(t);
+    const deadline = new AbortController(), caller = new AbortController();
+    const timeout = AbortSignal.timeout;
+    const timer = t.mock.method(AbortSignal, "timeout", ms => ms === 5_000 ? deadline.signal : timeout(ms));
+    const finishInterval = finishAbsenceInterval(t);
+    await s.flag("termination-hold", "ignore SIGINT");
+    const waiting = s.call({ action: "wait", captureId: capture.id, since: first.details.cursor,
+      absent: true, match: "UNSEEN", timeoutSeconds: 1 }, caller.signal);
+    await finishInterval();
+    await until(() => s.count("termination-query.pid"), "final identity probe");
+    timer.mock.restore();
+    const checking = tick();
+    const expire = () => deadline.abort(new DOMException("identity deadline", "TimeoutError"));
+    if (firstAbort === "timeout") expire();
+    caller.abort();
+    if (firstAbort === "caller") expire();
+    await rm(join(s.root, "termination-hold"));
+    assert.equal((await waiting).isError, true);
+    await checking;
+    const logs = await s.ok({ action: "logs", captureId: capture.id, since: first.details.cursor });
+    assert.equal(logs.details.coverageUnknown, firstAbort === "timeout");
+    if (firstAbort === "caller") assert.equal((await s.capture()).pid, capture.pid);
+    else await until(async () => (await s.capture()).pid !== capture.pid, "old bridge to close after timeout");
+  });
+}
+
+for (const phase of ["initial PID", "reconnect PID", "reconnect path"]) {
+  test(`scoped console stop joins the main ${phase} query even when it ignores SIGINT`, async t => {
+    const s = await session(t);
+    const processes = await terminationFixture(s);
+    let launching;
+    if (phase === "initial PID") {
+      await s.flag("hold-after-launch");
+      await s.flag("termination-hold", "ignore SIGINT");
+      launching = s.call({ action: "launch", ...s.prebuilt });
+    } else {
+      if (phase === "reconnect path") {
+        await s.flag("termination-apps", "invalid-json");
+        await s.flag("hold-app-log");
+      }
+      await s.ok({ action: "launch", ...s.prebuilt });
+      await processes([TERMINATION_PROBE]);
+      if (phase === "reconnect path") await s.flag("hold-app-query");
+      else await s.flag("termination-hold", "ignore SIGINT");
+      await s.flag("drop");
+    }
+    const pid = await until(() => readFile(join(s.root, "termination-query.pid"), "utf8").then(Number, () => undefined), phase);
+    const stopped = await s.ok({ action: "stop", captureId: (await s.capture()).id });
+    assert.notEqual(stopped.details.cleanupPending, true);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    if (launching) assert.equal((await launching).isError, true);
+    assert.equal(await s.count("launches"), 1);
+  });
+}
+
+for (const phase of ["watchdog", "reconnect"]) {
+  test(`scoped console stop joins a companion PID query during ${phase}`, async t => {
+    const s = await session(t);
+    const tick = identityTick(t);
+    await isolatedSyslogFixture(s);
+    const primary = (await s.ok({ action: "launch", ...s.prebuilt, dualChannel: true })).details.capture;
+    const processes = await terminationFixture(s);
+    await processes([TERMINATION_PROBE]);
+    await s.flag("termination-hold", "ignore SIGINT");
+    const checking = phase === "watchdog" ? tick() : s.flag("drop-syslog-4001");
+    await until(() => s.count("termination-query.pid"), "the companion PID probe to start");
+    const queryPid = Number(await readFile(join(s.root, "termination-query.pid"), "utf8"));
+    const stopped = await s.ok({ action: "stop", captureId: primary.id });
+    assert.notEqual(stopped.details.cleanupPending, true);
+    assert.throws(() => process.kill(queryPid, 0), { code: "ESRCH" });
+    assert.equal((await s.ok({ action: "status" })).details.summary.running, 0);
+    await checking;
+  });
+}
+
+for (const dualChannel of [true, false]) {
+  test(`late PID evidence recovers a temporarily unknown installed path, dualChannel=${dualChannel}`, async t => {
+    const s = await session(t);
+    await isolatedSyslogFixture(s);
+    const processes = await terminationFixture(s);
+    await s.flag("termination-apps", "invalid-json");
+    await s.flag("hold-app-log");
+    const primary = (await s.ok({ action: "launch", ...s.prebuilt, dualChannel })).details.capture;
+    assert.equal(primary.appPid, undefined);
+    assert.equal(await s.count("syslog-starts"), 0);
+    await processes([TERMINATION_PROBE, TERMINATION_OTHER]);
+    await rm(join(s.root, "termination-apps"));
+    await s.flag("emit", "2026-12-09 19:01:54.000000+0800 Probe[4001:1] RECOVER_PATH\n");
+    await until(async () => (await s.capture()).appPid === 4001, "verified main PID after path recovery");
+    if (!dualChannel) {
+      assert.equal((await s.ok({ action: "terminate", captureId: primary.id })).details.pid, 4001);
+      assert.equal(await s.count("syslog-starts"), 0);
+      assert.equal((await s.ok({ action: "status" })).details.captures.some(c => c.mode === "syslog"), false);
+      return;
+    }
+    await until(() => s.count("syslog-starts"), "the verified companion to start");
+    assert.equal((await readFile(join(s.root, "syslog-starts"), "utf8")).trim(), "4001");
+    const companion = (await s.ok({ action: "status" })).details.captures.find(item => item.mode === "syslog");
+    await s.ok({ action: "wait", captureId: companion.id, match: "PROBE_ONLY", timeoutSeconds: 2 });
+    assert.doesNotMatch(await s.text({ action: "logs", captureId: companion.id, since: 0 }), /OTHER_ONLY/);
+  });
+}
 
 test("late valid PID evidence verifies the console and creates exactly one isolated companion", async t => {
   const s = await session(t);
@@ -2952,6 +3313,25 @@ test("late valid PID evidence verifies the console and creates exactly one isola
   assert.equal(await s.count("syslog-starts"), 1);
 });
 
+for (const dualChannel of [false, true]) {
+  test(`late replaced PID does not trigger process queries on ordinary logs, dualChannel=${dualChannel}`, async t => {
+    const s = await session(t);
+    await s.flag("hold-app-log");
+    await s.flag("pid", "777");
+    const primary = (await s.ok({ action: "launch", ...s.prebuilt, dualChannel })).details.capture;
+    await terminationFixture(s);
+    for (let batch = 1; batch <= 3; batch++) {
+      await s.flag("emit", `2026-12-09 19:01:54.000000+0800 Probe[777:1] OLD\n${"ordinary log\n".repeat(200)}BATCH_${batch}\n`);
+      await s.ok({ action: "wait", captureId: primary.id, match: `BATCH_${batch}`, timeoutSeconds: 2 });
+      await until(() => readFile(join(s.root, "emit")).then(() => false, error => error.code === "ENOENT"), "console batch drain");
+    }
+    assert.equal((await s.capture()).appPid, undefined);
+    await s.ok({ action: "stop", captureId: primary.id });
+    assert.equal(await s.count("termination-process-queries"), 0);
+    assert.equal(await s.count("termination-app-queries"), 0);
+  });
+}
+
 test("late PID evidence cannot adopt a replaced instance or bypass a foreign process-table PID", async t => {
   for (const replaced of [true, false]) await t.test(`replaced=${replaced}`, async t => {
     const s = await session(t);
@@ -2969,8 +3349,17 @@ test("late PID evidence cannot adopt a replaced instance or bypass a foreign pro
   });
 });
 
-test("stop during delayed companion startup removes its temporary capture state", async t => {
+test("stop during delayed companion startup removes its temporary capture state", t => delayedCompanion(t, false));
+test("failed companion startup preserves all ten previous captures", t => delayedCompanion(t, true));
+
+async function delayedCompanion(t, fail) {
   const s = await session(t);
+  const ended = [];
+  for (let i = 0; i < 10; i++) {
+    const { capture } = (await s.ok({ action: "syslog", processName: "Previous" })).details;
+    await s.ok({ action: "stop", captureId: capture.id });
+    ended.push(capture.id);
+  }
   await s.flag("hold-app-log");
   await isolatedSyslogFixture(s);
   const primary = (await s.ok({ action: "launch", ...s.prebuilt, dualChannel: true })).details.capture;
@@ -2980,27 +3369,43 @@ test("stop during delayed companion startup removes its temporary capture state"
   const original = fs.promises.mkdir;
   let held = false;
   const hook = t.mock.method(fs.promises, "mkdir", async (path, ...args) => {
-    if (path === s.logs && !held) { held = true; await release.promise; }
+    if (path === s.logs && !held) {
+      held = true;
+      await release.promise;
+      if (fail) throw Object.assign(new Error("companion storage unavailable"), { code: "EACCES" });
+    }
     return original(path, ...args);
   });
   syncBuiltinESMExports();
   try {
     await s.flag("emit", "2026-12-09 19:01:54.000000+0800 Probe[4001:1] LATE_PID\n");
     await until(() => held, "the delayed companion startup to begin");
+    if (fail) {
+      release.resolve();
+      await until(async () => (await s.text({ action: "logs", captureId: primary.id })).includes("companion storage unavailable"),
+        "the failing startup to report its storage error");
+      const status = await s.ok({ action: "status" });
+      assert.deepEqual(status.details.captures.map(c => c.id).sort(), [...ended, primary.id].sort());
+      assert.equal(status.details.summary.running, 1);
+      assert.equal(await s.count("syslog-starts"), 0);
+      return;
+    }
     const stopping = s.ok({ action: "stop", captureId: primary.id });
+    await until(async () => (await s.ok({ action: "status" })).details.captures.some(c => c.id === primary.id && !c.running),
+      "primary exit before the provisional companion rolls back");
     release.resolve();
     const stopped = await stopping;
     assert.notEqual(stopped.details.cleanupPending, true);
     const status = await s.ok({ action: "status" });
     assert.equal(status.details.summary.running, 0);
-    assert.equal(status.details.summary.syslog, 0);
+    assert.deepEqual(status.details.captures.map(c => c.id).sort(), [...ended.slice(1), primary.id].sort());
     assert.equal(await s.count("syslog-starts"), 0);
   } finally {
     release.resolve();
     hook.mock.restore();
     syncBuiltinESMExports();
   }
-});
+}
 
 test("stop during late PID verification prevents companion creation and clears its query", async t => {
   const s = await session(t);
@@ -3046,13 +3451,123 @@ test("same-name bundle syslog isolates logs, waits and exported evidence by PID"
   }
 });
 
-test("a PID-isolated syslog rebinds only to the same installed bundle after bridge loss", async t => {
+test("stopping primaries during companion reconnect keeps only ten ended captures", { timeout: 30_000 }, async t => {
   const s = await session(t);
-  const processes = await terminationFixture(s);
-  await processes([TERMINATION_PROBE, TERMINATION_OTHER]);
   await isolatedSyslogFixture(s);
-  const capture = (await s.ok({ action: "syslog", device: s.prebuilt.device, bundleId: "test.probe", processName: "Probe" })).details.capture;
-  const first = await s.ok({ action: "wait", captureId: capture.id, since: 0, match: "PROBE_ONLY", timeoutSeconds: 2 });
+  const status = async () => (await s.ok({ action: "status" })).details.captures;
+  const ended = [];
+  for (let i = 0; i < 11; i++) {
+    const primary = (await s.ok({ action: "launch", ...s.prebuilt, dualChannel: true })).details.capture;
+    const companion = (await status()).find(c => c.mode === "syslog" && c.running);
+    await s.flag(`drop-syslog-${primary.appPid}`);
+    await until(async () => (await status()).some(c => c.id === companion.id && !c.running), "companion reconnect backoff");
+    await s.ok({ action: "stop", captureId: primary.id });
+    ended.push(companion.id, primary.id);
+  }
+  const visible = await status();
+  assert.deepEqual(visible.map(c => c.id).sort(), ended.slice(-10).sort());
+  const old = await s.ok({ action: "logs", captureId: ended[0], since: 0, grep: "PROBE_ONLY" });
+  assert.equal(old.details.historical, true);
+  assert.equal(old.details.total, 1);
+  assert.equal(await s.count("syslog-starts"), 11);
+});
+
+async function assertStoredGap(s, captureId, since, gap) {
+  const saved = await readHistoricalLogs(s.logs, { captureId, since, limit: 20 });
+  assert.deepEqual(saved.coverageGaps, [gap]);
+  const exported = await s.ok({ action: "export", captureId, includeLogs: true });
+  const manifest = JSON.parse(execFileSync("tar", ["-xOf", exported.details.artifactPath, "manifest.json"], { encoding: "utf8" }));
+  assert.deepEqual(manifest.runs[0].coverageGaps.filter(g => g.resumesAfter === undefined || g.resumesAfter > since), [gap]);
+}
+
+test("a verified syslog reattach bounds the next identity gap", async t => {
+  const { s, tick, processes, capture, first } = await monitoredSyslog(t);
+  const captureId = capture.id;
+  let since = first.details.cursor, checkpoint;
+  await tick();
+  for (let i = 1; i <= 2; i++) {
+    const match = `BEFORE_EXIT_${i}`;
+    await s.flag("emit-syslog-4001", `${match}\n`);
+    checkpoint = (await s.ok({ action: "wait", captureId, since, match, timeoutSeconds: 2 })).details.cursor;
+    await s.flag("drop-syslog-4001");
+    await until(async () => (await s.ok({ action: "logs", captureId, since, grep: "PROBE_ONLY" })).details.total === 1,
+      `same-PID reattach ${i} after an independent app lookup`);
+    if (i === 1) since = (await s.ok({ action: "logs", captureId })).details.cursor;
+  }
+  await processes([{ ...TERMINATION_PROBE, processIdentifier: 4002 }]);
+  await tick();
+  await until(async () => !(await s.capture()).running, "the invalidated bridge to exit");
+  const live = await s.ok({ action: "logs", captureId, since });
+  const gap = live.details.coverageGaps.at(-1);
+  assert.equal(gap.after, checkpoint);
+  assert.equal(gap.resumesAfter, undefined);
+  await s.ok({ action: "stop", captureId });
+  await assertStoredGap(s, captureId, since, gap);
+});
+
+for (const outcome of ["failed", "changed", "healthy", "stop", "cancelled"]) {
+  test(`a syslog probe settling after bridge exit preserves its evidence, outcome=${outcome}`, async t => {
+    const { s, tick, processes, capture, first } = await monitoredSyslog(t);
+    const captureId = capture.id, since = first.details.cursor;
+    await tick();
+    await s.flag("emit-syslog-4001", "AFTER_VERIFICATION\n");
+    const last = await s.ok({ action: "wait", captureId, since, match: "AFTER_VERIFICATION", timeoutSeconds: 2 });
+    if (outcome === "changed") await processes([{ ...TERMINATION_PROBE, processIdentifier: 4002 }]);
+    else if (outcome !== "healthy") await s.flag("termination-processes", "invalid-json");
+    const { checking } = await snapshotIdentityQuery(s, tick);
+    try {
+      await processes([TERMINATION_PROBE]);
+      await s.flag("drop-syslog-4001");
+      await until(async () => !(await s.capture()).running, "old syslog bridge exit before the probe reply");
+      if (outcome === "cancelled") await s.ok({ action: "stop", captureId });
+      await s.flag("table-release");
+      await checking;
+      const reconnects = outcome !== "stop" && outcome !== "cancelled";
+      if (reconnects) {
+        await until(async () => (await s.ok({ action: "logs", captureId, since, grep: "PROBE_ONLY" })).details.total === 1,
+          "verified replacement bridge output");
+      }
+      const live = await s.ok({ action: "logs", captureId, since });
+      const gap = live.details.coverageGaps.at(-1);
+      assert.equal(gap.after, outcome === "healthy" || outcome === "cancelled" ? last.details.cursor : since);
+      assert.equal(gap.resumesAfter === undefined, !reconnects);
+      if (outcome !== "cancelled") await s.ok({ action: "stop", captureId });
+      assert.equal(await s.count("syslog-starts"), reconnects ? 2 : 1);
+      await assertStoredGap(s, captureId, since, gap);
+    } finally {
+      await s.flag("table-release");
+      await checking;
+    }
+  });
+}
+
+test("PID uncertainty spans intervening disconnects through history and export", async t => {
+  const { s, tick, processes, capture, first } = await monitoredSyslog(t);
+  const since = first.details.cursor, captureId = capture.id;
+  await tick();
+  const reconnect = "[disconnected:test-udid]\n[connected:test-udid]\n";
+  await s.flag("emit-syslog-4001", `UNCERTAIN\n${reconnect}INTERMEDIATE\n${reconnect}RECONNECTED\n`);
+  await s.ok({ action: "wait", captureId, since, match: "RECONNECTED", timeoutSeconds: 2 });
+  await processes([{ ...TERMINATION_PROBE, processIdentifier: 4002 }]);
+  await s.flag("drop-syslog-4001");
+  await until(async () => (await s.ok({ action: "logs", captureId, since, grep: "PROBE_REBOUND" })).details.total > 0,
+    "the new PID to reconnect");
+  const live = await s.ok({ action: "logs", captureId, since });
+  assert.equal(live.details.coverageGaps.length, 1);
+  const [gap] = live.details.coverageGaps;
+  assert.equal(gap.after, since);
+  assert.ok(gap.resumesAfter > since);
+  assert.equal((await s.ok({ action: "logs", captureId, since: gap.resumesAfter })).details.coverageUnknown, false);
+  await s.ok({ action: "stop", captureId });
+  await assertStoredGap(s, captureId, since, gap);
+});
+
+test("a PID-isolated syslog rebinds only to the same installed bundle after bridge loss", async t => {
+  const { s, tick, processes, capture, first } = await monitoredSyslog(t);
+  await tick();
+  const since = first.details.cursor;
+  await s.flag("emit-syslog-4001", "AFTER_CHECKPOINT\n");
+  await s.ok({ action: "wait", captureId: capture.id, since, match: "AFTER_CHECKPOINT", timeoutSeconds: 2 });
   await processes([{ ...TERMINATION_PROBE, processIdentifier: 4002 }, TERMINATION_OTHER]);
   await s.flag("drop-syslog-4001");
   await until(async () => (await s.ok({ action: "logs", captureId: capture.id, since: first.details.cursor, grep: "PROBE_REBOUND" })).details.total > 0,
@@ -3060,7 +3575,50 @@ test("a PID-isolated syslog rebinds only to the same installed bundle after brid
   const resumed = await s.ok({ action: "wait", captureId: capture.id, since: first.details.cursor, match: "PROBE_REBOUND", timeoutSeconds: 3 });
   assert.equal(resumed.details.matched, 1);
   assert.doesNotMatch(await s.text({ action: "logs", captureId: capture.id, since: 0 }), /OTHER_ONLY/);
+  const gap = (await s.ok({ action: "logs", captureId: capture.id, since })).details.coverageGaps.at(-1);
+  assert.equal(gap.after, since);
+  assert.ok(gap.resumesAfter > since);
+  await s.ok({ action: "stop", captureId: capture.id });
+  const saved = await readHistoricalLogs(s.logs, { captureId: capture.id, since, limit: 20 });
+  assert.deepEqual(saved.coverageGaps.at(-1), gap);
+  const exported = await s.ok({ action: "export", captureId: capture.id, includeLogs: true });
+  const metadata = JSON.parse(execFileSync("tar", ["-xOf", exported.details.artifactPath, "manifest.json"], { encoding: "utf8" }));
+  assert.deepEqual(metadata.runs[0].coverageGaps.at(-1), gap);
 });
+
+for (const reason of ["absent", "ambiguous", "failed", "primary mismatch"]) {
+  test(`unverified syslog reconnect backdates the open gap before stop, reason=${reason}`, async t => {
+    const s = await session(t);
+    const tick = identityTick(t);
+    await isolatedSyslogFixture(s);
+    const companion = reason === "primary mismatch";
+    if (companion) await s.ok({ action: "launch", ...s.prebuilt, dualChannel: true });
+    const processes = await terminationFixture(s);
+    await processes([TERMINATION_PROBE]);
+    if (!companion) await s.ok({ action: "syslog", bundleId: "test.probe", processName: "Probe" });
+    const captureId = (await s.ok({ action: "status" })).details.captures.find(c => c.mode === "syslog").id;
+    const { cursor: since } = (await s.ok({ action: "wait", captureId, match: "PROBE_ONLY", timeoutSeconds: 2 })).details;
+    await tick();
+    await s.flag("emit-syslog-4001", "AFTER_CHECKPOINT\n");
+    await s.ok({ action: "wait", captureId, since, match: "AFTER_CHECKPOINT", timeoutSeconds: 2 });
+    const next = { ...TERMINATION_PROBE, processIdentifier: 4002 };
+    if (reason === "failed") await s.flag("termination-processes", "invalid-json");
+    else await processes(reason === "absent" ? [] : companion ? [next] : [TERMINATION_PROBE, next]);
+    await s.flag("drop-syslog-4001");
+    const diagnosis = companion ? "waiting for the primary console" : "syslog process is unverified";
+    await until(async () => (await s.text({ action: "logs", captureId, since })).includes(diagnosis), "first reconnect diagnosis");
+    const gap = (await s.ok({ action: "logs", captureId, since })).details.coverageGaps.at(-1);
+    assert.equal(gap.after, since);
+    assert.equal(gap.resumesAfter, undefined);
+    assert.equal(await s.count("syslog-starts"), 1);
+    await s.ok({ action: "stop" });
+    const saved = await readHistoricalLogs(s.logs, { captureId, since, limit: 20 });
+    assert.deepEqual(saved.coverageGaps.at(-1), gap);
+    const exported = await s.ok({ action: "export", captureId, includeLogs: true });
+    const manifest = JSON.parse(execFileSync("tar", ["-xOf", exported.details.artifactPath, "manifest.json"], { encoding: "utf8" }));
+    assert.deepEqual(manifest.runs.find(run => run.mode === "syslog").coverageGaps.at(-1), gap);
+  });
+}
 
 test("bundle syslog refuses absent, ambiguous or unverified processes instead of attaching by name", async t => {
   const s = await session(t);

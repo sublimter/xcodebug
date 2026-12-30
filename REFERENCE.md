@@ -31,8 +31,12 @@ Concurrent installs of the same bundle can still replace each other on the devic
 | `--configuration <name>` | Override the configured build configuration, which defaults to Debug. |
 | `--help`, `-h` | Print usage and exit. |
 
-The CLI prints build and install results and exits after installation. Open the
-installed app on the device when ready. Use the client's in-session xcodebug
+The CLI writes progress and elapsed time to stderr. During `pod install` it shows
+why installation is needed and the latest CocoaPods output. During quiet periods
+it repeats the current stage about every ten seconds. Build and install results
+appear on stdout on success. The CLI exits after installation.
+
+Open the installed app on the device when ready. Use the client's in-session xcodebug
 entry point for app launch, capture and AI log analysis. The `action=...` examples
 in this reference describe agent tool calls.
 
@@ -69,10 +73,15 @@ uncertain owners are retained rather than guessed to be disposable.
 
 Saved build receipts and retained run history protect referenced `.app` products
 and their build logs, even when the build could not establish a reusable product
-signature. Retention does not make that build reusable. Active captures protect
+signature. If a legacy relative path or a directory alias no longer resolves,
+cleanup, history and export can identify a build log in the private root by the
+matching suffix of its saved App directory. Recovery and export use the resolved
+storage path even if a parent alias is redirected. Export fails if the locked
+directory is replaced. Retention does not make that build reusable. Active captures protect
 the base log and all rotations, even when no recent line has arrived.
-An unfinished command or pending crash
-collection retains the run's evidence. Managed verification, installation and
+An unfinished command or pending crash collection retains the run's evidence
+until it finishes or the host is confirmed gone or replaced. Interrupted runs
+follow normal retention. Managed verification, installation and
 build operations hold storage locks; cleanup retains a locked target, including
 while an inheriting child is still running. Ownership markers survive a partial
 removal so a later sweep can retry safely. Build receipts, invalidation tombstones
@@ -312,9 +321,11 @@ its first connection is confirmed; a live bridge process alone cannot prove abse
 `since` is exclusive: a query starting at the recovery cursor does not include
 the preceding gap.
 Older runs without an index use retained-file numbering (`indexOrigin=retained`)
-and require `since=0`. An interrupted or in-progress indexed run recovers complete
+and require `since=0`. An indexed capture without a recorded end can recover complete
 tail rows from the last trusted segment through a fixed file-size snapshot. Its
-returned cursor can exceed the last saved cursor; capture continuity remains unknown.
+returned cursor can exceed the last saved cursor and continuity remains unknown.
+A finished capture keeps its final cursor even if the host exits while a command
+or crash report is still pending.
 Disk logs carry timestamps and text, so `stream`
 may be absent. Check `missing`, `coverageUnknown`, and `truncated` before
 interpreting an empty or partial reply.
@@ -945,19 +956,24 @@ session.
   ambiguous or unverified app does not fall back to a process-name filter.
   A five-second watchdog rechecks PID-scoped bridges even while they remain
   alive. Identity changes, absence or inconclusive queries invalidate coverage
-  since the last verified checkpoint and close the old bridge. Reattachment
-  resolves the same bundle again; a companion must agree with its primary
-  console's verified PID. Absence waits and command log assertions require a
+  since the last verified checkpoint, including any intervening transport
+  reconnects, and close the old bridge. A pending identity check settles before
+  reattachment verifies the bundle again. Successful verification advances the
+  checkpoint. A companion must agree with its primary console's verified PID.
+  Absence waits and command log assertions require a
   fresh identity check before reporting completion, not an earlier watchdog
-  result. An unverified console waits for valid
-  PID evidence, then verifies and starts one companion; it never falls back to
-  a name-only companion. Stop and shutdown cancel and join these identity jobs.
-  `processName` alone retains name-scoped aggregation,
-  explicitly reported as not bundle-isolated.
+  result. An unverified console checks late PID evidence even with `dualChannel=false`.
+  With dual capture enabled, verification starts one PID-filtered companion.
+  Stop and shutdown cancel and join these identity jobs.
+  Without an explicit or configured `bundleId`, `processName` aggregates
+  same-name processes and the reply reports that scope.
 - Bare `terminate` refuses multiple primary app identities on the selected
-  device, including name-only captures whose bundle is unknown. Use an exact
-  `captureId` or `bundleId`; an unverified focused capture is never skipped
-  to terminate a different app.
+  device, including reconnecting and name-only captures. The selection is fixed
+  when the request arrives, before MCP queueing and device discovery. A hardware
+  UDID keeps the selection on the same phone across CoreDevice ID changes.
+  Use a verified live console's `captureId` to target that instance. If the console
+  relaunches the app while the request is pending, termination fails. After
+  `stop`, use `bundleId` to select the currently running instance.
 - In native pi/omp push modes, after 60s with no new lines the run says so once
   and keeps capturing. MCP users use `logs`/`wait` to inspect quiet captures.
 - In pi/omp, the footer shows build and launch progress. During a build it shows
@@ -1017,7 +1033,7 @@ xcodebug action=status
 xcodebug action=history limit=5
 xcodebug action=history captureId=<capture-id>
 xcodebug action=stop keepApp=true
-xcodebug action=terminate
+xcodebug action=terminate bundleId=com.example.myapp
 
 # force a rebuild even when the tree is unchanged
 xcodebug action=launch force=true
@@ -1120,7 +1136,10 @@ restart, attach instead:
 xcodebug action=syslog processName=MyApp
 ```
 
-This runs `idevicesyslog -p <ProcessName>` and leaves the app running. It needs
+An explicit `bundleId` takes precedence over the project's configured `bundleId`.
+With either source, `idevicesyslog -p <PID>` filters the verified instance.
+Without either, `idevicesyslog -p <ProcessName>` can include multiple apps
+with the same executable name. Both modes leave the app running. This needs
 `idevicesyslog` from libimobiledevice (`action=doctor` reports whether it is
 present). It reads the device log for that process. `print` output requires the
 console bridge; see the [capture sources](README.md#overview).

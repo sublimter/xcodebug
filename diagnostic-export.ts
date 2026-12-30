@@ -1,8 +1,9 @@
 import { constants, createReadStream, createWriteStream, read } from "node:fs";
-import { chmod, mkdtemp, mkdir, open, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, mkdir, open, realpath, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { withStorageLock } from "./build-cache.ts";
 import type { Capture, CaptureFileSnapshot } from "./capture.ts";
 import { runCommand } from "./exec.ts";
 import { runHistoryResult } from "./history.ts";
@@ -70,7 +71,24 @@ function missingRanges(coverage: RunCoverage): LineRange[] {
 export async function exportDiagnostics(logDir: string, captureId: string, includeLogs: boolean,
   signal?: AbortSignal, liveCaptures?: ReadonlyMap<string, Capture>) {
   signal?.throwIfAborted();
-  const root = resolve(logDir);
+  // Pin parent aliases before locking. The final directory is opened with O_NOFOLLOW by the lock.
+  const requested = resolve(logDir);
+  const original = await lstat(requested).catch(error => {
+    if (error.code === "ENOENT") throw new Error(`No run record for capture ${captureId}.`);
+    throw error;
+  });
+  const root = join(await realpath(dirname(requested)), basename(requested));
+  const checkRoot = async () => {
+    const current = await lstat(root);
+    if (current.dev !== original.dev || current.ino !== original.ino) throw new Error("Storage directory changed during export.");
+  };
+  return withStorageLock(root, signal, () => writeDiagnostics({ root, requested, checkRoot }, captureId, includeLogs, signal, liveCaptures));
+}
+
+async function writeDiagnostics(storage: { root: string; requested: string; checkRoot: () => Promise<void> },
+  captureId: string, includeLogs: boolean, signal?: AbortSignal, liveCaptures?: ReadonlyMap<string, Capture>) {
+  const { root, requested, checkRoot } = storage;
+  await checkRoot();
   const lookup = (id: string) => runHistoryResult(root, { captureId: id, limit: 1 }).runs[0];
   const selected = lookup(captureId);
   if (!selected) throw new Error(`No run record for capture ${captureId}.`);
@@ -88,6 +106,7 @@ export async function exportDiagnostics(logDir: string, captureId: string, inclu
   };
 
   const directory = await mkdtemp(join(root, "diagnostics-"));
+  await checkRoot();
   const staging = join(directory, "files");
   const artifactPath = join(directory, "diagnostics.tar.gz");
   const files = ["manifest.json"];
@@ -126,7 +145,8 @@ export async function exportDiagnostics(logDir: string, captureId: string, inclu
       }
       for (const [path, { kind, pinned, identity, coverage }] of sources) {
         signal?.throwIfAborted();
-        const source = resolve(path);
+        const recorded = resolve(path);
+        const source = dirname(recorded) === requested ? join(root, basename(recorded)) : recorded;
         if (dirname(source) !== root || !OWN_ARTIFACT.test(basename(source))) {
           omitted.push({ kind, reason: "outside the owned log directory" });
           continue;
@@ -136,6 +156,7 @@ export async function exportDiagnostics(logDir: string, captureId: string, inclu
         let copying = false;
         try {
           if (!pinned) handle = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          if (!pinned && !identity) await checkRoot();
           const info = await handle?.stat();
           const size = pinned?.size ?? info!.size;
           if (identity && info && (info.dev !== identity.dev || info.ino !== identity.ino)) {
@@ -195,14 +216,17 @@ export async function exportDiagnostics(logDir: string, captureId: string, inclu
         coverageGaps: coverage.coverageGaps,
         coverageUnknown: !coverage.coverageGaps || coverage.coverageGaps.length > 0 || run.state !== "ended" };
     });
+    await checkRoot();
     await writeFile(join(staging, "manifest.json"), JSON.stringify({ ...manifest, runs: archivedRuns, files, omitted }, null, 2), { mode: 0o600 });
     const result = await runCommand("tar", ["-czf", artifactPath, "-C", staging, ...files], { timeoutMs: 60_000, signal });
     signal?.throwIfAborted();
     if (result.code !== 0) throw new Error(`Could not create diagnostic archive (exit ${result.code}): ${result.stderr.trim()}`);
+    await checkRoot();
     await chmod(artifactPath, 0o600);
     await rm(staging, { recursive: true, force: true });
     return { artifactPath, files, omitted };
   } catch (error) {
+    await checkRoot();
     await rm(directory, { recursive: true, force: true });
     throw error;
   } finally {

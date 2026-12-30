@@ -16,11 +16,11 @@
  */
 import { constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rm, rmdir, stat, statfs, unlink, utimes } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { type as osType } from "node:os";
 import { runCommand, timestamp } from "./exec.ts";
-import { allocatedBytes, PRODUCT_DIRECTORY, pruneBuildCaches, referencedBuilds, storageBucket, storageBytes, withStorageLock } from "./build-cache.ts";
-import { pruneRunHistory, retainedRuns } from "./history.ts";
+import { allocatedBytes, PRODUCT_DIRECTORY, productLogName, pruneBuildCaches, referencedBuilds, storageBucket, storageBytes, withStorageLock } from "./build-cache.ts";
+import { isSettledRun, pruneRunHistory, retainedRuns } from "./history.ts";
 
 export interface ArchiveResult {
   ok: boolean;
@@ -301,21 +301,33 @@ export async function manageStorage(logDir: string, options: {
     swept = true;
     const logBase = (path: string) => basename(path).replace(/(\.log)\.\d+$/, "$1");
     const protectedProducts = new Set<string>(), protectedFiles = new Set<string>(), captureFiles = new Set<string>();
-    const protectBuild = (build: { appPath: string; logFile?: string }) => {
-      const product = resolve(dirname(build.appPath));
-      if (dirname(product) === root && PRODUCT_DIRECTORY.test(basename(product))) protectedProducts.add(product);
-      if (build.logFile && dirname(resolve(build.logFile)) === root) protectedFiles.add(basename(build.logFile));
-    };
     if (scope !== "cache") {
-      for (const build of await referencedBuilds(root)) protectBuild(build);
+      const logRoots = new Set([root, resolve(logDir)]);
+      const protectBuild = async (build: { source?: string; appPath: string; logFile?: string }) => {
+        const product = resolve(dirname(build.appPath));
+        const owned = build.source !== "prebuilt" && dirname(product) === root && PRODUCT_DIRECTORY.test(basename(product));
+        if (owned) protectedProducts.add(product);
+        if (!build.logFile) return;
+        const parent = dirname(build.logFile);
+        if (!logRoots.has(parent) && !productLogName(root, build)) {
+          if (!isAbsolute(build.logFile)) return;
+          // Logs without a matching product suffix still need proof that the alias points here.
+          const actual = await realpath(parent).catch(error => {
+            if (!["ENOENT", "ENOTDIR", "ELOOP"].includes(error.code)) throw error;
+          });
+          if (actual !== root) return;
+          logRoots.add(parent);
+        }
+        protectedFiles.add(basename(build.logFile));
+      };
+      for (const build of await referencedBuilds(root)) await protectBuild(build);
       for (const path of options.protectedLogs ?? []) captureFiles.add(logBase(path));
       for (const run of retainedRuns(root)) {
-        if (run.build && run.build.source !== "prebuilt") protectBuild(run.build);
-        if ((run.state !== "ended" && run.state !== "interrupted") || run.crashStatus === "pending" ||
-            (run.command !== undefined && run.command.endedAt === undefined)) {
+        const pending = !isSettledRun(run);
+        if (run.build && (run.build.source !== "prebuilt" || pending)) await protectBuild(run.build);
+        if (pending) {
           for (const path of [run.logFile, ...run.logFiles]) captureFiles.add(logBase(path));
           if (run.crashReport) protectedFiles.add(basename(run.crashReport));
-          if (run.build?.logFile && dirname(resolve(run.build.logFile)) === root) protectedFiles.add(basename(run.build.logFile));
         }
       }
       const entries = [];

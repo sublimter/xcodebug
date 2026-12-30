@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { manageStorage } from "../archive.ts";
 import { readBuildReceipt, storageBytes, withBuildCache, withStorageLock, writeBuildReceipt } from "../build-cache.ts";
 import { Capture } from "../capture.ts";
+import { exportDiagnostics } from "../diagnostic-export.ts";
 import xcodebug from "../index.ts";
 import { RunHistory, retainedRuns, runHistoryResult, savedBuildRuns } from "../history.ts";
 import { mockPlatform, platformPreload } from "./platform-host.mjs";
@@ -279,6 +280,134 @@ test("direct, cached and uncached retained-history builds preserve owned apps/lo
   assert.equal((await readBuildReceipt(root, "direct")).build.appPath, join(direct, "Probe.app"));
 });
 
+test("aliased build logs remain protected by receipts and uncached history across storage spellings", async t => {
+  const { root, temp } = await fixture(t);
+  const alias = join(temp, "alias");
+  await symlink(temp, alias);
+  const aliasRoot = join(alias, "storage");
+  const saved = await product(root, "abc023");
+  const directLog = await log(aliasRoot, "build-aliased.log");
+  const historyLog = await log(aliasRoot, "build-history.log");
+  const appPath = join(saved, "Probe.app");
+  await writeBuildReceipt(aliasRoot, "aliased", { fingerprint: "source", product: "signature", appPath, logFile: directLog }, "toolchain");
+  recordedCapture(aliasRoot, new RunHistory(30 * DAY), { state: "ended" }, { source: "built", appPath, logFile: historyLog });
+  const unrelated = await log(root, "build-unused.log");
+  for (const directory of [aliasRoot, root]) assert.equal((await manageStorage(directory)).logs.eligible, 1);
+  assert.equal((await manageStorage(root, { apply: true })).logs.removed, 1);
+  await missing(unrelated);
+  for (const path of [directLog, historyLog]) assert.match(await readFile(path, "utf8"), /evidence/);
+});
+
+for (const redirect of [false, true]) {
+  test(`stale absolute aliases preserve owned build logs, redirected=${redirect}`, async t => {
+    const { root, temp } = await fixture(t);
+    const alias = join(temp, "alias"), external = join(temp, "external");
+    await mkdir(external);
+    await symlink(root, alias);
+    const history = new RunHistory(30 * DAY);
+    const direct = "build-Probe-2026-11-01_12-30-00-000-abc031.log";
+    const saved = "build-Probe-2026-11-01_12-31-00-000-abc032.log";
+    await writeBuildReceipt(root, "direct", { appPath: join(await product(root, "abc031"), "Probe.app"),
+      fingerprint: "source", product: "signature", logFile: await log(alias, direct) }, "toolchain");
+    const run = recordedCapture(root, history, { state: "ended" }, { source: "built",
+      appPath: join(await product(root, "abc032"), "Probe.app"), logFile: await log(alias, saved) });
+    await rm(alias);
+    await writeFile(join(external, saved), "unrelated data");
+    if (redirect) await symlink(external, alias);
+    const unused = await log(root, "build-unrelated-abc033.log");
+    assert.equal((await manageStorage(root, { scope: "logs" })).logs.eligible, 1);
+    assert.equal((await manageStorage(root, { automatic: true, apply: true })).logs.removed, 1);
+    await missing(unused);
+    assert.equal(await readFile(join(root, direct), "utf8"), `evidence: ${direct}\n`);
+    await assertArchivedBuild(root, run.id, saved);
+    assert.equal(await readFile(join(external, saved), "utf8"), "unrelated data");
+  });
+}
+
+test("export pins the build log and destination before a parent alias switches", async t => {
+  const { root, temp } = await fixture(t);
+  const alias = join(temp, "agent"), other = join(temp, "other"), foreign = join(other, "storage");
+  await mkdir(foreign, { recursive: true, mode: 0o700 });
+  await symlink(temp, alias);
+  const viaAlias = join(alias, "storage");
+  const name = "build-Probe-2026-11-01_12-31-00-000-abc034.log";
+  const run = recordedCapture(root, new RunHistory(30 * DAY), { state: "ended" }, { source: "built",
+    appPath: join(await product(root, "abc034"), "Probe.app"), logFile: await log(viaAlias, name) });
+  await writeFile(join(foreign, name), "foreign evidence");
+  const makeTemp = fs.promises.mkdtemp;
+  mockFilesystem(t, "mkdtemp", async (prefix, ...args) => {
+    if (prefix.endsWith("/diagnostics-")) {
+      await rm(alias);
+      await symlink(other, alias);
+    }
+    return makeTemp(prefix, ...args);
+  });
+  const saved = runHistoryResult(viaAlias, { captureId: run.id }).runs[0];
+  const archive = await exportDiagnostics(viaAlias, run.id, true);
+  assert.equal(await realpath(viaAlias), foreign);
+  assert.equal(dirname(dirname(archive.artifactPath)), root);
+  assert.equal(saved.build.logFile, join(root, name));
+  const build = archive.files.find(file => file.startsWith("build-"));
+  assert.ok(build, JSON.stringify(archive.omitted));
+  assert.equal(execFileSync("tar", ["-xOf", archive.artifactPath, build], { encoding: "utf8" }), `evidence: ${name}\n`);
+  assert.deepEqual(await readdir(foreign), [name]);
+});
+
+test("export refuses a replaced storage directory before reading unindexed build evidence", async t => {
+  const { temp, root } = await fixture(t);
+  const name = "build-Probe-2026-11-01_12-31-00-000-abc035.log";
+  const run = recordedCapture(root, new RunHistory(30 * DAY), { state: "ended" }, { source: "built",
+    appPath: join(await product(root, "abc035"), "Probe.app"), logFile: await log(root, name) });
+  const open = fs.promises.open;
+  mockFilesystem(t, "open", async (path, ...args) => {
+    if (path === join(root, name)) {
+      await fs.promises.rename(root, join(temp, "original"));
+      await mkdir(root, { mode: 0o700 });
+      await writeFile(path, "foreign evidence");
+    }
+    return open(path, ...args);
+  });
+  await assert.rejects(exportDiagnostics(root, run.id, true), /Storage directory changed/);
+  assert.deepEqual(await readdir(root), [name]);
+  assert.equal(await readFile(join(root, name), "utf8"), "foreign evidence");
+});
+
+async function assertArchivedBuild(root, captureId, name) {
+  const expected = join(root, name);
+  assert.equal(runHistoryResult(root, { captureId }).runs[0].build.logFile, expected);
+  const archive = await exportDiagnostics(root, captureId, true);
+  const build = archive.files.find(file => file.startsWith("build-"));
+  assert.ok(build, JSON.stringify(archive.omitted));
+  const text = execFileSync("tar", ["-xOf", archive.artifactPath, build], { encoding: "utf8" });
+  assert.equal(text, `evidence: ${name}\n`);
+}
+
+test("legacy relative build logs survive cleanup from another cwd only for owned products", async t => {
+  const { root, temp } = await fixture(t);
+  const appPath = join(await product(root, "abc024"), "Probe.app");
+  const historyApp = join(await product(root, "abc025"), "Probe.app");
+  const direct = await log(root, "build-Probe-2026-11-01_12-30-00-000-abc024.log");
+  const saved = await log(root, "build-Probe-2026-11-01_12-31-00-000-abc025.log");
+  const unrelated = await log(root, "build-external-abc024.log");
+  const wrongProduct = await log(root, "build-Probe-2026-11-01_12-32-00-000-abc026.log");
+  const previousCwd = join(temp, "project");
+  await mkdir(previousCwd);
+  const outside = await log(temp, "build-Probe-2026-11-01_12-32-00-000-abc026.log");
+  await writeBuildReceipt(root, "legacy", { appPath, product: "signature", fingerprint: "source",
+    logFile: relative(previousCwd, direct) }, "toolchain");
+  const history = new RunHistory(30 * DAY);
+  const retained = recordedCapture(root, history, { state: "ended" }, { source: "built", appPath: historyApp, logFile: relative(previousCwd, saved) });
+  recordedCapture(root, history, { state: "ended" }, { source: "built", appPath: join(temp, "External.app"),
+    logFile: relative(previousCwd, unrelated) });
+  recordedCapture(root, history, { state: "ended" }, { source: "built", appPath, logFile: relative(previousCwd, outside) });
+  assert.equal((await manageStorage(root, { scope: "logs" })).logs.eligible, 2);
+  assert.equal((await manageStorage(root, { automatic: true, apply: true })).logs.removed, 2);
+  await missing(unrelated);
+  await missing(wrongProduct);
+  for (const path of [direct, saved, outside]) assert.match(await readFile(path, "utf8"), /evidence/);
+  await assertArchivedBuild(root, retained.id, relative(root, saved));
+});
+
 test("prebuilt and unowned history references leave outside data untouched without protecting unrelated storage", async t => {
   const { temp, root } = await fixture(t);
   const history = new RunHistory(30 * DAY);
@@ -445,6 +574,28 @@ test("persisted live captures, unfinished commands and late crash collection ret
   const settled = await manageStorage(root, { scope: "logs", apply: true });
   assert.equal(settled.logs.removed, protectedPaths.length);
   for (const path of protectedPaths) await missing(path);
+});
+
+test("dead hosts release abandoned command and pending crash evidence after retention", async t => {
+  const { root } = await fixture(t);
+  const history = new RunHistory(30 * DAY);
+  const command = { label: "node", sha256: "abandoned", startedAt: OLD };
+  const expired = [];
+  for (const patch of [{ state: "running", command }, { state: "ended", command }, { state: "ended", crashStatus: "pending" }]) {
+    const capture = recordedCapture(root, history, patch);
+    const record = join(root, "runs", `${capture.id}.json`);
+    const run = JSON.parse(await readFile(record, "utf8"));
+    await writeFile(record, JSON.stringify({ ...run, ownerPid: DEAD_PID, ownerStartTime: undefined }));
+    expired.push(record, join(root, "runs", `${capture.id}.evidence.json`), await log(root, relative(root, capture.logFile)));
+  }
+  for (const path of expired) await age(path);
+  const interrupted = runHistoryResult(root, {});
+  assert.equal(interrupted.runs.filter(run => run.state === "interrupted").length, 3);
+  assert.doesNotMatch(interrupted.text, /outcome pending/);
+  const preview = await manageStorage(root, { scope: "logs" });
+  assert.equal(preview.logs.eligible, expired.length);
+  assert.equal((await manageStorage(root, { scope: "logs", apply: true })).logs.removed, expired.length);
+  for (const path of expired) await missing(path);
 });
 
 test("malformed build references fail closed before deleting old products or logs", async t => {

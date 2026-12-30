@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -253,7 +253,7 @@ process.exit(65);`), { mode: 0o755 });
     { logDir: logs, cwd: root, timeoutMs: 5_000 },
   );
   assert.equal(result.ok, false);
-  assert.equal(dirname(result.logFile), logs);
+  assert.equal(dirname(result.logFile), await realpath(logs));
   assert.equal((await stat(outside)).mode & 0o777, 0o755);
   assert.equal((await stat(logs)).mode & 0o777, 0o700);
   assert.equal((await stat(result.logFile)).mode & 0o777, 0o600);

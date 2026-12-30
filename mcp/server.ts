@@ -4,8 +4,8 @@
  * Codex has no in-process extension API - tools reach it as MCP servers - so this
  * file is the adapter, not a second implementation: it loads index.ts with a stub
  * host, captures the tool the extension registers, and forwards calls to that
- * tool's execute. index.ts stays untouched, which is what keeps the pi path
- * behaving exactly as verified across pi, omp and omo.
+ * tool's execute. Termination uses the extension's selection logic at admission,
+ * before a scoped stop can overtake a queued request.
  *
  * Run it with bun. Node can load this file from a checkout, but not from
  * node_modules: it refuses to strip types there
@@ -23,7 +23,7 @@ import { realpath, stat } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { invalid, parseCommandText, validateParameters } from "../parameters.ts";
+import { invalid, parseCommandText, validateParameters, type ToolParams } from "../parameters.ts";
 import { asRecord, asString, runCommand, settlesWithin, withCommandSignal } from "../exec.ts";
 import { runtimeVersion } from "../version.ts";
 import { availabilityError, shellUnavailable } from "../platform.ts";
@@ -50,6 +50,7 @@ interface RegisteredTool {
   description: string;
   /** Typebox schema; JSON-serialized before it reaches the client. */
   parameters: unknown;
+  prepareTermination(params: ToolParams, signal: AbortSignal): void;
   execute(
     toolCallId: string,
     params: unknown,
@@ -665,6 +666,7 @@ input.on("line", (line) => {
           if (inflight.get(message.id) === controller) inflight.delete(message.id);
           return;
         }
+        if (checked.action === "terminate") tool.prepareTermination(checked, controller.signal);
       } catch (error) {
         reply(message.id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
         if (inflight.get(message.id) === controller) inflight.delete(message.id);

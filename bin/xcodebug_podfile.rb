@@ -2,6 +2,8 @@
 # Attach after its own executable has selected and loaded the gem (including Bundler).
 root = ENV['XCODEBUG_PODFILE_DIRECTORY']
 if root
+  # CocoaPods writes to a pipe. Flush progress before a slow dependency fetch.
+  $stdout.sync = true
   guard = Module.new do
     define_method(:podfile_path_in_dir) do |dir|
       chosen = super(dir)

@@ -23,7 +23,8 @@ export async function readHistoricalLogs(logDir: string, options: {
     throw new Error(`Unknown capture "${options.captureId}" in saved run history.`);
   }
   const evidence = run.evidence;
-  const recoverTail = evidence !== undefined && run.state !== "ended";
+  // A command or crash lookup can be interrupted after the capture sealed its cursor.
+  const recoverTail = evidence !== undefined && run.state !== "ended" && run.endedAt === undefined;
   const coverageGaps = evidence?.coverageGaps?.filter(gap => gap.resumesAfter === undefined || options.since < gap.resumesAfter);
   const coverageUnknown = coverageGaps === undefined || coverageGaps.length > 0 || run.state !== "ended";
   if (!evidence && options.since !== 0) {
@@ -73,7 +74,7 @@ export async function readHistoricalLogs(logDir: string, options: {
       mode: run.mode,
       logFile: run.logFile,
       retainedLogFiles: [...files.keys()],
-      search: read => searchSaved(files, run, read),
+      search: read => searchSaved(files, run, recoverTail, read),
     };
     const formatted = await formatLogLines(source, options);
     const note = !evidence
@@ -91,12 +92,11 @@ export async function readHistoricalLogs(logDir: string, options: {
   }
 }
 
-async function searchSaved(files: ReadonlyMap<string, SavedFile>, run: RunRecord, options: SearchOptions): Promise<EvidenceSearch> {
+async function searchSaved(files: ReadonlyMap<string, SavedFile>, run: RunRecord, recoverTail: boolean, options: SearchOptions): Promise<EvidenceSearch> {
   const { signal, grep } = options;
   signal?.throwIfAborted();
   const since = Math.max(0, options.since ?? 0);
   const limit = Math.trunc(Math.min(MAX_READ_LINES, Math.max(1, options.limit ?? 200)));
-  const recoverTail = run.evidence !== undefined && run.state !== "ended";
   const until = Math.min(options.until ?? Number.MAX_SAFE_INTEGER,
     recoverTail ? Number.MAX_SAFE_INTEGER : run.evidence?.cursor ?? Number.MAX_SAFE_INTEGER);
   if (since >= until && !recoverTail) return { lines: [], cursor: until, total: 0, evicted: 0, missing: 0 };

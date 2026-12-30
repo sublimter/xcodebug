@@ -121,6 +121,24 @@ test("history cleanup retains old active runs, unfinished commands and pending c
   assert.deepEqual(runHistoryResult(root, {}).runs.map(run => run.captureId), [active, driving, crashing].map(entry => entry.run.captureId));
 });
 
+test("abandoned work ages out on PID reuse but unverifiable owners and recent records stay protected", async t => {
+  const root = await fixture(t);
+  const command = { label: "node", sha256: "unknown-outcome", startedAt: OLD };
+  const reused = await saveRun(root, 1, { command, ownerStartTime: 1 });
+  const recent = await saveRun(root, 2, { command, ownerStartTime: 1 }, NOW);
+  const uncertain = await saveRun(root, 3, { command, ownerPid: 2147483647 });
+  const kill = process.kill;
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid === uncertain.run.ownerPid && signal === 0) throw Object.assign(new Error("no access"), { code: "EPERM" });
+    return kill.call(process, pid, signal);
+  });
+  assert.equal(pruneRunHistory(root, AGE, { apply: false }).eligible, 1);
+  assert.equal(pruneRunHistory(root, AGE).removed, 1);
+  await missing(reused.path);
+  assert.equal(runHistoryResult(root, { captureId: recent.run.captureId }).runs[0].state, "interrupted");
+  assert.equal(runHistoryResult(root, { captureId: uncertain.run.captureId }).runs[0].state, "ended");
+});
+
 test("history cleanup preserves changed record and orphan sidecar inodes", async t => {
   const root = await fixture(t);
   const entry = await saveRun(root, 0);

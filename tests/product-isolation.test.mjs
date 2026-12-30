@@ -185,7 +185,7 @@ else if (args.includes('install')) {
       child.once("close", code => resolve({ code, stdout, stderr }));
     });
     children.push({ child, done });
-    return { child, done };
+    return { child, done, progress: () => stderr };
   };
   const cli = () => startCli().done;
   const logs = join(agent, "logs", "xcodebug");
@@ -245,6 +245,34 @@ test("same-target builds serialize their shared cache and retain separate apps a
   assert.equal(await readFile(join(s.shared, "Probe"), "utf8"), "SHARED_BUILD");
 });
 
+test("bare CLI reports a pending pod fetch before exit and Ctrl-C cancels it without building", { timeout: 20_000 }, async t => {
+  const s = await fixture(t);
+  await mkdir(join(s.repo, "Pods"));
+  for (const file of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, file), "synced\n");
+  await writeFile(join(s.repo, "Probe.podspec"), 's.source_files = ["*.swift"]\n');
+  await writeFile(join(s.root, "bin", "pod"), `#!/usr/bin/env ruby
+puts "Resolving dependencies"
+print "Fetching podspecs"
+puts " from registry"
+sleep 60
+`, { mode: 0o755 });
+  const { child, done, progress } = s.startCli();
+  const deadline = Date.now() + 8_000;
+  while (!progress().includes("Fetching podspecs from registry")) {
+    assert.ok(child.exitCode === null && Date.now() < deadline, progress());
+    await delay(20);
+  }
+  assert.match(progress(), /pod install \(no recorded Pods installation\)/);
+  assert.match(progress(), /xcodebug \[\d+s\] pod install · Fetching podspecs from registry/);
+  assert.equal(child.kill("SIGINT"), true);
+  const result = await done;
+  assert.equal(result.code, 130, result.stderr);
+  assert.doesNotMatch(result.stdout, /build succeeded|installed/);
+  for (const file of ["settings-entries.jsonl", "install-path"]) await assert.rejects(access(join(s.root, file)), { code: "ENOENT" });
+  const log = (await readdir(s.logs)).find(file => file.startsWith("pod-install-"));
+  assert.match(await readFile(join(s.logs, log), "utf8"), /Fetching podspecs from registry/);
+});
+
 test("separate processes coordinate one Pods workspace and notice clean committed source changes", { timeout: 20_000 }, async t => {
   const s = await fixture(t);
   await mkdir(join(s.repo, "Pods"));
@@ -275,10 +303,13 @@ fs.appendFileSync(path.join(root, 'pod-installs'), JSON.stringify(sources) + '\\
   }
   const cliBuild = await first;
   assert.equal(cliBuild.code, 0, cliBuild.stderr);
+  assert.match(cliBuild.stderr, /pod install \(no recorded Pods installation\)[\s\S]*verifying the Pods installation[\s\S]*building Probe[\s\S]*installing on Fixture/);
+  assert.doesNotMatch(cliBuild.stdout, /xcodebug \[\d+s\]/);
   const agentBuild = await second;
   assert.equal(agentBuild.isError, false, agentBuild.content[0].text);
   const third = await s.cli();
   assert.equal(third.code, 0, third.stderr);
+  assert.doesNotMatch(third.stderr, /pod install/);
   const installs = (await present(join(s.root, "pod-installs"))).trim().split("\n").map(JSON.parse);
   assert.deepEqual(installs, [["Source.swift"], ["New.swift", "Source.swift"]]);
 });

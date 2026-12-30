@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseArgs } from "node:util";
+import { parseArgs, stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import xcodebug from "./index.ts";
 import { asRecord, asString, combineSignals } from "./exec.ts";
@@ -39,7 +39,7 @@ async function main(signal: AbortSignal): Promise<number> {
     registerCommand() {},
     on() { return () => {}; },
   };
-  xcodebug(host as ExtensionAPI);
+  xcodebug(host as ExtensionAPI, { onProgress: progress });
   const runTool = execute;
   if (!runTool) throw new Error("xcodebug did not register its tool.");
 
@@ -56,8 +56,10 @@ async function main(signal: AbortSignal): Promise<number> {
     (result.isError ? console.error : console.log)(text);
     return result.isError ? 1 : 0;
   }
-  console.log("xcodebug: checking inputs and saved product for a physical iOS device…");
-  const build = await runTool("cli-build", { action: "build", ...selection }, signal, undefined, ctx);
+  const build = await runTool("cli-build", { action: "build", ...selection }, signal, update => {
+    const first = update.content[0];
+    if (first?.type === "text") progress(first.text);
+  }, ctx);
   signal.throwIfAborted();
   const buildOutput = build.content.flatMap(item => item.type === "text" ? [item.text] : []).join("\n");
   if (build.isError) {
@@ -72,6 +74,7 @@ async function main(signal: AbortSignal): Promise<number> {
 
   // Use the build's CoreDevice ID directly. A friendly-name lookup could select
   // a different phone if devices are unplugged during the build.
+  progress(`installing on ${asString(target.device) ?? deviceId}`);
   const install = await installApp({ id: deviceId }, appPath, { timeoutMs: 180_000, signal });
   signal.throwIfAborted();
   const installOutput = [install.message, `device: ${asString(target.device) ?? deviceId}`].join("\n");
@@ -87,6 +90,24 @@ async function main(signal: AbortSignal): Promise<number> {
 }
 
 const cancellation = new AbortController();
+const started = Date.now();
+let latest = "", reported = "", lastReport = 0;
+function report(): void {
+  if (!latest || cancellation.signal.aborted) return;
+  lastReport = Date.now();
+  reported = latest;
+  console.error(`xcodebug [${Math.floor((lastReport - started) / 1000)}s] ${reported}`);
+}
+function progress(text: string): void {
+  latest = stripVTControlCharacters(text).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").slice(0, 200);
+  // Show phase changes immediately. Coalesce rapid task and dependency updates.
+  if (latest.split(" · ", 1)[0] !== reported.split(" · ", 1)[0]) report();
+}
+const heartbeat = setInterval(() => {
+  if (Date.now() - lastReport >= (latest === reported ? 10_000 : 1_000)) report();
+}, 1_000);
+heartbeat.unref();
+
 let cancelledExitCode = 0;
 const cancel = (code: number): void => {
   cancelledExitCode ||= code;
@@ -102,6 +123,7 @@ try {
   console.error(`xcodebug: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = cancelledExitCode || 1;
 } finally {
+  clearInterval(heartbeat);
   process.off("SIGINT", interrupt);
   process.off("SIGTERM", terminate);
 }

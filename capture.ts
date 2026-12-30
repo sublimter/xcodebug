@@ -183,7 +183,7 @@ export class Capture {
   readonly udid?: string;
   readonly bundleId: string;
   readonly processName?: string;
-  readonly installedAppPath?: string;
+  installedAppPath?: string;
   /** App PID verified against this console bridge's evidence. */
   appPid?: number;
   readonly startedAt = Date.now();
@@ -456,15 +456,18 @@ export class Capture {
 
   /** Identity uncertainty invalidates evidence since the last verified checkpoint. */
   interruptCoverage(at = Date.now(), after = this.cursor): void {
-    const gap = this.bridgeGaps.at(-1);
-    if (gap && gap.resumedAt === undefined) {
-      this.bridgeGaps = [...this.bridgeGaps.slice(0, -1),
-        { ...gap, after: Math.min(gap.after, after), startedAt: Math.min(gap.startedAt, at) }];
-    } else {
-      this.bridgeGaps = [...this.bridgeGaps.slice(-63), {
-        after: Math.max(after, gap?.resumesAfter ?? after), startedAt: Math.max(at, gap?.resumedAt ?? at),
-      }];
+    // A transport reconnect inside the uncertain interval did not verify the app's identity.
+    let keep = this.bridgeGaps.length;
+    while (keep > 0) {
+      const gap = this.bridgeGaps[keep - 1];
+      if (gap.resumesAfter !== undefined && gap.resumesAfter <= after) break;
+      after = Math.min(gap.after, after);
+      at = Math.min(gap.startedAt, at);
+      keep--;
     }
+    const retained = this.bridgeGaps.slice(Math.max(0, keep - 63), keep);
+    retained.push({ after, startedAt: Math.max(at, retained.at(-1)?.resumedAt ?? at) });
+    this.bridgeGaps = retained;
     this.changedSegments();
   }
 

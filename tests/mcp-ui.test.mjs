@@ -50,15 +50,17 @@ case " $* " in
       fi
     }
     trap '/bin/rm -f "${root}/console-app-pid"; write_launch_result; exit 0' TERM
-    printf '%s\\n' 'Launched application with test.probe bundle identifier.' 'Waiting for the application to terminate…'
-    while [ ! -f '${root}/emit-app-log' ]; do
-      if [ -f '${root}/drop-console' ]; then
-        /bin/rm '${root}/drop-console'
-        write_launch_result
-        exit 0
-      fi
-      /bin/sleep 0.05
-    done
+    if [ -f '${root}/quiet-console' ]; then
+      printf '%s\\n' 'Launched application with test.probe bundle identifier.' 'Waiting for the application to terminate…'
+      while [ -f '${root}/quiet-console' ]; do
+        if [ -f '${root}/drop-console' ]; then
+          /bin/rm '${root}/drop-console'
+          write_launch_result
+          exit 0
+        fi
+        /bin/sleep 0.05
+      done
+    fi
     printf '2026-12-09 19:01:53.159708+0800 Probe[%s:1] [xcodebug] App log from fixture\\n' "$app_pid" >&2
     exec /bin/sleep 120 ;;
 esac
@@ -90,11 +92,12 @@ exit 65
   await writeFile(join(bin, "idevicesyslog"), `#!/bin/sh
 if [ "$1" = "--version" ]; then echo 'idevicesyslog fake'; exit 0; fi
 if [ "$4" = QuietProbe ]; then
-  touch '${root}/quiet-syslog-started'
   if [ ! -f '${root}/drop-syslog' ]; then
+    touch '${root}/quiet-syslog-started'
     while [ ! -f '${root}/drop-syslog' ]; do /bin/sleep 0.05; done
     exit 0
   fi
+  touch '${root}/quiet-syslog-started'
   exec /bin/sleep 120
 fi
 n=0
@@ -393,6 +396,8 @@ done
     }
   });
   await t.test("Claude waits for App logs across bridge reconnects and clears on stop", async () => {
+    const quietConsole = join(root, "quiet-console");
+    await writeFile(quietConsole, "");
     try {
       // The prebuilt fixture has no Info.plist; provide its executable explicitly.
       const launched = await action({ action: "launch", device: "test-device", appPath: "/test/Probe.app",
@@ -419,11 +424,12 @@ done
         assert.match(reconnected.live.status, /capturing/);
         assert.equal(reconnected.live.rows, undefined, `${mode} diagnostics opened the App log band`);
       }
-      await writeFile(join(root, "emit-app-log"), "");
+      await rm(quietConsole);
       const logging = await waitForSnapshot(value => value.live.rows?.some(row => row.includes("[xcodebug] App log from fixture")));
       assert.doesNotMatch(logging.live.rows.join("\n"), /Launched application|Waiting for the application|bridge reattached/);
     } finally {
       await action({ action: "stop" });
+      await Promise.all([quietConsole, join(root, "drop-syslog"), join(root, "drop-console")].map(path => rm(path, { force: true })));
     }
     assert.deepEqual((await snapshot()).live, {});
   });
@@ -720,6 +726,7 @@ const stopFixture = async (t, hold) => {
 case " $* " in
   *" list devices "*) printf '%s\\n' '${JSON.stringify({ result: { devices: [device] } })}' ;;
   *" device install app "*) exit 0 ;;
+  *" device process terminate "*) echo "$*" >> '${root}/terminate-calls' ;;
   *" device info apps "*) printf '%s\\n' '{"result":{"apps":[{"bundleIdentifier":"test.probe","url":"file:///Probe.app/"}]}}' ;;
   *" device info processes "*)
     if [ -f '${root}/app-running' ]; then printf '%s\\n' '{"result":{"runningProcesses":[{"executable":"/Probe.app/Probe","processIdentifier":1234}]}}'
@@ -957,6 +964,30 @@ test("invalid stop arguments have no cancellation side effects", { timeout: 30_0
   assert.ok(!following.isError, following.content[0].text);
   assert.match(following.content[0].text, /queued-completed/);
   await fixturePid(root, "queued");
+});
+
+test("MCP pins termination before cwd preparation and queueing behind another request", async t => {
+  const { root, request, action } = await stopFixture(t, "preparation");
+  const app = await action({ action: "launch", build: false, appPath: join(root, "Probe.app"),
+    device: "test-device", bundleId: "test.probe", processName: "Probe", dualChannel: false });
+  assert.equal(app.details.capture.appPid, 1234);
+  const other = await action({ action: "syslog", device: "test-device", processName: "Other" });
+  const preparing = action({ action: "terminate", cwd: join(root, "held-project") });
+  await fixturePid(root, "io");
+  const queued = request("tools/call", { name: "xcodebug_command", arguments: { args: "terminate", cwd: root } });
+  await request("tools/call", { name: "xcodebug_ui", arguments: {} });
+  const stopped = await action({ action: "stop", captureId: other.details.capture.id });
+  await writeFile(join(root, "release-io"), "");
+  assert.ok(!stopped.isError, stopped.content[0].text);
+  for (const result of await Promise.all([preparing, queued])) {
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /selection changed/i);
+  }
+  await assert.rejects(access(join(root, "terminate-calls")), { code: "ENOENT" });
+  const explicit = await action({ action: "terminate", captureId: app.details.capture.id });
+  assert.equal(explicit.details.pid, 1234);
+  assert.match(await readFile(join(root, "terminate-calls"), "utf8"), /1234/);
+  await action({ action: "stop" });
 });
 
 test("scoped capture stop does not cancel unrelated execution or queued work", { timeout: 30_000 }, async t => {

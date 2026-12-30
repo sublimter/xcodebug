@@ -2,13 +2,22 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { link, lstat, lutimes, mkdtemp, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir, type as osType } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { asRecord, asString, prepareLogDirectory, runCommand, withCommandLock } from "./exec.ts";
 
 const CACHE_BUDGET = 20 * 1024 ** 3;
 export const STORAGE_DAY = 86_400_000;
 export const PRODUCT_DIRECTORY = /^\.xcodebug-products-[a-zA-Z0-9]{6}$/;
+
+/** A legacy cwd or parent alias can disappear. The saved App and build log share a unique directory suffix. */
+export function productLogName(root: string, build: { source?: string; appPath: string; logFile?: string }): string | undefined {
+  if (!build.logFile || build.source === "prebuilt" || !isAbsolute(build.appPath) || !build.appPath.endsWith(".app")) return;
+  const product = dirname(build.appPath);
+  if (dirname(product) !== root || !PRODUCT_DIRECTORY.test(basename(product))) return;
+  const name = basename(build.logFile);
+  if (name.startsWith("build-") && name.endsWith(`-${product.slice(-6)}.log`)) return name;
+}
 
 export const allocatedBytes = (info: Stats): number => Number.isSafeInteger(info.blocks) && info.blocks >= 0
   ? info.blocks * 512 : info.size;

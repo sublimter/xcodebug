@@ -513,10 +513,12 @@ test("archive keeps build evidence when a capture source has a read error", { ti
   c.stop(false);
   assert.equal(await c.waitForExit(5_000), true);
   history.stop(c, "capture stopped");
+  const source = await stat(c.logFile);
   const openFile = fs.promises.open;
   t.mock.method(fs.promises, "open", async (path, ...args) => {
     const handle = await openFile(path, ...args);
-    if (String(path) === c.logFile) {
+    const info = await handle.stat();
+    if (info.dev === source.dev && info.ino === source.ino) {
       handle.createReadStream = () => {
         const reader = new PassThrough();
         setImmediate(() => reader.destroy(Object.assign(new Error("read failed"), { code: "EIO" })));

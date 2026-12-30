@@ -165,6 +165,29 @@ test("ended runs keep their saved cursor even if bytes are later appended to the
   assert.doesNotMatch(found.text, /outside the ended capture/);
 });
 
+for (const work of ["command", "crash"]) {
+  test(`an interrupted ${work} cannot extend a finished capture's saved cursor`, async t => {
+    const { dir, captureId, logFile } = await savedRun(t, { ended: true });
+    const record = join(dir, "runs", `${captureId}.json`);
+    const run = JSON.parse(await readFile(record, "utf8"));
+    if (work === "command") run.command = { label: "node", sha256: "unfinished", startedAt: run.startedAt };
+    else run.crashStatus = "pending";
+    await writeFile(record, JSON.stringify(run));
+    await appendFile(logFile, `${new Date().toISOString()} FATAL outside the ended capture\n`);
+    for (const since of [0, 2]) {
+      const found = await readHistoricalLogs(dir, { captureId, since, limit: 10, grep: "FATAL" });
+      assert.equal(found.run.state, "interrupted");
+      assert.ok(Number.isFinite(found.run.endedAt));
+      assert.equal(found.run.endedAt, run.endedAt);
+      if (work === "command") assert.deepEqual(found.run.command, run.command);
+      else assert.equal(found.run.crashStatus, "cancelled");
+      assert.equal(found.cursor, 2);
+      assert.equal(found.total, since === 0 ? 1 : 0);
+      assert.doesNotMatch(found.text, /outside the ended capture/);
+    }
+  });
+}
+
 test("a replacement log cannot supply a recovered tail under the original file identity", async t => {
   const { dir, captureId, logFile } = await savedRun(t);
   const original = await readFile(logFile, "utf8");

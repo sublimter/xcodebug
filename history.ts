@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
   renameSync, unlinkSync, writeFileSync, type Stats,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
-import { allocatedBytes, storageBucket, type StorageBucket } from "./build-cache.ts";
+import { allocatedBytes, productLogName, storageBucket, type StorageBucket } from "./build-cache.ts";
 import type { Capture, CaptureGap, LogSegment } from "./capture.ts";
 
 const MAX_ENDED_RUNS = 100;
@@ -79,11 +79,15 @@ function runDirectory(logDir: string, create = false): string | undefined {
   if (!info.isDirectory() || !privateToUser(info)) throw new Error(`Run history requires a private directory owned by the current user: ${path}`);
   return path;
 }
+let selfStartTime: number | undefined;
 function processStartTime(pid: number): number | undefined {
+  if (pid === process.pid && selfStartTime !== undefined) return selfStartTime;
   const result = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 2_000 });
   if (result.status !== 0) return undefined;
   const value = Date.parse(result.stdout.trim());
-  return Number.isFinite(value) ? value : undefined;
+  if (!Number.isFinite(value)) return undefined;
+  if (pid === process.pid) selfStartTime = value;
+  return value;
 }
 
 function syncDirectory(path: string): void {
@@ -173,21 +177,27 @@ function savedEvidence(dir: string, id: string, updatedAt: number): RunRecord["e
   }
 }
 
+export function isSettledRun(run: RunRecord): boolean {
+  return run.state === "interrupted" || (run.state === "ended" && run.crashStatus !== "pending" &&
+    (run.command === undefined || run.command.endedAt !== undefined));
+}
+
 function observedState(run: RunRecord): RunRecord {
-  if (run.state !== "ended" && run.ownerPid !== process.pid) {
-    const currentStart = run.ownerStartTime === undefined ? undefined : processStartTime(run.ownerPid);
+  if (isSettledRun(run)) return run;
+  let reason: string | undefined;
+  if (run.ownerPid !== process.pid) {
     try { process.kill(run.ownerPid, 0); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
-        return { ...run, state: "interrupted", running: false, endReason: run.endReason ?? "server exited before recording capture end",
-          crashStatus: run.crashStatus === "pending" ? "cancelled" : run.crashStatus };
-      }
-    }
-    if (run.ownerStartTime !== undefined && currentStart !== undefined && currentStart !== run.ownerStartTime) {
-      return { ...run, state: "interrupted", running: false, endReason: run.endReason ?? "server process was replaced",
-        crashStatus: run.crashStatus === "pending" ? "cancelled" : run.crashStatus };
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") return run;
+      reason = "server exited before recording capture end";
     }
   }
-  return run;
+  if (!reason && run.ownerStartTime !== undefined) {
+    const currentStart = processStartTime(run.ownerPid);
+    if (currentStart !== undefined && currentStart !== run.ownerStartTime) reason = "server process was replaced";
+  }
+  if (!reason) return run;
+  return { ...run, state: "interrupted", running: false, endReason: run.endReason ?? reason,
+    crashStatus: run.crashStatus === "pending" ? "cancelled" : run.crashStatus };
 }
 
 function newestFirst(a: RunRecord, b: RunRecord): number {
@@ -231,9 +241,7 @@ function planRunHistory(logDir: string, maxAgeMs: number, bucket: StorageBucket,
   let ended = 0;
   for (const { run, info, path } of availableRuns(dir, undefined, true)) {
     signal?.throwIfAborted();
-    const settled = (run.state === "ended" || run.state === "interrupted") && run.crashStatus !== "pending" &&
-      (run.command === undefined || run.command.endedAt !== undefined);
-    const remove = settled && (ended++ >= MAX_ENDED_RUNS || info.mtimeMs < cutoff);
+    const remove = isSettledRun(run) && (ended++ >= MAX_ENDED_RUNS || info.mtimeMs < cutoff);
     files.push({ path, info, remove });
     if (remove) removed.add(path);
   }
@@ -314,13 +322,20 @@ export function runHistoryResult(logDir: string, query: HistoryQuery): { text: s
     (query.bundleId === undefined || run.bundleId === query.bundleId) &&
     (!device || [run.device, run.deviceId, run.udid].some(value => value?.toLowerCase() === device)),
   ).slice(0, Math.min(limit, MAX_ENDED_RUNS));
+  let canonicalRoot: string | undefined;
+  for (const { build } of runs) {
+    if (!build?.logFile) continue;
+    const name = productLogName(canonicalRoot ??= realpathSync(logDir), build);
+    if (name) build.logFile = resolve(canonicalRoot, name);
+  }
   const text = runs.map(run => [
     `${run.captureId} [${run.role}, ${run.state}] ${run.bundleId} on ${run.device} · ${new Date(run.startedAt).toISOString()}`,
     run.role === "companion" ? `primary ${run.primaryCaptureId}` : run.companionCaptureId && `companion ${run.companionCaptureId}`,
     run.build && `${run.build.source} ${run.build.scheme ?? run.build.appPath}${run.build.configuration ? ` (${run.build.configuration})` : ""}`,
     run.gitHead && `HEAD ${run.gitHead}`, run.fingerprint && `fingerprint ${run.fingerprint}`,
     run.build?.logFile && `build log ${run.build.logFile}`,
-    run.command && `command ${run.command.label} [sha256 ${run.command.sha256}] ${run.command.exitCode === undefined ? "outcome pending" : `exit ${run.command.exitCode}`}${run.command.timedOut ? " (timed out)" : run.command.cancelled ? " (cancelled)" : ""}`,
+    run.command && `command ${run.command.label} [sha256 ${run.command.sha256}] ${run.command.exitCode !== undefined
+      ? `exit ${run.command.exitCode}` : run.state === "interrupted" ? "outcome unknown (interrupted)" : "outcome pending"}${run.command.timedOut ? " (timed out)" : run.command.cancelled ? " (cancelled)" : ""}`,
     run.endReason, run.terminationReason, run.crashReport && `crash report ${run.crashReport}`,
     `logs ${(run.logFiles.length ? run.logFiles : [run.logFile]).join(", ")}`,
     run.evidence && `saved cursor ${run.evidence.cursor}`,

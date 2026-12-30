@@ -13,7 +13,7 @@ ships with:
 |---|---|
 | `print` / `NSLog` / `os_log` | `xcrun devicectl device process launch --console` |
 | os_log in the console | `OS_ACTIVITY_DT_MODE=YES` on that launch |
-| an app you don't want to restart | `idevicesyslog -p <ProcessName>` (optional) |
+| an app you don't want to restart | `idevicesyslog -p <PID>` for an explicit or configured `bundleId`, otherwise `-p <ProcessName>` (optional) |
 | build + install | `xcodebuild` + `xcrun devicectl device install app` |
 
 `devicectl --console` needs the app to be launched *by* it, so `launch` restarts

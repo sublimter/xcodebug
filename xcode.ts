@@ -157,13 +157,15 @@ async function canonicalBuildPath(path: string): Promise<string> {
   }
 }
 
-export async function buildCacheDirectory(target: BuildTarget, device: DeviceInfo, cwd: string, logDir: string): Promise<string> {
-  const logRoot = await canonicalBuildPath(logDir);
+export async function buildDirectories(target: BuildTarget, device: DeviceInfo, cwd: string, logDir: string) {
+  // Keep the last component intact for the directory's no-follow check, even on the first build.
+  const path = resolve(logDir);
+  const logRoot = join(await canonicalBuildPath(dirname(path)), basename(path));
   const key = createHash("sha256").update(JSON.stringify([
     "isolated-derived-data-v1", targetFlags(target), await realpath(cwd), device.udid ?? device.id,
     ...(target.derivedDataPath ? [logRoot] : []),
   ])).digest("hex");
-  return join(logRoot, ".xcodebug-build-cache", key);
+  return { logRoot, cache: join(logRoot, ".xcodebug-build-cache", key) };
 }
 
 export async function buildForDevice(
@@ -185,13 +187,12 @@ export async function buildForDevice(
   const started = Date.now();
   const reportProgress = (text: string) => options.onProgress?.(`scheme ${target.scheme} · ${text}`);
   reportProgress("build · preparing");
-  await prepareLogDirectory(options.logDir);
+  const { logRoot, cache } = await buildDirectories(target, device, options.cwd, options.logDir);
+  await prepareLogDirectory(logRoot);
 
   options.signal?.throwIfAborted();
-  const directory = await mkdtemp(join(await realpath(options.logDir), ".xcodebug-products-"));
-  const logFile = join(options.logDir, `build-${target.scheme.replace(/[\\/]/g, "_")}-${timestamp()}-${basename(directory).slice(-6)}.log`);
-  const logRoot = dirname(directory);
-  const cache = await buildCacheDirectory(target, device, options.cwd, logRoot);
+  const directory = await mkdtemp(join(logRoot, ".xcodebug-products-"));
+  const logFile = join(logRoot, `build-${target.scheme.replace(/[\\/]/g, "_")}-${timestamp()}-${basename(directory).slice(-6)}.log`);
   const key = basename(cache);
   let saved = false;
   let outcome: BuildOutcome | undefined;

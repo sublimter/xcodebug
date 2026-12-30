@@ -8,7 +8,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 // `import type` is erased at compile time, so this specifier never reaches the
@@ -27,9 +27,9 @@ import { commandIdentity, RunHistory, runHistoryResult, savedBuildRuns, type Run
 import { readHistoricalLogs } from "./historical-logs.ts";
 import { describeDevices, diagnoseDevices, installedAppPath, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
 import { asRecord, asString, combineSignals, lastLines, prepareLogDirectory, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
-import { buildCacheDirectory, buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
+import { buildDirectories, buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
 import { checkPodLockSync, describeChanges, detectChanges, directorySignature, hashString, runPodInstall, type ChangeReport } from "./changes.ts";
-import { readBuildReceipt, retainBuildReceipt, writeBuildReceipt, withStorageLock, withPodWorkspace, type CachedBuild, type PodWorkspace } from "./build-cache.ts";
+import { PRODUCT_DIRECTORY, productLogName, readBuildReceipt, retainBuildReceipt, writeBuildReceipt, withStorageLock, withPodWorkspace, type CachedBuild, type PodWorkspace } from "./build-cache.ts";
 import { clearArchives, describeStorage, manageStorage, STORAGE_RETENTION } from "./archive.ts";
 import { exportDiagnostics } from "./diagnostic-export.ts";
 import { detectContainer, projectBuildArgs, readConfigDetails, selectContainer, withContainer, type ProjectConfig } from "./project.ts";
@@ -181,7 +181,7 @@ function resolveProjectRoot(pi: ExtensionAPI, ctx?: ExtensionContext): string {
 }
 
 function logDir(ctx: ExtensionContext): string {
-  return join(resolveAgentDir(ctx), "logs", "xcodebug");
+  return resolve(resolveAgentDir(ctx), "logs", "xcodebug");
 }
 
 /** Where pulled device archives live. Shared by the puller and the cleaner. */
@@ -306,8 +306,22 @@ type ResultPhase = "diagnose" | "device" | "project" | "changes" | "podInstall" 
 type ActionTarget = Pick<Partial<BuildTarget>, "workspace" | "project" | "scheme" | "configuration"> & {
   device?: string; deviceId?: string; udid?: string; bundleId?: string; appPath?: string; captureId?: string; processName?: string;
 };
+function captureInstance(capture: Capture) {
+  const { pid, appPid, relaunches, launchResult } = capture;
+  return { capture, pid, appPid, relaunches, launchResult };
+}
+
+type CaptureInstance = ReturnType<typeof captureInstance>;
+function sameInstance(before: CaptureInstance, capture: Capture): boolean {
+  return before.capture === capture && before.pid === capture.pid && before.appPid === capture.appPid &&
+    before.relaunches === capture.relaunches && before.launchResult === capture.launchResult;
+}
+
 type ActionContext = { phase?: ResultPhase; target: ActionTarget; restart?: LaunchRecipe; device?: DeviceInfo;
-  launchResult?: Capture["launchResult"] };
+  launchResult?: Capture["launchResult"];
+  explicitTermination?: CaptureInstance;
+  implicitTermination?: { focus?: Capture; candidates: CaptureInstance[] };
+};
 
 function phaseForAction(action: ToolParams["action"]): ResultPhase {
   if (action === "devices") return "device";
@@ -377,8 +391,9 @@ export interface LiveDisplay {
   rows?: string[];
 }
 
-export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
+export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }: {
   onLiveDisplay?: (display: LiveDisplay) => void;
+  onProgress?: (text: string) => void;
 } = {}): void {
   const hostNotice = platformNotice();
   let platformNotified = false;
@@ -405,8 +420,16 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
   const ownedCaptures = new Set<Capture>();
   // A spawned console bridge can emit output before devicectl confirms launch.
   const startingConsoles = new WeakSet<Capture>();
+  const startingCompanions = new WeakSet<Capture>();
   const captureStarts = new Map<Promise<void>, Capture>();
-  const captureChecks = new Map<Promise<unknown>, Capture>();
+  const captureChecks = new Map<Promise<void>, Capture>();
+  // Stop waits for settlement even when the requesting operation gets a probe error.
+  const trackCaptureCheck = <T,>(capture: Capture, query: Promise<T>): Promise<T> => {
+    const finish = () => { captureChecks.delete(settled); };
+    const settled = query.then(finish, finish);
+    captureChecks.set(settled, capture);
+    return query;
+  };
   const syslogChecks = new WeakMap<Capture, (signal?: AbortSignal) => Promise<boolean>>();
   const verifyCaptureIdentity = async (capture: Capture, signal?: AbortSignal): Promise<boolean> => {
     const verify = syslogChecks.get(capture);
@@ -625,6 +648,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
    * and matches where the capture status appears a moment later.
    */
   const setRunPhase = (label: string): void => {
+    onProgress?.(label);
     const startedAt = state.runPhase?.startedAt ?? Date.now();
     state.runPhase = { label, startedAt };
     startStatusTicker();
@@ -675,6 +699,28 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
   const isCompanion = (capture: Capture): boolean =>
     [...state.companions.values()].includes(capture.id);
 
+  // Include reconnecting primaries. A scoped stop can change the selection during device discovery.
+  const terminationCandidates = () => [...state.captures.values()].filter(capture =>
+    !capture.stoppedByUser && !isCompanion(capture));
+
+  const terminationContext = (params: ToolParams): ActionContext => {
+    const execution: ActionContext = { target: {} };
+    if (params.captureId !== undefined) {
+      const capture = state.captures.get(params.captureId);
+      if (capture) execution.explicitTermination = captureInstance(capture);
+    } else if (params.bundleId === undefined && params.processName === undefined) {
+      execution.implicitTermination = { focus: state.focusedCapture, candidates: terminationCandidates().map(captureInstance) };
+    }
+    return execution;
+  };
+  // MCP admits requests before its own queue and cwd checks. Each request has a unique signal.
+  const pendingTerminations = new WeakMap<AbortSignal, ActionContext>();
+  const adapterHooks = {
+    prepareTermination(params: ToolParams, signal: AbortSignal) {
+      pendingTerminations.set(signal, terminationContext(params));
+    },
+  };
+
   /**
    * Drop the companion link in both directions.
    *
@@ -687,19 +733,14 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     if (companionId) {
       state.companions.delete(capture.id);
       const companion = state.captures.get(companionId);
-      if (companion) {
-        stopPush(companion.id);
-        stopWatchdog(companion.id);
-        history.stop(companion, "primary capture stopped");
-        companion.stop(false);
-      }
+      if (companion) stopCapture(companion, false, "primary capture stopped");
     }
     for (const [primaryId, id] of state.companions) {
       if (id === capture.id) state.companions.delete(primaryId);
     }
   };
 
-  const stopCapture = (capture: Capture, terminateApp: boolean): void => {
+  const stopCapture = (capture: Capture, terminateApp: boolean, reason = terminateApp ? "terminated" : "capture stopped"): void => {
     if (state.focusedCapture === capture) state.focusedCapture = undefined;
     stopPush(capture.id);
     stopWatchdog(capture.id);
@@ -712,9 +753,10 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     state.silenceNotified.delete(capture.id);
     if (!state.runPhase && ![...state.captures.values()].some((c) => c !== capture && c.running)) stopStatusTicker();
     refreshStatus();
-    history.stop(capture, terminateApp ? "terminated" : "capture stopped");
+    history.stop(capture, reason);
     capture.stop(terminateApp);
-    if (!capture.running && state.captures.has(capture.id)) releaseCapture(capture);
+    // The first companion startup owns its rollback. It must not evict an ended capture.
+    if (!capture.running && !startingCompanions.has(capture) && state.captures.has(capture.id)) releaseCapture(capture);
   };
   const joinCaptureExits = (captures: Capture[]): Promise<void>[] => captures.map(capture => {
     if (!capture.running) return Promise.resolve();
@@ -861,16 +903,21 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     const signals = [capture.signal, bridgeEnded.signal, AbortSignal.timeout(20_000)];
     if (options.signal) signals.push(options.signal);
     const signal = combineSignals(signals);
-    const { processName, installedAppPath: installedPath } = capture;
-    const canLookup = !options.skipLookup && processName !== undefined && installedPath !== undefined;
+    const { processName } = capture;
+    let installedPath = capture.installedAppPath;
+    const canLookup = !options.skipLookup && processName !== undefined;
     try {
       if (!capture.running || capture.processExited) return;
       while (!signal.aborted && isCurrentBridge(capture, launch, result)) {
-        const pid = canLookup
+        if (canLookup && !installedPath && typeof capture.consoleAppPid === "number" && capture.consoleAppPid !== options.replaced) {
+          installedPath = await installedAppPath(device, capture.bundleId, signal) ?? undefined;
+        }
+        const pid = canLookup && installedPath && (options.replaced === undefined || capture.consoleAppPid !== options.replaced)
           ? (await lookupProcess(device, processName, { attempts: 1, signal, installedPath })).pid : undefined;
         if (signal.aborted || capture.processExited || !isCurrentBridge(capture, launch, result)) return;
         const observed = capture.consoleAppPid;
         if (pid !== undefined && pid !== options.replaced && pid === observed) {
+          capture.installedAppPath = installedPath;
           capture.appPid = pid;
           capture.confirmCoverage();
           history.update(capture);
@@ -1060,60 +1107,68 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       }).catch(error => {
         if (!capture.stoppedByUser) capture.pushDiagnostic(`app identity verification failed: ${(error as Error).message}`);
       }).finally(() => {
-        captureChecks.delete(done);
         if (identifying?.done === done) identifying = undefined;
       });
       identifying = { bridge, done };
-      captureChecks.set(done, capture);
-      return done;
+      return trackCaptureCheck(capture, done);
     };
-    if (capture.mode === "console" && onIdentity) capture.onLine(() => {
+    if (capture.mode === "console" && capture.processName) capture.onLine(() => {
       if (!capture.stoppedByUser && capture.running && !capture.processExited && !reconnecting &&
-          !startingConsoles.has(capture) && capture.appPid === undefined && typeof capture.consoleAppPid === "number") {
+          !startingConsoles.has(capture) && capture.appPid === undefined &&
+          typeof capture.consoleAppPid === "number" && capture.consoleAppPid !== replacedPid) {
         void identifyConsole();
       }
     });
     const pidScoped = capture.mode === "syslog" && capture.installedAppPath !== undefined && capture.processName !== undefined;
+    const primaryId = [...state.companions].find(([, id]) => id === capture.id)?.[0];
+    const agreesWithPrimary = (pid: number): boolean => {
+      if (!primaryId) return true;
+      const primary = state.captures.get(primaryId);
+      return primary?.running === true && !primary.processExited && primary.appPid === pid;
+    };
     const pidIndex = capture.launchArgs.indexOf("-p") + 1;
     let verifiedAt = capture.startedAt, verifiedCursor = 0;
-    let verifying: Promise<boolean> | undefined;
-    const verifySyslog = (): Promise<boolean> => {
+    // A caller-cancelled probe has no identity verdict for the next request.
+    let verifying: Promise<boolean | undefined> | undefined;
+    const verifySyslog = (caller?: AbortSignal): Promise<boolean | undefined> => {
       if (verifying) return verifying;
       if (capture.stoppedByUser || !capture.running || capture.processExited || reconnecting) return Promise.resolve(false);
       const bridge = capture.pid, filter = capture.launchArgs[pidIndex];
       const checkedAt = Date.now(), checkedCursor = capture.status().cursor;
       const done = (async () => {
         let reason: string;
+        const signals = [capture.signal, AbortSignal.timeout(5_000)];
+        if (caller) signals.push(caller);
+        const probe = combineSignals(signals);
         try {
-          const target = await syslogProcess(device, capture.processName!, capture.bundleId,
-            combineSignals([capture.signal, AbortSignal.timeout(5_000)]));
-          if (capture.stoppedByUser || capture.pid !== bridge || capture.processExited) return false;
-          const primaryId = [...state.companions].find(([, id]) => id === capture.id)?.[0];
-          const primary = primaryId ? state.captures.get(primaryId) : undefined;
-          if (String(target.pid) === filter && (!primaryId || (primary?.running && !primary.processExited && primary.appPid === target.pid))) {
+          const target = await syslogProcess(device, capture.processName!, capture.bundleId, probe);
+          if (String(target.pid) === filter && agreesWithPrimary(target.pid)) {
+            if (capture.stoppedByUser || capture.pid !== bridge || capture.processExited) return false;
             verifiedAt = checkedAt;
             verifiedCursor = checkedCursor;
             return true;
           }
           reason = `syslog app identity changed or no longer agrees with its primary (pid ${filter} -> ${target.pid})`;
         } catch (error) {
-          if (capture.stoppedByUser || capture.pid !== bridge || capture.processExited) return false;
+          // A later request cancellation cannot erase a timeout while devicectl is draining.
+          if (caller?.aborted && probe.reason === caller.reason) return undefined;
+          if (capture.signal.aborted && probe.reason === capture.signal.reason) return false;
           reason = `syslog app identity is unverified: ${(error as Error).message}`;
         }
         capture.interruptCoverage(verifiedAt, verifiedCursor);
+        if (capture.stoppedByUser || capture.pid !== bridge || capture.processExited) return false;
         capture.pushDiagnostic(`${reason}; restarting the bridge without a name-only fallback`);
         capture.restartBridge();
         return false;
-      })().finally(() => { captureChecks.delete(done); verifying = undefined; });
+      })().finally(() => { verifying = undefined; });
       verifying = done;
-      captureChecks.set(done, capture);
-      return done;
+      return trackCaptureCheck(capture, done);
     };
     if (pidScoped) syslogChecks.set(capture, async signal => {
       // Completion must not accept a snapshot requested before this check began.
-      if (verifying && !await verifying) return false;
+      if (verifying && (await verifying) === false) return false;
       signal?.throwIfAborted();
-      return verifySyslog();
+      return (await verifySyslog(signal)) === true;
     });
 
     /**
@@ -1154,7 +1209,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           }
           let listed: number | undefined;
           if (capture.mode === "console" && capture.processName) {
-            const installedPath = capture.installedAppPath ?? await installedAppPath(device, capture.bundleId, capture.signal);
+            const installedPath = capture.installedAppPath ?? await trackCaptureCheck(capture,
+              installedAppPath(device, capture.bundleId, capture.signal));
             if (capture.stoppedByUser) return;
             if (installedPath === undefined) {
               capture.pushDiagnostic("could not identify the installed app; still retrying");
@@ -1164,11 +1220,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
               endCapture(capture, "the app is no longer installed");
               return;
             }
-            const lookup = await lookupProcess(device, capture.processName, {
-              attempts: 1,
-              signal: capture.signal,
-              installedPath,
-            });
+            const lookup = await trackCaptureCheck(capture, lookupProcess(device, capture.processName, {
+              attempts: 1, signal: capture.signal, installedPath,
+            }));
             // A stop that lands during the probe aborts it, which reads as a
             // failed query; carrying on would relaunch an app the user has let go.
             if (capture.stoppedByUser) return;
@@ -1196,20 +1250,26 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           }
 
           if (capture.mode === "syslog" && capture.installedAppPath && capture.processName) {
-            try {
-              const target = await syslogProcess(device, capture.processName, capture.bundleId, capture.signal);
-              const primaryId = [...state.companions].find(([, id]) => id === capture.id)?.[0];
-              const primary = primaryId ? state.captures.get(primaryId) : undefined;
-              if (primary && (!primary.running || primary.processExited || primary.appPid !== target.pid)) {
-                capture.pushDiagnostic("waiting for the primary console to verify its app process");
-                continue;
-              }
-              capture.launchArgs[capture.launchArgs.indexOf("-p") + 1] = String(target.pid);
-            } catch (error) {
-              if (capture.stoppedByUser) return;
-              capture.pushDiagnostic(`syslog process is unverified; still retrying: ${(error as Error).message}`);
+            // Settle the old bridge's evidence before advancing its checkpoint or starting a new bridge.
+            if (verifying) await verifying;
+            if (capture.stoppedByUser) return;
+            const checkedAt = Date.now(), checkedCursor = capture.status().cursor;
+            const target = await trackCaptureCheck(capture, syslogProcess(device, capture.processName, capture.bundleId, capture.signal))
+              .catch(error => {
+                if (!capture.stoppedByUser) capture.pushDiagnostic(`syslog process is unverified; still retrying: ${(error as Error).message}`);
+              });
+            if (capture.stoppedByUser) return;
+            if (!target || !agreesWithPrimary(target.pid)) {
+              capture.interruptCoverage(verifiedAt, verifiedCursor);
+              if (target) capture.pushDiagnostic("waiting for the primary console to verify its app process");
               continue;
             }
+            if (capture.launchArgs[pidIndex] !== String(target.pid)) {
+              capture.interruptCoverage(verifiedAt, verifiedCursor);
+              capture.launchArgs[pidIndex] = String(target.pid);
+            }
+            verifiedAt = checkedAt;
+            verifiedCursor = checkedCursor;
           }
           capture.pushDiagnostic(`reconnecting ${label} bridge (attempt ${attempts})`);
           capture.resetForReconnect();
@@ -1286,7 +1346,6 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     //
     // PID-scoped standalone bridges can be verified without guessing from silence.
     // Name-only standalone bridges still have no silence watchdog.
-    const primaryId = [...state.companions].find(([, id]) => id === capture.id)?.[0];
     if (primaryId || pidScoped) {
       const timer = setInterval(async () => {
         if (capture.stoppedByUser || reconnecting) return;
@@ -1474,11 +1533,13 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         timeoutMs: (options.timeoutSeconds ?? 900) * 1000,
         signal,
         logFile: join(logDir(ctx), `pod-install-${timestamp()}-${generation}.log`),
+        onProgress,
       });
       signal?.throwIfAborted();
       const { exitCode, timedOut, logFile } = outcome;
       podInstall = `${outcome.message}\nlog: ${logFile}`;
       if (!outcome.ok) return { report, podInstall, podInstallFailure: { exitCode, timedOut, logFile }, notes, rescan };
+      onProgress?.("verifying the Pods installation");
       ({ report, locks } = await scan());
       let invalid = report.podSourceError;
       if (!locks?.synced) {
@@ -1519,14 +1580,21 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
   type BuildCandidate = { store: BuildStore; build: CachedBuild; toolchain: string; fromHistory?: boolean };
   const restoreBuild = async (store: BuildStore, root: string, target: BuildTarget,
     device: DeviceInfo, cache: string, report: ChangeReport): Promise<BuildCandidate | undefined> => {
-    const receipt = await readBuildReceipt(store.logDir, store.key);
-    const legacy = receipt === undefined ? savedBuildRuns(store.logDir) : undefined;
+    const logRoot = store.logDir;
+    const directory = await lstat(logRoot).catch(error => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+    });
+    if (!directory) return;
+    if (!directory.isDirectory()) throw new Error(`Cannot trust the storage directory: ${logRoot}`);
+    const receipt = await readBuildReceipt(logRoot, store.key);
+    const legacy = receipt === undefined ? savedBuildRuns(logRoot) : undefined;
     if (!receipt?.build && !legacy?.length) return;
-    const logRoot = await realpath(store.logDir);
     const ownedApp = (path: string) => dirname(dirname(path)) === logRoot && path.endsWith(".app") &&
-      /^\.xcodebug-products-[a-zA-Z0-9]{6}$/.test(basename(dirname(path)));
+      PRODUCT_DIRECTORY.test(basename(dirname(path)));
     if (receipt !== undefined) {
       if (receipt.build && receipt.toolchain && ownedApp(receipt.build.appPath)) {
+        const name = productLogName(logRoot, receipt.build);
+        if (name) receipt.build.logFile = join(logRoot, name);
         return { store, build: receipt.build, toolchain: receipt.toolchain };
       }
       return;
@@ -1542,8 +1610,10 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           build.workspace !== target.workspace || build.project !== target.project || build.scheme !== target.scheme ||
           build.configuration !== target.configuration || build.fingerprint !== report.fingerprint) continue;
       try {
-        if (await realpath(dirname(build.logFile)) !== logRoot) continue;
-        const file = await open(build.logFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const name = productLogName(logRoot, build);
+        if (!name && await realpath(dirname(build.logFile)) !== logRoot) continue;
+        const logFile = join(logRoot, name ?? basename(build.logFile));
+        const file = await open(logFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         let header: string;
         try {
           if (!(await file.stat()).isFile()) continue;
@@ -1557,7 +1627,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         if (stamp.code !== 0 || stamp.stdout.trim() !== toolchain.buildVersion) continue;
         return { store, fromHistory: true, toolchain: toolchain.signature, build: {
           fingerprint: build.fingerprint, product: build.product, appPath: build.appPath,
-          logFile: build.logFile, gitHead: build.gitHead, bundleId: run.bundleId || undefined,
+          logFile, gitHead: build.gitHead, bundleId: run.bundleId || undefined,
           executable: await readBundleExecutable(build.appPath),
         } };
       } catch (error) {
@@ -1645,6 +1715,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     const selected = await selectContainer(root, config, params);
     const containerPath = selected.workspace ?? selected.project;
     return withPodWorkspace(containerPath, signal, async workspace => {
+      onProgress?.("checking project and dependency inputs");
       const extraArgs = projectBuildArgs(config, params);
       execution.phase = "changes";
       let gate = await prepareRun(ctx, {
@@ -1671,6 +1742,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         return { failure };
       }
       execution.phase = "project";
+      onProgress?.("resolving the Xcode scheme");
       const target = await withContainer(root, config, params, selected);
       if (params.scheme === undefined && config.scheme === undefined && !gate.podInstallNeeded && !gate.report.podSourceError) {
         execution.phase = "changes";
@@ -1685,10 +1757,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       }
       recordBuildTarget(execution.target, target);
       const key = buildKeyOf(target, device, root);
-      const cache = await buildCacheDirectory(target, device, root, logDir(ctx));
-      const store = { logDir: logDir(ctx), key: JSON.stringify([key, cache]) };
+      const { logRoot, cache } = await buildDirectories(target, device, root, logDir(ctx));
+      const store = { logDir: logRoot, key: JSON.stringify([key, cache]) };
       const preview = params.action === "buildStatus";
       const force = params.force || (params.action === "launch" && params.build === true);
+      onProgress?.("checking the saved product");
       const candidate = preview || !force ? await restoreBuild(store, root, target, device, cache, gate.report) : undefined;
       execution.phase = "build";
       const cached = candidate?.build;
@@ -1705,7 +1778,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         setRunPhase(`building ${target.scheme} for ${device.name}`);
         let toolchain: string | undefined;
         outcome = await buildForDevice(target, device, {
-          logDir: logDir(ctx), cwd: root, signal, timeoutMs: (params.timeoutSeconds ?? 0) * 1000,
+          logDir: logRoot, cwd: root, signal, timeoutMs: (params.timeoutSeconds ?? 0) * 1000,
           onProgress: text => setRunPhase(text), onReminder: text => ctx.ui.notify(text, "warning"),
           beforeBuild: async () => {
             await writeBuildReceipt(store.logDir, store.key);
@@ -1970,9 +2043,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         let candidate: BuildCandidate | undefined;
         if (buildSelection) {
           const { target, device } = buildSelection;
-          const cache = await buildCacheDirectory(target, device, projectRoot, logDir(ctx));
+          const { logRoot, cache } = await buildDirectories(target, device, projectRoot, logDir(ctx));
           const key = JSON.stringify([buildKeyOf(target, device, projectRoot), cache]);
-          candidate = await restoreBuild({ logDir: logDir(ctx), key }, projectRoot, target, device, cache, gate.report);
+          candidate = await restoreBuild({ logDir: logRoot, key }, projectRoot, target, device, cache, gate.report);
         }
         return { ...await checkBuild(gate, projectRoot, candidate, params.force, signal), lastBuilt: candidate?.build.fingerprint };
       });
@@ -2000,11 +2073,12 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     if (action === "build" || action === "buildStatus") {
       // Painting from the first line means the run is visible while the scheme
       // is still being resolved, which itself takes a few seconds.
-      setRunPhase("resolving the project…");
+      setRunPhase("selecting a physical iOS device");
       execution.phase = "device";
       const device = await resolveDeviceParam(params.device ?? config.device);
       recordDevice(resolved, device);
       execution.phase = "project";
+      setRunPhase("resolving the project…");
       const prepared = await prepareProduct(ctx, projectRoot, config, params, device, execution, signal, onUpdate);
       if (prepared.failure) return prepared.failure;
       const { target, gate, cached: built, outcome, notRemembered, needsBuild } = prepared;
@@ -2249,30 +2323,29 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
           args: ["-u", device.udid ?? device.id, "-p", String(appPid), "--no-colors"],
         });
         const done = (async () => {
+          startingCompanions.add(syslogCapture);
           const startup = startCapture(syslogCapture, requestedSignal, { ...runIdentity, primaryCaptureId: capture.id });
           state.captures.set(syslogCapture.id, syslogCapture);
           state.companions.set(capture.id, syslogCapture.id);
           try {
             await startup;
-            if (capture.stoppedByUser || !capture.running || capture.processExited || capture.appPid !== appPid ||
-                !isCurrentBridge(capture, launch, result)) {
-              stopCapture(syslogCapture, false);
-              await syslogCapture.waitForExit(3_000);
-              state.captures.delete(syslogCapture.id);
-              state.endedCaptures.delete(syslogCapture.id);
-              return;
-            }
+            if (syslogCapture.stoppedByUser || capture.stoppedByUser || !capture.running || capture.processExited ||
+                capture.appPid !== appPid || !isCurrentBridge(capture, launch, result)) return;
+            startingCompanions.delete(syslogCapture);
             history.update(capture, { companionCaptureId: syslogCapture.id });
             watchExit(syslogCapture, device);
             notes.push(`syslog channel: ${syslogCapture.id}`);
             capture.pushDiagnostic(`syslog channel: ${syslogCapture.id}`);
           } catch (error) {
-            stopCapture(syslogCapture, false);
-            await syslogCapture.waitForExit(3_000);
-            state.captures.delete(syslogCapture.id);
-            state.endedCaptures.delete(syslogCapture.id);
             notes.push(`syslog channel unavailable: ${(error as Error).message}`);
             if (!capture.stoppedByUser) capture.pushDiagnostic(`syslog channel unavailable: ${(error as Error).message}`);
+          } finally {
+            if (startingCompanions.has(syslogCapture)) {
+              stopCapture(syslogCapture, false);
+              await syslogCapture.waitForExit(3_000);
+              state.captures.delete(syslogCapture.id);
+              startingCompanions.delete(syslogCapture);
+            }
           }
         })().finally(() => { companionStart = undefined; });
         companionStart = done;
@@ -2291,7 +2364,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       // Start the ticker after pushing is configured: the header counts pushed
       // channels, so painting before pushMode is set would show "0 streaming".
       startStatusTicker();
-      await discoverAppPid(capture, device, { replaced: before.pid, signal, skipLookup: before.queryFailed });
+      await trackCaptureCheck(capture, discoverAppPid(capture, device, { replaced: before.pid, signal, skipLookup: before.queryFailed }));
       let confirmed = capture.appPid !== undefined || capture.launchAcknowledged;
       if (signal?.aborted) {
         stopCapture(capture, activeOperation?.controller.signal === signal && activeOperation?.terminateCaptures === true);
@@ -2515,7 +2588,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     if (action === "export") {
       execution.phase = "export";
       const captureId = params.captureId!;
-      const exported = await readStorage(ctx, signal, root => exportDiagnostics(root, captureId, params.includeLogs === true, signal, state.captures));
+      const exported = await exportDiagnostics(logDir(ctx), captureId, params.includeLogs === true, signal, state.captures);
       return { content: [{ type: "text", text: `Diagnostic bundle: ${exported.artifactPath} · ${exported.files.length} file(s)${exported.omitted.length ? ` · ${exported.omitted.length} omitted` : ""}` }],
         details: { ...exported, target: { captureId } } };
     }
@@ -2599,7 +2672,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
 
     if (action === "terminate") {
       execution.phase = "terminate";
-      let capture = params.captureId !== undefined ? requireCapture(params.captureId, params.device) : undefined;
+      let capture = params.captureId !== undefined ? requireCapture(params.captureId) : undefined;
       if (capture) {
         if (params.bundleId !== undefined && params.bundleId !== capture.bundleId) {
           throw new Error(`bundleId does not match capture ${capture.id}.`);
@@ -2612,26 +2685,39 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
         }
       }
       execution.phase = "device";
-      const implicitCapture = params.bundleId === undefined && params.processName === undefined;
+      const implicit = execution.implicitTermination;
       const device = await resolveDeviceParam(params.device ?? capture?.udid ?? capture?.deviceId ??
-        (implicitCapture ? state.focusedCapture?.deviceId : undefined) ?? config.device);
+        implicit?.focus?.udid ?? implicit?.focus?.deviceId ?? config.device);
       recordDevice(resolved, device);
       execution.phase = "terminate";
-      if (capture && capture.deviceId !== device.id) throw new Error(`Device does not match capture ${capture.id}.`);
-      if (!capture && implicitCapture) {
-        const candidates = [...state.captures.values()].filter(item => item.deviceId === device.id &&
-          item.running && !item.stoppedByUser && !item.processExited && !isCompanion(item));
+      const onDevice = (item: Capture) => item.udid !== undefined ? item.udid === device.udid : item.deviceId === device.id;
+      if (capture && !onDevice(capture)) throw new Error(`Device does not match capture ${capture.id}.`);
+      let instance = execution.explicitTermination;
+      if (capture && (!instance || !sameInstance(instance, capture))) {
+        throw new Error(`App identity for capture ${capture.id} changed during termination.`);
+      }
+      if (implicit) {
+        const before = implicit.candidates.filter(item => onDevice(item.capture));
+        const candidates = terminationCandidates().filter(onDevice);
+        const lostTarget = implicit.candidates.some(({ capture: item }) => !onDevice(item) &&
+          (item.deviceId === device.id || (params.device === undefined ? item === implicit.focus : captureMatchesDevice(item, params.device))));
+        if (lostTarget || (params.device === undefined && implicit.focus !== state.focusedCapture) ||
+            before.length !== candidates.length || before.some((item, i) => !sameInstance(item, candidates[i]))) {
+          throw new Error("Capture selection changed during termination. Pass captureId or bundleId to select the app.");
+        }
         if (new Set(candidates.map(item => item.bundleId)).size > 1) {
           throw new Error("Several apps have active captures on this device. Pass captureId or bundleId to terminate.");
         }
-        capture = candidates.find(item => item.mode === "console") ?? candidates[0];
+        instance = before.find(item => item.capture.mode === "console") ?? before[0];
+        capture = instance?.capture;
+        if (capture && (!capture.running || capture.processExited)) {
+          throw new Error(`Capture ${capture.id} is reconnecting; pass bundleId to select the current app.`);
+        }
       }
       const bundleId = params.bundleId ?? capture?.bundleId ?? config.bundleId;
       if (!bundleId) throw new Error("terminate requires bundleId or an active capture.");
       const executable = params.processName ?? capture?.processName;
-      const capturePid = capture?.appPid;
-      const captureLaunch = capture?.relaunches;
-      if (capture && capturePid === undefined) throw new Error(`App identity for capture ${capture.id} is unverified; pass bundleId without captureId to select the current app.`);
+      if (capture && instance?.appPid === undefined) throw new Error(`App identity for capture ${capture.id} is unverified; pass bundleId without captureId to select the current app.`);
       Object.assign(resolved, { bundleId, processName: executable, ...(capture ? { captureId: capture.id } : {}) });
       const installedPath = await installedAppPath(device, bundleId, signal);
       if (installedPath === undefined) {
@@ -2648,7 +2734,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       }
       signal?.throwIfAborted();
       if (capture && (!capture.running || capture.stoppedByUser || capture.processExited ||
-        capture.relaunches !== captureLaunch || capture.appPid !== capturePid || pid !== capturePid)) {
+        !instance || !sameInstance(instance, capture) || pid !== instance.appPid)) {
         throw new Error(`App identity for capture ${capture.id} is stale or changed; refusing to terminate another instance.`);
       }
       if (!pid) {
@@ -2691,8 +2777,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     signal: AbortSignal | undefined,
     onUpdate: ActionUpdate | undefined,
     completedAction?: ActionResult,
+    execution: ActionContext = { target: {} },
   ): Promise<OperationResult> => {
-    const execution: ActionContext = { target: {} };
     let command = params.command;
     let projectRoot = resolveProjectRoot(pi, ctx);
     let primary = completedAction;
@@ -2861,12 +2947,14 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       return runActionThenCommand(params, ctx, callerSignal, onUpdate);
     }
     if (params.action !== "stop") {
+      const execution = params.action === "terminate"
+        ? (callerSignal && pendingTerminations.get(callerSignal)) ?? terminationContext(params) : undefined;
       return admitOperation(signal => {
         if (params.action === "launch" || params.action === "build" || params.action === "restart") {
           state.uiCtx = ctx;
           setRunPhase(`${params.action} · preparing`);
         }
-        return runActionThenCommand(params, ctx, signal, onUpdate);
+        return runActionThenCommand(params, ctx, signal, onUpdate, undefined, execution);
       }, callerSignal);
     }
 
@@ -2884,13 +2972,16 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
       if (params.keepApp === false) operation.terminateCaptures = true;
       operation.controller.abort(cancellationReason);
     }
-    // Signal every bridge now, before joining unabortable startup I/O or older stops.
+    // Scoped stop unlinks the companion synchronously. Join its resources without changing the requested targets.
+    const companionId = params.captureId && state.companions.get(params.captureId);
+    const companion = companionId && state.captures.get(companionId);
+    const cleanupTargets = companion ? [...targets, companion] : targets;
     for (const capture of targets) stopCapture(capture, params.keepApp === false);
     const resources = Promise.all([
       stopTail, ...cancelled.map(operation => operation.settled), ...sweeps.map(sweep => sweep.done),
-      ...[...captureStarts].filter(([, capture]) => targets.includes(capture)).map(([settled]) => settled),
-      ...[...captureChecks].filter(([, capture]) => targets.includes(capture)).map(([settled]) => settled),
-      ...joinCaptureExits(targets),
+      ...[...captureStarts].filter(([, capture]) => cleanupTargets.includes(capture)).map(([settled]) => settled),
+      ...[...captureChecks].filter(([, capture]) => cleanupTargets.includes(capture)).map(([settled]) => settled),
+      ...joinCaptureExits(cleanupTargets),
     ]).then(() => {});
     trackStoppingCleanup(resources);
     stopTail = resources;
@@ -2905,6 +2996,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
   };
 
   pi.registerTool({
+    ...adapterHooks,
     name: "xcodebug",
     label: "Xcode Device Debug",
     description:
@@ -2924,7 +3016,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay }: {
     promptGuidelines: [
       "Use xcodebug instead of raw xcodebuild/devicectl when debugging on a physical iOS device; save each capture's returned cursor and pass it as since in the next logs read to exclude earlier output.",
       "xcodebug action=launch restarts the app; use action=syslog when the app must keep running.",
-      "For app-scoped syslog pass bundleId and processName: the bridge filters the verified app PID. processName alone aggregates same-name processes and does not establish a bundle identity.",
+      "Syslog filters the verified app PID using the explicit or configured bundleId. Without a bundleId, processName aggregates same-name processes and does not establish a bundle identity.",
       "Use xcodebug action=wait to block on an expected log line when verifying a feature end to end. With regex=true, match is a pattern, so one wait covers both outcomes: match=\"sync (done|failed)\".",
       "Use history to find a saved captureId, then logs with that exact ID to read its retained files without starting a capture. Check missing, truncated and coverageUnknown before drawing conclusions.",
       "xcodebug action=changes reports whether a rebuild or pod install is pending without running either.",
