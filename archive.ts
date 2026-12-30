@@ -16,7 +16,7 @@
  */
 import { constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rm, rmdir, stat, statfs, unlink, utimes } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { type as osType } from "node:os";
 import { runCommand, timestamp } from "./exec.ts";
 import { allocatedBytes, PRODUCT_DIRECTORY, productLogName, pruneBuildCaches, referencedBuilds, storageBucket, storageBytes, withStorageLock } from "./build-cache.ts";
@@ -308,9 +308,8 @@ export async function manageStorage(logDir: string, options: {
         const owned = build.source !== "prebuilt" && dirname(product) === root && PRODUCT_DIRECTORY.test(basename(product));
         if (owned) protectedProducts.add(product);
         if (!build.logFile) return;
-        const parent = dirname(build.logFile);
+        const parent = dirname(resolve(build.logFile));
         if (!logRoots.has(parent) && !productLogName(root, build)) {
-          if (!isAbsolute(build.logFile)) return;
           // Logs without a matching product suffix still need proof that the alias points here.
           const actual = await realpath(parent).catch(error => {
             if (!["ENOENT", "ENOTDIR", "ELOOP"].includes(error.code)) throw error;

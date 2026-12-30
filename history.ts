@@ -187,8 +187,9 @@ function observedState(run: RunRecord): RunRecord {
   let reason: string | undefined;
   if (run.ownerPid !== process.pid) {
     try { process.kill(run.ownerPid, 0); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") return run;
-      reason = "server exited before recording capture end";
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") reason = "server exited before recording capture end";
+      else if (code !== "EPERM") return run;
     }
   }
   if (!reason && run.ownerStartTime !== undefined) {

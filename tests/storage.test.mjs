@@ -382,6 +382,26 @@ async function assertArchivedBuild(root, captureId, name) {
   assert.equal(text, `evidence: ${name}\n`);
 }
 
+test("retained pre-isolation builds protect relative logs resolved from their original cwd", async t => {
+  const { root, temp } = await fixture(t);
+  const alias = join(temp, "alias");
+  await symlink(temp, alias);
+  const kept = await log(root, "build-Probe-2026-12-05_12-30-00-000.log", NOW - 19 * DAY);
+  const aliased = await log(join(alias, "storage"), "build-Probe-2026-12-05_12-31-00-000.log", NOW - 19 * DAY);
+  const history = new RunHistory(30 * DAY);
+  for (const file of [kept, aliased]) {
+    recordedCapture(root, history, { state: "ended" }, { source: "built", appPath: join(temp, "DerivedData", "Probe.app"),
+      logFile: relative(process.cwd(), file) });
+  }
+  for (const automatic of [true, false]) {
+    const unused = await log(root, "build-Probe-2026-12-05_12-32-00-000.log", NOW - 19 * DAY);
+    assert.equal((await manageStorage(root, { scope: "logs" })).logs.eligible, 1);
+    assert.equal((await manageStorage(root, { apply: true, automatic })).logs.removed, 1);
+    await missing(unused);
+    for (const file of [kept, aliased]) assert.match(await readFile(file, "utf8"), /evidence/);
+  }
+});
+
 test("legacy relative build logs survive cleanup from another cwd only for owned products", async t => {
   const { root, temp } = await fixture(t);
   const appPath = join(await product(root, "abc024"), "Probe.app");

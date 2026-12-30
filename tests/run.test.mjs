@@ -20,6 +20,7 @@ const DEVICE = { identifier: "test-device", properties: {
   hardware: { udid: "test-udid", reality: "physical" },
   connection: { state: "connected", transportType: "wired" }, state: { name: "Test" },
 } };
+const DEVICE_WITHOUT_UDID = { ...DEVICE, properties: { ...DEVICE.properties, hardware: { reality: "physical" } } };
 const SECOND_DEVICE = { identifier: "second-device", properties: {
   hardware: { udid: "second-udid", reality: "physical" },
   connection: { state: "connected", transportType: "wired" }, state: { name: "Second" },
@@ -574,19 +575,36 @@ for (const firstFailure of ["unavailable", "command failure"]) {
   });
 }
 
-test("an explicit device keeps hardware identity when the refreshed CoreDevice UUID changes", async t => {
+test("automatic selection cannot use a USB probe without a UDID to activate another idle phone", async t => {
   const s = await session(t);
-  const idle = { ...DEVICE, properties: { ...DEVICE.properties,
-    connection: { state: "disconnected", transportType: "wired" } } };
-  const canonical = { ...DEVICE, identifier: "canonical-device" };
-  await s.flag("device-list", JSON.stringify({ result: { devices: [idle, SECOND_DEVICE] } }));
-  await s.flag("device-details", JSON.stringify({ result: DEVICE }));
-  await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [canonical, SECOND_DEVICE] } }));
-  const result = await s.ok({ action: "build", ...s.built });
-  assert.equal(result.details.target.deviceId, canonical.identifier);
-  assert.equal(result.details.target.udid, DEVICE.properties.hardware.udid);
-  assert.equal(await s.count("builds"), 1);
+  const connection = { state: "disconnected", transportType: "wired" };
+  const idle = { ...DEVICE, properties: { ...DEVICE.properties, connection } };
+  const other = { ...DEVICE, properties: { ...SECOND_DEVICE.properties, connection } };
+  await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+  await s.flag("device-details", JSON.stringify({ result: DEVICE_WITHOUT_UDID }));
+  await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [other] } }));
+  const { device, ...target } = s.built;
+  const result = await s.call({ action: "build", ...target });
+  assert.equal(result.isError, true);
+  assert.equal(result.details.phase, "device");
+  assert.equal(await s.count("builds"), 0);
 });
+
+for (const stillIdle of [false, true]) {
+  test(`an explicit device keeps hardware identity when the refreshed CoreDevice UUID changes, idle=${stillIdle}`, async t => {
+    const s = await session(t);
+    const idle = { ...DEVICE, properties: { ...DEVICE.properties,
+      connection: { state: "disconnected", transportType: "wired" } } };
+    const canonical = { ...(stillIdle ? idle : DEVICE), identifier: "canonical-device" };
+    await s.flag("device-list", JSON.stringify({ result: { devices: [idle, SECOND_DEVICE] } }));
+    await s.flag("device-details", JSON.stringify({ result: DEVICE }));
+    await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [canonical, SECOND_DEVICE] } }));
+    const result = await s.ok({ action: "build", ...s.built });
+    assert.equal(result.details.target.deviceId, canonical.identifier);
+    assert.equal(result.details.target.udid, DEVICE.properties.hardware.udid);
+    assert.equal(await s.count("builds"), 1);
+  });
+}
 
 for (const cancellation of ["stop", "caller"]) {
   test(cancellation + " cancellation stops a later device probe before a build or install", { timeout: 20_000 }, async t => {
@@ -778,6 +796,79 @@ test("legacy recovery opens the original log when a parent alias changes just be
     syncBuiltinESMExports();
   }
 });
+
+test("launch keeps both captures, archives and maintenance with the build when the agent alias moves", async t => {
+  const s = await session(t);
+  const original = s.context.agentDir, alias = join(s.root, "agent-alias"), other = join(s.root, "other");
+  const otherLogs = join(other, "logs", "xcodebug");
+  for (const root of [s.logs, otherLogs]) {
+    await mkdir(join(root, "archive"), { recursive: true, mode: 0o700 });
+    await writeFile(join(root, "archive", "old.tar"), "old snapshot");
+  }
+  await fs.promises.symlink(original, alias);
+  s.context.agentDir = alias;
+  await s.flag("edit-during-build");
+  await s.flag("hold-build-display");
+  const launch = s.ok({ action: "launch", ...s.built, dualChannel: true });
+  try {
+    await until(() => s.count("builds"), "the build to start before redirecting the agent directory");
+    await rm(alias);
+    await fs.promises.symlink(other, alias);
+  } finally { await rm(join(s.root, "hold-build-display")); }
+  const { capture } = (await launch).details;
+  assert.ok(capture.logFile.startsWith(s.logs + "/"));
+  await until(() => fs.existsSync(join(s.logs, ".xcodebug-storage-sweep")), "maintenance in the build directory");
+  await s.ok({ action: "stop" });
+  assert.deepEqual(await readdir(otherLogs), ["archive"]);
+  assert.equal(await readFile(join(otherLogs, "archive", "old.tar"), "utf8"), "old snapshot");
+  assert.deepEqual(await readdir(join(s.logs, "archive")), []);
+  await rm(alias);
+  await fs.promises.symlink(original, alias);
+  const { runs } = (await s.ok({ action: "history" })).details;
+  assert.deepEqual(runs.map(run => run.mode).sort(), ["console", "syslog"]);
+  for (const run of runs) {
+    assert.ok(run.logFile.startsWith(s.logs + "/"));
+    assert.ok(run.build.logFile.startsWith(s.logs + "/build-"));
+  }
+  const saved = await readHistoricalLogs(join(alias, "logs", "xcodebug"), { captureId: capture.id, since: 0, limit: 20 });
+  assert.match(saved.text, /instance 1 logging/);
+  const exported = await s.ok({ action: "export", captureId: capture.id, includeLogs: true });
+  assert.ok(exported.details.files.some(file => file.startsWith("build-")));
+});
+
+for (const existing of [true, false]) {
+  test(`pod install keeps its log, build and maintenance in the original agent directory, redirect exists=${existing}`, async t => {
+    const s = await session(t);
+    const alias = join(s.root, "agent-alias"), other = join(s.root, "other");
+    const otherLogs = join(other, "logs", "xcodebug");
+    if (existing) {
+      await mkdir(join(otherLogs, "archive"), { recursive: true, mode: 0o700 });
+      await writeFile(join(otherLogs, "archive", "foreign.tar"), "foreign snapshot");
+    }
+    await fs.promises.symlink(s.context.agentDir, alias);
+    s.context.agentDir = alias;
+    await mkdir(join(s.repo, "Pods"));
+    for (const file of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, file), "synced\n");
+    await writeFile(join(s.repo, "Probe.podspec"), 's.source_files = ["*.swift"]\n');
+    await writeFile(join(s.root, "bin", "pod"), `#!/bin/sh
+set -e
+/bin/rm '${alias}'
+/bin/ln -s '${other}' '${alias}'
+echo "Pods installed"
+`, { mode: 0o755 });
+    const result = await s.ok({ action: "build", ...s.built });
+    assert.equal(await fs.promises.readlink(alias), other);
+    assert.ok(result.details.logFile.startsWith(s.logs + "/build-"));
+    const podLog = (await readdir(s.logs)).find(file => file.startsWith("pod-install-"));
+    assert.match(await readFile(join(s.logs, podLog), "utf8"), /Pods installed/);
+    assert.ok(result.content[0].text.includes(join(s.logs, podLog)));
+    await until(() => fs.existsSync(join(s.logs, ".xcodebug-storage-sweep")), "maintenance after pod install");
+    if (existing) {
+      assert.deepEqual(await readdir(otherLogs), ["archive"]);
+      assert.equal(await readFile(join(otherLogs, "archive", "foreign.tar"), "utf8"), "foreign snapshot");
+    } else assert.equal(fs.existsSync(other), false);
+  });
+}
 
 test("build recovery and export refuse a symlink at the final storage directory", async t => {
   const s = await session(t);
@@ -2816,6 +2907,94 @@ test("termination rejects a reused device identifier with a different hardware U
     assert.equal((await s.call({ action: "terminate", ...target })).isError, true);
   }
   assert.equal(await s.count("terminated"), 0);
+});
+
+for (const conflict of ["probe", "refreshed list"]) {
+  test(`termination refuses a conflicting UDID on the same CoreDevice UUID in the ${conflict}`, async t => {
+    const s = await session(t);
+    const { capture } = (await s.ok({ action: "launch", ...s.prebuilt })).details;
+    const other = { ...SECOND_DEVICE, identifier: DEVICE.identifier };
+    const idle = { ...other, properties: { ...other.properties, connection: { state: "disconnected", transportType: "wired" } } };
+    await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+    await s.flag("device-details", JSON.stringify({ result: conflict === "probe" ? DEVICE : other }));
+    if (conflict === "refreshed list") await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [DEVICE] } }));
+    const result = await s.call({ action: "terminate", captureId: capture.id, device: other.properties.hardware.udid });
+    assert.equal(result.isError, true);
+    assert.equal(result.details.phase, "device");
+    assert.equal(await s.count("terminated"), 0);
+  });
+}
+
+test("a USB probe conflict forbids a UUID-only refresh for capture and bundle termination", async t => {
+  const s = await session(t);
+  await s.flag("device-list", JSON.stringify({ result: { devices: [DEVICE_WITHOUT_UDID] } }));
+  const { capture } = (await s.ok({ action: "launch", ...s.prebuilt })).details;
+  const idle = { ...DEVICE, properties: { ...SECOND_DEVICE.properties, connection: { state: "disconnected", transportType: "wired" } } };
+  await s.flag("device-details", JSON.stringify({ result: DEVICE }));
+  await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [DEVICE_WITHOUT_UDID] } }));
+  for (const selector of [{ captureId: capture.id }, { bundleId: capture.bundleId }]) {
+    await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+    const result = await s.call({ action: "terminate", device: SECOND_DEVICE.properties.hardware.udid, ...selector });
+    assert.equal(result.isError, true);
+    assert.equal(result.details.phase, "device");
+    assert.equal(await s.count("terminated"), 0);
+  }
+});
+
+test("a USB probe conflict allows termination on a refreshed exact UDID only", async t => {
+  const s = await session(t);
+  const { capture } = (await s.ok({ action: "launch", ...s.prebuilt })).details;
+  const idle = { ...DEVICE, properties: { ...DEVICE.properties, connection: { state: "disconnected", transportType: "wired" } } };
+  await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+  await s.flag("device-details", JSON.stringify({ result: { ...SECOND_DEVICE, identifier: DEVICE.identifier } }));
+  await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [DEVICE_WITHOUT_UDID, { ...DEVICE, identifier: "verified" }] } }));
+  const result = await s.ok({ action: "terminate", captureId: capture.id });
+  assert.equal(result.details.target.deviceId, "verified");
+  assert.equal(await s.count("terminated"), 1);
+});
+
+test("a failed USB probe cannot supply a stale UDID for capture termination", async t => {
+  const s = await session(t);
+  const { capture } = (await s.ok({ action: "launch", ...s.prebuilt })).details;
+  const idle = { ...DEVICE, properties: { ...DEVICE.properties, connection: { state: "disconnected", transportType: "wired" } } };
+  await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+  await s.flag("device-details", "invalid-json");
+  await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [DEVICE_WITHOUT_UDID] } }));
+  const result = await s.call({ action: "terminate", captureId: capture.id });
+  assert.equal(result.isError, true);
+  assert.equal(await s.count("terminated"), 0);
+});
+
+test("termination keeps a verified UDID when the refreshed USB list only reports the new UUID", async t => {
+  const s = await session(t);
+  const { capture } = (await s.ok({ action: "launch", ...s.prebuilt })).details;
+  const idle = { ...DEVICE, properties: { ...DEVICE.properties, connection: { state: "disconnected", transportType: "wired" } } };
+  await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+  await s.flag("device-details", JSON.stringify({ result: { ...DEVICE, identifier: "new-device" } }));
+  await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [{ ...DEVICE_WITHOUT_UDID, identifier: "new-device" }] } }));
+  const result = await s.ok({ action: "terminate", captureId: capture.id });
+  assert.equal(result.details.target.udid, capture.udid);
+  assert.equal(result.details.target.deviceId, "new-device");
+  assert.equal(await s.count("terminated"), 1);
+});
+
+test("automatic USB selection retains the probed UDID for restart after UUID reuse", async t => {
+  const s = await session(t);
+  const idle = { ...DEVICE_WITHOUT_UDID, properties: { ...DEVICE_WITHOUT_UDID.properties,
+    connection: { state: "disconnected", transportType: "wired" } } };
+  await s.flag("device-list", JSON.stringify({ result: { devices: [idle] } }));
+  await s.flag("device-details", JSON.stringify({ result: DEVICE }));
+  await s.flag("device-list-after-probe", JSON.stringify({ result: { devices: [DEVICE_WITHOUT_UDID] } }));
+  const { device, ...target } = s.built;
+  const first = await s.ok({ action: "launch", ...target });
+  await s.ok({ action: "stop" });
+  await s.flag("device-list", JSON.stringify({ result: { devices: [
+    { ...SECOND_DEVICE, identifier: DEVICE.identifier }, { ...DEVICE, identifier: "reconnected" },
+  ] } }));
+  const restarted = await s.ok({ action: "restart" });
+  assert.equal(restarted.details.target.deviceId, "reconnected");
+  assert.equal(first.details.capture.udid, DEVICE.properties.hardware.udid);
+  assert.match((await readFile(join(s.root, "installs"), "utf8")).trim().split("\n").at(-1), /--device reconnected /);
 });
 
 for (const change of ["focused syslog stopped", "sole capture stopped", "console relaunched", "other device stopped", "explicit console relaunched"]) {

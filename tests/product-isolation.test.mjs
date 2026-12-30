@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
@@ -251,17 +251,30 @@ test("bare CLI reports a pending pod fetch before exit and Ctrl-C cancels it wit
   for (const file of ["Podfile", "Podfile.lock", "Pods/Manifest.lock"]) await writeFile(join(s.repo, file), "synced\n");
   await writeFile(join(s.repo, "Probe.podspec"), 's.source_files = ["*.swift"]\n');
   await writeFile(join(s.root, "bin", "pod"), `#!/usr/bin/env ruby
-puts "Resolving dependencies"
+print "Resolving dependencies\\n\\e[0m"
+sleep 0.01 until File.exist?("../resolving-seen")
 print "Fetching podspecs"
+sleep 0.01 until File.exist?("../stdout-seen")
+$stderr.print "Waiting for private registry"
+sleep 0.01 until File.exist?("../stderr-seen")
 puts " from registry"
 sleep 60
 `, { mode: 0o755 });
   const { child, done, progress } = s.startCli();
-  const deadline = Date.now() + 8_000;
-  while (!progress().includes("Fetching podspecs from registry")) {
-    assert.ok(child.exitCode === null && Date.now() < deadline, progress());
-    await delay(20);
-  }
+  const waitForProgress = async text => {
+    const deadline = Date.now() + 8_000;
+    while (!progress().includes(`pod install · ${text}`)) {
+      assert.ok(child.exitCode === null && Date.now() < deadline, progress());
+      await delay(20);
+    }
+  };
+  await waitForProgress("Resolving dependencies");
+  await s.flag("resolving-seen");
+  await waitForProgress("Fetching podspecs");
+  await s.flag("stdout-seen");
+  await waitForProgress("Waiting for private registry");
+  await s.flag("stderr-seen");
+  await waitForProgress("Fetching podspecs from registry");
   assert.match(progress(), /pod install \(no recorded Pods installation\)/);
   assert.match(progress(), /xcodebug \[\d+s\] pod install · Fetching podspecs from registry/);
   assert.equal(child.kill("SIGINT"), true);
@@ -270,7 +283,9 @@ sleep 60
   assert.doesNotMatch(result.stdout, /build succeeded|installed/);
   for (const file of ["settings-entries.jsonl", "install-path"]) await assert.rejects(access(join(s.root, file)), { code: "ENOENT" });
   const log = (await readdir(s.logs)).find(file => file.startsWith("pod-install-"));
-  assert.match(await readFile(join(s.logs, log), "utf8"), /Fetching podspecs from registry/);
+  const raw = await readFile(join(s.logs, log), "utf8");
+  assert.ok(raw.includes("Resolving dependencies\n\x1b[0mFetching podspecs from registry"));
+  assert.doesNotMatch(progress(), /pod install ·\s*$/m);
 });
 
 test("separate processes coordinate one Pods workspace and notice clean committed source changes", { timeout: 20_000 }, async t => {
@@ -442,6 +457,29 @@ test("CLI product lookup cannot pick a replacement written to the shared output"
   const installedPath = await readFile(join(s.root, "install-path"), "utf8");
   assert.notEqual(installedPath, s.shared);
   assert.ok(result.stdout.includes(installedPath));
+});
+
+test("CLI maintenance stays with the installed App when the agent alias changes during install", async t => {
+  const s = await fixture(t);
+  const alias = join(s.root, "agent"), original = join(s.root, "original"), other = join(s.root, "other");
+  const expired = base => join(base, "logs", "xcodebug", "build-old.log");
+  for (const base of [original, other]) {
+    await mkdir(join(base, "logs", "xcodebug"), { recursive: true, mode: 0o700 });
+    await writeFile(expired(base), "old build");
+    await utimes(expired(base), 1, 1);
+  }
+  await symlink(original, alias);
+  await s.flag("hold-install");
+  const running = s.cli();
+  try {
+    await present(join(s.root, "install-path"));
+    await rm(alias);
+    await symlink(other, alias);
+  } finally { await s.flag("release-install"); }
+  const result = await running;
+  assert.equal(result.code, 0, result.stderr);
+  await assert.rejects(access(expired(original)), { code: "ENOENT" });
+  assert.equal(await readFile(expired(other), "utf8"), "old build");
 });
 
 test("Agent installation reads the retained product and history records that product", async t => {

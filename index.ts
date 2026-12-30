@@ -27,7 +27,7 @@ import { commandIdentity, RunHistory, runHistoryResult, savedBuildRuns, type Run
 import { readHistoricalLogs } from "./historical-logs.ts";
 import { describeDevices, diagnoseDevices, installedAppPath, listDevices, lookupProcess, pullCrashReport, resolveDevice, type DeviceInfo } from "./devices.ts";
 import { asRecord, asString, combineSignals, lastLines, prepareLogDirectory, runCommand, settlesWithin, timestamp, withCommandSignal } from "./exec.ts";
-import { buildDirectories, buildForDevice, consoleLaunchArgs, installApp, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
+import { buildDirectories, buildForDevice, consoleLaunchArgs, installApp, resolveLogRoot, terminateApp, type BuildOutcome, type BuildTarget } from "./xcode.ts";
 import { checkPodLockSync, describeChanges, detectChanges, directorySignature, hashString, runPodInstall, type ChangeReport } from "./changes.ts";
 import { PRODUCT_DIRECTORY, productLogName, readBuildReceipt, retainBuildReceipt, writeBuildReceipt, withStorageLock, withPodWorkspace, type CachedBuild, type PodWorkspace } from "./build-cache.ts";
 import { clearArchives, describeStorage, manageStorage, STORAGE_RETENTION } from "./archive.ts";
@@ -184,11 +184,6 @@ function logDir(ctx: ExtensionContext): string {
   return resolve(resolveAgentDir(ctx), "logs", "xcodebug");
 }
 
-/** Where pulled device archives live. Shared by the puller and the cleaner. */
-function archiveWorkDir(ctx: ExtensionContext): string {
-  return join(logDir(ctx), "archive");
-}
-
 /**
  * Drop the previous run's archives now that a new build has landed.
  *
@@ -197,8 +192,8 @@ function archiveWorkDir(ctx: ExtensionContext): string {
  * disk. A new build is the natural boundary: whatever happened before it
  * belongs to a different binary.
  */
-async function clearArchiveBeforeNewRun(ctx: ExtensionContext): Promise<string | undefined> {
-  const { removed, freedBytes } = await clearArchives(archiveWorkDir(ctx));
+async function clearArchiveBeforeNewRun(logRoot: string): Promise<string | undefined> {
+  const { removed, freedBytes } = await clearArchives(join(logRoot, "archive"));
   // Archiving is off, so there is normally nothing here; only say so when a
   // snapshot from an older version was actually removed.
   if (removed === 0) return undefined;
@@ -318,6 +313,7 @@ function sameInstance(before: CaptureInstance, capture: Capture): boolean {
 }
 
 type ActionContext = { phase?: ResultPhase; target: ActionTarget; restart?: LaunchRecipe; device?: DeviceInfo;
+  logRoot?: string;
   launchResult?: Capture["launchResult"];
   explicitTermination?: CaptureInstance;
   implicitTermination?: { focus?: Capture; candidates: CaptureInstance[] };
@@ -450,9 +446,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
   const protectedLogs = () => new Set([...ownedCaptures, ...state.captures.values(), ...captureStarts.values()]
     .filter(capture => capture.running || capture.starting || state.watchdogs.has(capture.id))
     .flatMap(capture => [capture.logFile, ...capture.retainedLogFiles]));
-  const scheduleMaintenance = (ctx: ExtensionContext) => {
+  const scheduleMaintenance = (ctx: ExtensionContext, logRoot?: string) => {
     if (shuttingDown || !ctx.hasUI) return;
-    const root = logDir(ctx);
+    const root = logRoot ?? logDir(ctx);
     if (maintenance.has(root)) return;
     const controller = new AbortController();
     const done = new Promise<void>(resolve => setImmediate(resolve)).then(() =>
@@ -462,8 +458,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
       .finally(() => maintenance.delete(root));
     maintenance.set(root, { controller, done });
   };
-  const readStorage = async <T,>(ctx: ExtensionContext, signal: AbortSignal | undefined, read: (root: string) => Promise<T>) => {
-    const root = logDir(ctx);
+  const readStorage = async <T,>(root: string, signal: AbortSignal | undefined, read: (root: string) => Promise<T>) => {
     const exists = await stat(root).then(() => true, error => {
       if (error.code === "ENOENT") return false;
       throw error;
@@ -1437,7 +1432,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
 
   type PodIssue = { reason: string; installNeeded: boolean };
 
-  const prepareRun = async (ctx: ExtensionContext, options: {
+  const prepareRun = async (options: {
     root: string;
     installPods?: boolean;
     timeoutSeconds?: number;
@@ -1446,7 +1441,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     containerPath?: string;
     extraArgs?: readonly string[];
     workspace?: PodWorkspace;
-    preview?: boolean;
+    /** Read-only previews omit the installation log directory. */
+    logRoot?: string;
   }): Promise<{
     report: ChangeReport;
     notes: string[];
@@ -1456,7 +1452,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     podInstall?: string;
     podInstallFailure?: { exitCode: number; timedOut: boolean; logFile: string };
   }> => {
-    const { workspace, containerPath, signal } = options;
+    const { workspace, containerPath, signal, logRoot } = options;
+    const preview = logRoot === undefined;
     const baseline = workspace ? await readFile(workspace.stateFile, "utf8").catch(error => {
       if (error.code === "ENOENT") return "";
       throw error;
@@ -1499,7 +1496,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     const notes: string[] = [];
     let podInstall: string | undefined;
     if (podSources && !locks) {
-      if (options.preview) return { report, notes, rescan };
+      if (preview) return { report, notes, rescan };
       throw new Error(`Podfile unavailable in ${workspace.directory}. Run again to resolve the workspace.`);
     }
     if (report.podSourceError) {
@@ -1511,7 +1508,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
       : installedManifest !== locks?.manifestIdentity ? "Pods installation changed outside xcodebug"
       : installedSources !== report.podSourceList ? "pod installation inputs changed" : undefined;
     if (workspace && podSources && why) {
-      if (options.preview) return { report, podInstallNeeded: true, notes, rescan };
+      if (preview) return { report, podInstallNeeded: true, notes, rescan };
       options.onUpdate?.(`pod install (${why})…`);
       const appliedSources = report.podSourceList;
       generation = randomUUID();
@@ -1532,7 +1529,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
       const outcome = await runPodInstall(workspace.directory, {
         timeoutMs: (options.timeoutSeconds ?? 900) * 1000,
         signal,
-        logFile: join(logDir(ctx), `pod-install-${timestamp()}-${generation}.log`),
+        logFile: join(logRoot, `pod-install-${timestamp()}-${generation}.log`),
         onProgress,
       });
       signal?.throwIfAborted();
@@ -1559,7 +1556,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     const recheckPods = async () => {
       const checked = await readLocks();
       const change = podChange(checked);
-      if (change && podSources && !options.preview) {
+      if (change && podSources && !preview) {
         throw new Error(`${change.reason} while verifying the cached app. Run again to prepare the workspace before building.`);
       }
       return change ?? (checked?.inspectionError ? { reason: checked.inspectionError, installNeeded: false } : undefined);
@@ -1714,14 +1711,17 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     device: DeviceInfo, execution: ActionContext, signal?: AbortSignal, onUpdate?: ActionUpdate) => {
     const selected = await selectContainer(root, config, params);
     const containerPath = selected.workspace ?? selected.project;
+    const logRoot = await resolveLogRoot(logDir(ctx));
+    execution.logRoot = logRoot;
+    const preview = params.action === "buildStatus";
     return withPodWorkspace(containerPath, signal, async workspace => {
       onProgress?.("checking project and dependency inputs");
       const extraArgs = projectBuildArgs(config, params);
       execution.phase = "changes";
-      let gate = await prepareRun(ctx, {
+      let gate = await prepareRun({
         root, containerPath, workspace, extraArgs,
         installPods: params.installPods, timeoutSeconds: params.timeoutSeconds,
-        signal, preview: params.action === "buildStatus",
+        signal, logRoot: preview ? undefined : logRoot,
         onUpdate: text => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
       });
       if (gate.report.podSourceError && params.action !== "buildStatus") {
@@ -1757,9 +1757,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
       }
       recordBuildTarget(execution.target, target);
       const key = buildKeyOf(target, device, root);
-      const { logRoot, cache } = await buildDirectories(target, device, root, logDir(ctx));
+      const { cache } = await buildDirectories(target, device, root, logRoot);
       const store = { logDir: logRoot, key: JSON.stringify([key, cache]) };
-      const preview = params.action === "buildStatus";
       const force = params.force || (params.action === "launch" && params.build === true);
       onProgress?.("checking the saved product");
       const candidate = preview || !force ? await restoreBuild(store, root, target, device, cache, gate.report) : undefined;
@@ -1786,7 +1785,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
           },
           afterBuild: async built => { remembered = await rememberBuild(root, gate.report, gate.rescan, built, store, toolchain); },
         });
-        if (outcome.ok) cleared = await clearArchiveBeforeNewRun(ctx);
+        if (outcome.ok) cleared = await clearArchiveBeforeNewRun(logRoot);
       }
       return { target, gate, cached, outcome, notRemembered: remembered?.note, cleared, needsBuild,
         product: needsBuild ? remembered?.product : cached?.product };
@@ -2038,8 +2037,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
             unresolved = (error as Error).message;
           }
         }
-        const gate = await prepareRun(ctx, { root: projectRoot, containerPath, workspace, extraArgs,
-          installPods: params.installPods, preview: true, signal });
+        const gate = await prepareRun({ root: projectRoot, containerPath, workspace, extraArgs,
+          installPods: params.installPods, signal });
         let candidate: BuildCandidate | undefined;
         if (buildSelection) {
           const { target, device } = buildSelection;
@@ -2292,6 +2291,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
       // until the app exits. A second plain launch would create a second,
       // short-lived instance and leave a stale pid behind.
       setRunPhase(`launching ${resolvedBundleId}`);
+      const captureRoot = execution.logRoot ?? logDir(ctx);
       const capture = new Capture({
         mode: "console",
         deviceId: device.id,
@@ -2300,7 +2300,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
         bundleId: resolvedBundleId,
         processName: executable,
         installedAppPath: installedPath,
-        logDir: logDir(ctx),
+        logDir: captureRoot,
         collectLaunchResult: true,
         command: "xcrun",
         args: consoleLaunchArgs(device, resolvedBundleId, {
@@ -2319,7 +2319,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
         const syslogCapture = new Capture({
           mode: "syslog", deviceId: device.id, udid: device.udid, deviceLabel: device.name,
           bundleId: resolvedBundleId, processName: executable, installedAppPath: capture.installedAppPath,
-          logDir: logDir(ctx), command: "idevicesyslog",
+          logDir: captureRoot, command: "idevicesyslog",
           args: ["-u", device.udid ?? device.id, "-p", String(appPid), "--no-colors"],
         });
         const done = (async () => {
@@ -2511,7 +2511,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
       };
       if (params.captureId !== undefined && !state.captures.has(params.captureId)) {
         const { run, text, historical, coverageUnknown, unavailableFiles, indexOrigin, ...formatted } =
-          await readStorage(ctx, signal, root => readHistoricalLogs(root, { ...options, captureId: params.captureId!, device: params.device }));
+          await readStorage(logDir(ctx), signal, root => readHistoricalLogs(root, { ...options, captureId: params.captureId!, device: params.device }));
         Object.assign(resolved, { captureId: run.captureId, device: run.device, deviceId: run.deviceId, udid: run.udid, bundleId: run.bundleId });
         return {
           content: [{ type: "text", text }],
@@ -2523,7 +2523,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
       const capture = requireCapture(params.captureId, params.device);
       Object.assign(resolved, { captureId: capture.id, device: capture.deviceLabel, deviceId: capture.deviceId, bundleId: capture.bundleId });
       const { jsonl } = options;
-      const formatted = await readStorage(ctx, signal, () => formatLogLines(capture, options));
+      const formatted = await readStorage(dirname(capture.logFile), signal, () => formatLogLines(capture, options));
       rememberCursor(capture, formatted.cursor);
       history.update(capture);
       const companionId = state.companions.get(capture.id);
@@ -2589,6 +2589,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
       execution.phase = "export";
       const captureId = params.captureId!;
       const exported = await exportDiagnostics(logDir(ctx), captureId, params.includeLogs === true, signal, state.captures);
+      execution.logRoot = dirname(dirname(exported.artifactPath));
       return { content: [{ type: "text", text: `Diagnostic bundle: ${exported.artifactPath} · ${exported.files.length} file(s)${exported.omitted.length ? ` · ${exported.omitted.length} omitted` : ""}` }],
         details: { ...exported, target: { captureId } } };
     }
@@ -2802,7 +2803,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
           projectRoot = execution.restart?.cwd ?? projectRoot;
         }
         primary = await runAction(params, ctx, projectRoot, signal, onUpdate, undefined, execution);
-        if (!primary.isError && ["build", "launch", "restart", "syslog", "export"].includes(params.action)) scheduleMaintenance(ctx);
+        if (!primary.isError && ["build", "launch", "restart", "syslog", "export"].includes(params.action)) scheduleMaintenance(ctx, execution.logRoot);
       } catch (error) {
         if (shuttingDown || signal?.aborted) throw error;
         primary = actionFailure(error);

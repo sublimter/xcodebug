@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -137,6 +138,24 @@ test("abandoned work ages out on PID reuse but unverifiable owners and recent re
   await missing(reused.path);
   assert.equal(runHistoryResult(root, { captureId: recent.run.captureId }).runs[0].state, "interrupted");
   assert.equal(runHistoryResult(root, { captureId: uncertain.run.captureId }).runs[0].state, "ended");
+});
+
+test("EPERM releases only a demonstrably replaced history owner", async t => {
+  const root = await fixture(t);
+  const start = "Mon Dec 14 12:00:00 2026";
+  const pending = { state: "ended", crashStatus: "pending", ownerStartTime: Date.parse(start) };
+  const replaced = await saveRun(root, 0, { ...pending, ownerPid: 2147483645, ownerStartTime: 1 });
+  const current = await saveRun(root, 1, { ...pending, ownerPid: 2147483646 });
+  const unknown = await saveRun(root, 2, { ...pending, ownerPid: 2147483647 });
+  t.mock.method(process, "kill", () => { throw Object.assign(new Error("no access"), { code: "EPERM" }); });
+  t.mock.method(childProcess, "spawnSync", (_command, args) => Number(args[1]) === unknown.run.ownerPid
+    ? { status: 1 } : { status: 0, stdout: start });
+  syncBuiltinESMExports();
+  const runs = runHistoryResult(root, {}).runs;
+  assert.equal(runs.find(run => run.captureId === replaced.run.captureId).crashStatus, "cancelled");
+  assert.equal(pruneRunHistory(root, AGE).removed, 1);
+  await missing(replaced.path);
+  for (const entry of [current, unknown]) assert.equal(JSON.parse(await readFile(entry.path, "utf8")).crashStatus, "pending");
 });
 
 test("history cleanup preserves changed record and orphan sidecar inodes", async t => {

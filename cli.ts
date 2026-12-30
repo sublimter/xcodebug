@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import xcodebug from "./index.ts";
@@ -80,7 +80,8 @@ async function main(signal: AbortSignal): Promise<number> {
   const installOutput = [install.message, `device: ${asString(target.device) ?? deviceId}`].join("\n");
   (install.ok ? console.log : console.error)(installOutput);
   if (install.ok) {
-    await manageStorage(join(agentDir, "logs", "xcodebug"), { automatic: true, apply: true,
+    // Both new and reused Apps live under the build's pinned .xcodebug-products-* directory.
+    await manageStorage(dirname(dirname(appPath)), { automatic: true, apply: true,
       signal: combineSignals([signal, AbortSignal.timeout(1_000)]) }).catch(error => {
       if (!signal.aborted && error?.name !== "TimeoutError") console.error(`xcodebug storage maintenance skipped: ${error.message}`);
     });

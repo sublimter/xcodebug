@@ -32,7 +32,9 @@ Concurrent installs of the same bundle can still replace each other on the devic
 | `--help`, `-h` | Print usage and exit. |
 
 The CLI writes progress and elapsed time to stderr. During `pod install` it shows
-why installation is needed and the latest CocoaPods output. During quiet periods
+why installation is needed and the latest non-empty text from stdout or stderr,
+including partial lines. The progress display filters terminal escape and control
+sequences. The saved pod-install log retains those sequences. During quiet periods
 it repeats the current stage about every ten seconds. Build and install results
 appear on stdout on success. The CLI exits after installation.
 
@@ -75,10 +77,24 @@ Saved build receipts and retained run history protect referenced `.app` products
 and their build logs, even when the build could not establish a reusable product
 signature. If a legacy relative path or a directory alias no longer resolves,
 cleanup, history and export can identify a build log in the private root by the
-matching suffix of its saved App directory. Recovery and export use the resolved
-storage path even if a parent alias is redirected. Export fails if the locked
-directory is replaced. Retention does not make that build reusable. Active captures protect
-the base log and all rotations, even when no recent line has arrived.
+matching suffix of its saved App directory. Keeping a build's evidence does not
+make the App reusable.
+
+For each build, xcodebug resolves parent-directory aliases in
+`<agentDir>/logs/xcodebug` before waiting for another Pods operation or running
+`pod install`. That operation uses the resolved log-directory path for pod-install
+and build logs, App snapshots, associated launch captures and automatic maintenance.
+Redirecting a parent alias does not move that operation to the new target. The
+final log directory still cannot itself be a symbolic link.
+
+Later `history` and `export` calls use the client's current `<agentDir>/logs/xcodebug`.
+To read a run in the original location, restore the alias's original target or
+configure the original agent directory (the directory containing `logs/xcodebug`).
+Build recovery and export also use a resolved path while reading. Export fails if
+its locked directory is replaced.
+
+Active captures protect the base log and all rotations, even when no recent line
+has arrived.
 An unfinished command or pending crash collection retains the run's evidence
 until it finishes or the host is confirmed gone or replaced. Interrupted runs
 follow normal retention. Managed verification, installation and
@@ -452,7 +468,12 @@ does not make an unavailable device selectable. A newer Wi-Fi or unavailable
 record rejects an earlier USB probe. If no target is ready, automatic selection
 checks other candidates after an unsuccessful probe. Multiple devices confirmed
 ready by the combined results require a selector. An explicit selection never
-switches to another phone.
+switches to another phone. When a USB details probe reports a different hardware
+UDID, a refreshed UUID-only record is insufficient to select the target. A ready
+USB record with the originally selected hardware UDID can still confirm the phone.
+After a successful probe, its UDID is retained if the refreshed list omits that
+field. Capture-based termination and subsequent `restart` calls can then follow
+the same phone across CoreDevice ID changes.
 
 Configured workspace, project and derived-data paths are relative to this file;
 explicit paths and relative `xcodebuildArgs` are resolved by the invocation

@@ -45,18 +45,36 @@ function isUsbReady(device: DeviceInfo): boolean {
   return device.physical && device.transport === "wired" && device.state === "connected";
 }
 
-function mergeUsbProbe(devices: DeviceInfo[], probed: DeviceInfo | undefined): void {
-  if (!probed) return;
-  const index = devices.findIndex(device =>
-    device.id === probed.id || (probed.udid !== undefined && device.udid === probed.udid));
-  if (index === -1) {
-    devices.push(probed);
-    return;
+function sameDevice(a: DeviceInfo, b: DeviceInfo): boolean {
+  return a.udid !== undefined && b.udid !== undefined ? a.udid === b.udid : a.id === b.id;
+}
+
+async function refreshUsbDevices(selected: DeviceInfo) {
+  const probe = await probeDevice(selected);
+  const devices = await listDevices();
+  const identity = probe && probe !== "conflict" ? probe : selected;
+  const hardware = identity.udid === undefined ? undefined : devices.find(device => device.udid === identity.udid);
+  const address = devices.find(device => device.id === identity.id);
+  if (probe === "conflict") {
+    // A UUID alone cannot resolve contradictory hardware identities, even for automatic selection.
+    if (address && !address.udid && isUsbReady(address) && !(hardware && isUsbReady(hardware))) {
+      throw new Error(`${selected.name} changed hardware identity during USB discovery. Reconnect the device and retry.`);
+    }
+    return { devices, device: hardware };
   }
-  const refreshed = devices[index];
+  if (address && !sameDevice(address, identity)) return { devices, device: hardware };
+  const device = hardware ?? address;
+  if (!probe) return { devices, device };
+  if (!device) {
+    devices.push(probe);
+    return { devices, device: probe };
+  }
   // Positive USB details can fill an idle list entry, not override a newer rejection.
-  if (refreshed.physical && refreshed.transport !== "network" && refreshed.state !== "unavailable" &&
-      !isUsbReady(refreshed)) devices[index] = probed;
+  if (isUsbReady(device)) device.udid ??= probe.udid;
+  else if (device.physical && device.transport !== "network" && device.state !== "unavailable") {
+    Object.assign(device, probe, { id: device.id, udid: device.udid ?? probe.udid });
+  }
+  return { devices, device };
 }
 
 export function diagnoseDevices(devices: DeviceInfo[]): DeviceDiagnostics {
@@ -180,12 +198,8 @@ export async function resolveDevice(selector?: string): Promise<DeviceResolution
       );
     }
     if (isUsbReady(match)) return { device: match, devices };
-    const probed = await probeDevice(match);
-    const refreshed = await listDevices();
-    mergeUsbProbe(refreshed, probed);
-    const ready = refreshed.find(device =>
-      (device.id === match.id || (match.udid !== undefined && device.udid === match.udid)) && isUsbReady(device));
-    if (ready) return { device: ready, devices: refreshed };
+    const { device, devices: refreshed } = await refreshUsbDevices(match);
+    if (device && isUsbReady(device)) return { device, devices: refreshed };
     throw new Error(
       `${match.name} is not available over USB. Connect the cable, unlock and trust the device, then retry.\n` +
         describeDevices(refreshed),
@@ -205,9 +219,7 @@ export async function resolveDevice(selector?: string): Promise<DeviceResolution
   // Try other candidates if a cached or unusable device cannot open its USB tunnel.
   candidates.sort((left, right) => Number(isUsb(right)) - Number(isUsb(left)));
   for (const candidate of candidates) {
-    const probed = await probeDevice(candidate);
-    devices = await listDevices();
-    mergeUsbProbe(devices, probed);
+    devices = (await refreshUsbDevices(candidate)).devices;
     const nowReady = devices.filter(isUsbReady);
     if (nowReady.length > 1) {
       throw new Error(
@@ -238,7 +250,7 @@ export async function resolveDevice(selector?: string): Promise<DeviceResolution
  * identifier. `device info details` does exactly that and is read-only, so the
  * probe cannot disturb a run.
  */
-async function probeDevice(device: DeviceInfo): Promise<DeviceInfo | undefined> {
+async function probeDevice(device: DeviceInfo): Promise<DeviceInfo | "conflict" | undefined> {
   const target = device.udid ?? device.id;
   const result = await runCommand(
     "xcrun",
@@ -249,8 +261,10 @@ async function probeDevice(device: DeviceInfo): Promise<DeviceInfo | undefined> 
   // Cached details for an unavailable paired device can also exit successfully.
   let verified: DeviceInfo | undefined;
   try { verified = toDevice(asRecord(JSON.parse(result.stdout)).result); } catch { return; }
-  if (!verified || !isUsbReady(verified)) return;
-  if (verified.id !== device.id && (!device.udid || verified.udid !== device.udid)) return;
+  if (!verified) return;
+  if (device.udid && verified.udid && device.udid !== verified.udid) return "conflict";
+  if (!isUsbReady(verified) || !sameDevice(device, verified)) return;
+  verified.udid ??= device.udid;
   return verified;
 }
 

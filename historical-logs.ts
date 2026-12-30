@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
-import { open, type FileHandle } from "node:fs/promises";
-import { basename, dirname, resolve } from "node:path";
+import { open, realpath, type FileHandle } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { MAX_READ_LINES, matchesFilter, type Capture, type EvidenceSearch, type FoundLine } from "./capture.ts";
 import { runHistoryResult, type RunRecord } from "./history.ts";
@@ -32,7 +32,8 @@ export async function readHistoricalLogs(logDir: string, options: {
   }
   const root = resolve(logDir);
   const base = resolve(run.logFile);
-  if (dirname(base) !== root || !CAPTURE_LOG.test(basename(base))) {
+  if (!CAPTURE_LOG.test(basename(base)) ||
+      (dirname(base) !== root && dirname(base) !== join(await realpath(dirname(root)), basename(root)))) {
     throw new Error("Saved capture log is outside the owned log directory.");
   }
   const paths = evidence ? [...new Set(evidence.segments.filter((_, position) =>

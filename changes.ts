@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { lstat, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { prepareLogDirectory, runCommand } from "./exec.ts";
 import { missingPodsProject, swiftPMInputs } from "./project.ts";
 
@@ -594,15 +595,19 @@ export async function runPodInstall(
   const selectedPodfileDir = resolve(podfileDir);
   const args = ["install", "--no-repo-update", `--project-directory=${selectedPodfileDir}`];
   const rubyDirectory = dirname(fileURLToPath(new URL("./bin/xcodebug_podfile.rb", import.meta.url)));
-  let partial = "";
+  const partial = options.onProgress && { stdout: "", stderr: "" };
   const result = await runCommand("pod", args, {
     cwd: selectedPodfileDir,
-    onChunk: options.onProgress && ((stream, chunk) => {
-      if (stream !== "stdout") return;
-      const lines = (partial + chunk).split(/[\r\n]/);
-      partial = lines.pop()!.slice(0, 512);
-      const line = lines.findLast(value => value.trim())?.trim();
-      if (line) options.onProgress?.(`pod install · ${line}`);
+    onChunk: partial && ((stream, chunk) => {
+      const lines = (partial[stream] + chunk).split(/[\r\n]/);
+      partial[stream] = lines.at(-1)!.slice(0, 512);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = stripVTControlCharacters(lines[i]).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim();
+        if (line) {
+          options.onProgress?.(`pod install · ${line}`);
+          break;
+        }
+      }
     }),
     env: {
       XCODEBUG_PODFILE_DIRECTORY: selectedPodfileDir,

@@ -157,10 +157,14 @@ async function canonicalBuildPath(path: string): Promise<string> {
   }
 }
 
-export async function buildDirectories(target: BuildTarget, device: DeviceInfo, cwd: string, logDir: string) {
+export async function resolveLogRoot(logDir: string): Promise<string> {
   // Keep the last component intact for the directory's no-follow check, even on the first build.
   const path = resolve(logDir);
-  const logRoot = join(await canonicalBuildPath(dirname(path)), basename(path));
+  return join(await canonicalBuildPath(dirname(path)), basename(path));
+}
+
+export async function buildDirectories(target: BuildTarget, device: DeviceInfo, cwd: string, logDir: string) {
+  const logRoot = await resolveLogRoot(logDir);
   const key = createHash("sha256").update(JSON.stringify([
     "isolated-derived-data-v1", targetFlags(target), await realpath(cwd), device.udid ?? device.id,
     ...(target.derivedDataPath ? [logRoot] : []),
