@@ -51,6 +51,7 @@
     ]
   },
   "pi": {
+    "image": "https://raw.githubusercontent.com/sublimter/xcodebug/main/docs/images/xcodebug-pi-preview.png",
     "extensions": [
       "./pi.ts"
     ],
