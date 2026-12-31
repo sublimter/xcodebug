@@ -79,7 +79,9 @@ test("action cancellation reaches nested commands without stopping another actio
     ["-e", CHILD, secondPid, join(root, "second.interrupted")], { timeoutMs: 10_000 })));
   const [a, b] = await Promise.all([started(firstPid), started(secondPid)]);
   first.abort();
-  await commands[0];
+  const interruptedResult = await commands[0];
+  assert.equal(interruptedResult.code, 0);
+  assert.equal(interruptedResult.cancelled, true, "a graceful SIGINT exit is still a cancellation");
   assert.equal(await readFile(interrupted, "utf8"), "interrupted", "the command must get a chance to cancel its own work");
   assert.throws(() => process.kill(a, 0), { code: "ESRCH" });
   assert.doesNotThrow(() => process.kill(b, 0), "another action must remain alive");
@@ -113,6 +115,7 @@ test("cancellation forces down an owned command that ignores SIGINT", { timeout:
   controller.abort();
   const result = await running;
   assert.equal(result.timedOut, false);
+  assert.equal(result.cancelled, true);
   assert.notEqual(result.code, 0);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });

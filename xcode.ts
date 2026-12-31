@@ -34,6 +34,7 @@ export interface BuildOutcome {
   durationMs: number;
   exitCode: number;
   timedOut: boolean;
+  cancelled?: boolean;
 }
 
 function destination(device: DeviceInfo): string {
@@ -198,6 +199,11 @@ export async function buildForDevice(
   const directory = await mkdtemp(join(logRoot, ".xcodebug-products-"));
   const logFile = join(logRoot, `build-${target.scheme.replace(/[\\/]/g, "_")}-${timestamp()}-${basename(directory).slice(-6)}.log`);
   const key = basename(cache);
+  const cancelledBuild = (exitCode: number): BuildOutcome => {
+    reportProgress("build · cancelled");
+    return { ok: false, logFile, durationMs: Date.now() - started, exitCode, timedOut: false,
+      cancelled: true, summary: "build cancelled" };
+  };
   let saved = false;
   let outcome: BuildOutcome | undefined;
   try {
@@ -216,6 +222,10 @@ export async function buildForDevice(
         cwd: options.cwd, timeoutMs: 120_000, maxBytes: 4_000_000, signal: options.signal,
         workspaceLock: "hold",
       });
+      if (settings.cancelled) {
+        await writeFile(logFile, `$ xcodebuild ${query.join(" ")}\n${settings.stdout}\n${settings.stderr}`, { mode: 0o600 });
+        return cancelledBuild(settings.code);
+      }
       let values: Record<string, unknown>;
       let appPath: string;
       try {
@@ -307,6 +317,7 @@ export async function buildForDevice(
       const reminderNote = reminded ? "\nnote: a reminder was issued after one hour of building" : "";
       await writeFile(logFile, `$ xcodebuild ${args.join(" ")}\n[xcodebug] build timeout budget: ${budget}${reminderNote}\n\n${dropped}${result.stdout}\n${result.stderr}`, { mode: 0o600 });
 
+      if (result.cancelled) return cancelledBuild(result.code);
       const durationMs = Date.now() - started;
       if (result.code !== 0) {
         const final = tracker.finish("failed");
@@ -352,15 +363,21 @@ export async function buildForDevice(
           summary: `build succeeded in ${(durationMs / 1000).toFixed(1)}s\napp: ${savedApp}${reminderNote}`,
         };
       } catch (error) {
-        options.signal?.throwIfAborted();
+        if (options.signal?.aborted && error === options.signal.reason) return cancelledBuild(result.code);
         reportProgress(formatProgress(tracker.finish("failed")));
         return { ok: false, logFile, durationMs, exitCode: result.code, timedOut: false,
           summary: `Cannot preserve the built iOS app: ${(error as Error).message}${reminderNote}` };
       }
-      await options.afterBuild?.(outcome);
+      // A published product may already be referenced by a receipt. Leave it under normal retention.
+      try {
+        await options.afterBuild?.(outcome);
+      } catch (error) {
+        if (!options.signal?.aborted || error !== options.signal.reason) throw error;
+        return cancelledBuild(result.code);
+      }
       return outcome;
     }, () => reportProgress("build · waiting for this target's product cache")));
-    return outcome;
+    return outcome.ok && options.signal?.aborted ? cancelledBuild(outcome.exitCode) : outcome;
   } finally {
     if (!saved) {
       try {
@@ -382,7 +399,7 @@ export async function installApp(
   device: Pick<DeviceInfo, "id">,
   appPath: string,
   options: { timeoutMs: number; signal?: AbortSignal },
-): Promise<{ ok: boolean; message: string; exitCode: number; timedOut: boolean }> {
+): Promise<{ ok: boolean; message: string; exitCode: number; timedOut: boolean; cancelled?: boolean }> {
   const install = () => runCommand(
     "xcrun",
     ["devicectl", "device", "install", "app", "--device", device.id, appPath],
@@ -391,18 +408,20 @@ export async function installApp(
   const directory = await realpath(dirname(appPath)).catch(() => dirname(appPath));
   const result = PRODUCT_DIRECTORY.test(basename(directory)) ? await withStorageLock(directory, options.signal, async () => {
     const result = await install();
-    if (result.code === 0) {
+    if (result.code === 0 && !result.cancelled) {
       const now = new Date();
       await lutimes(directory, now, now);
     }
     return result;
   }) : await install();
-  if (result.code === 0) return { ok: true, message: "installed", exitCode: 0, timedOut: false };
+  if (result.code === 0 && !result.cancelled) return { ok: true, message: "installed", exitCode: 0, timedOut: false };
+  const reason = result.cancelled ? "install cancelled" : result.timedOut ? "install timed out" : `install failed (exit ${result.code})`;
   return {
     ok: false,
     exitCode: result.code,
     timedOut: result.timedOut,
-    message: `install failed (exit ${result.code}):\n${lastLines(`${result.stderr}\n${result.stdout}`, 15)}`,
+    cancelled: result.cancelled,
+    message: [reason, lastLines(`${result.stderr}\n${result.stdout}`, 15)].filter(Boolean).join("\n"),
   };
 }
 

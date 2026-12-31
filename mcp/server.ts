@@ -436,11 +436,11 @@ async function callTool(
       } else if (appendedCommand && !result.isError) {
         signal.throwIfAborted();
         const command = deferredShell ?? await tool.execute("mcp", { ...args, action: "await", push: args.push === undefined ? "off" : args.push }, signal, undefined, progress.ctx);
-        const { retryable, exitCode, timedOut, verdict, commandSummary } = asRecord(command.details);
+        const { retryable, exitCode, timedOut, cancelled, verdict, commandSummary } = asRecord(command.details);
         result = {
           content: [{ type: "text", text: `${result.content[0]?.text ?? ""}\n\n${command.content[0]?.text ?? ""}` }],
           details: { primary: result.details, command: command.details, action: "stop", phase: "command",
-            retryable, exitCode, timedOut, verdict, commandSummary },
+            retryable, exitCode, timedOut, cancelled, verdict, commandSummary },
           isError: command.isError,
         };
       }
@@ -515,13 +515,13 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
         ? true : details.cleanupPending ?? primary.cleanupPending;
       const availability = details?.code === "unsupported_platform" || details?.code === "unsupported_shell" ? details
         : command?.code === "unsupported_platform" || command?.code === "unsupported_shell" ? command : undefined;
-      const { action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
+      const { action, phase, retryable, target, requestedTarget, exitCode, timedOut, cancelled, logFile, summary, diagnostics,
         verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
         historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
         buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, storage } = details;
       const goal = params.name === commandTool.name ? asRecord(params.arguments).goal : undefined;
       replyTool(id, result, availability ? { ...availability, cleanupPending } : {
-        action, phase, retryable, target, requestedTarget, exitCode, timedOut, logFile, summary, diagnostics,
+        action, phase, retryable, target, requestedTarget, exitCode, timedOut, cancelled, logFile, summary, diagnostics,
         verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
         historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
         buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, storage, cleanupPending, goal,

@@ -173,6 +173,12 @@ wait before any capture starts. MCP handles it outside the action queue.
 `stop captureId=...` stops only that capture and its companion. `keepApp=true`
 leaves the app running.
 
+The pi terminal accepts input while a slash command runs. `/xcodebug stop`
+requests cancellation immediately and waits for cleanup. A `command=` appended
+to `stop` can itself be cancelled by another `/xcodebug stop`. Switching sessions
+or reloading the extension cancels outstanding work without posting its result
+into the new session. Tool calls and non-interactive modes still await completion.
+
 Native stop waits up to five seconds for cleanup; native session shutdown has
 a three-second cleanup deadline. MCP also bounds its wait for preceding
 requests. An error with `cleanupPending=true` means resources are still
@@ -311,6 +317,8 @@ the device, Xcode target, product, or capture resolved by the action. A failure
 during `launch` can report `device`, `project`, `changes`, `podInstall`, `build`,
 `install`, `launch`, or `capture`. Subprocess exits and available log paths are
 reported as `exitCode` and `logFile`. A recorded timeout is marked retryable.
+An interrupted build or app installation reports `cancelled=true` and
+`retryable=false`. The build log remains available for inspection.
 These fields are available to native commands and in MCP `structuredContent`.
 MCP also includes the rendered response in `structuredContent.text` so clients
 that prefer structured results still receive diagnostics and log lines.
@@ -715,7 +723,15 @@ for the user. The phrase is a goal, not a log filter.
 - **The outcome reaches the session**, including a failed build or install - not
   just a UI toast.
 
-Native slash-command outcomes remain in the transcript and UI. Failed malformed-argument, preflight, and runtime commands are queued for the next user turn without waking the model. A successful `command=` run starts an analysis turn. `push=wake` explicitly starts a turn for a valid parsed request, including when that request later fails during preflight or runtime. Malformed arguments cannot establish push intent and always remain queued.
+The pi terminal records individual slash-command results without waking the
+model. Other native hosts queue ordinary results and failures for the next
+turn. Successful `command=` runs and explicit `push=wake` requests start an
+analysis turn. `push=wake` applies even on preflight or runtime failure.
+Malformed arguments never wake the model.
+
+When `wait` or `logs` is queued during a pi terminal launch, restart or syslog
+startup, it uses that capture. If startup fails, the query fails without running
+any appended command. Use `captureId` to query an earlier capture explicitly.
 
 A leading action word is still honoured: `/xcodebug logs`, `/xcodebug stop`.
 

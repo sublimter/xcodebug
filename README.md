@@ -134,7 +134,7 @@ See the [terminal examples](GUIDE.md#terminal-build-and-install) and
 
 ## pi/omp extension
 
-pi and omp load `index.ts` in-process. They do not need an MCP registration
+pi and omp load xcodebug in-process. They do not need an MCP registration
 or the shared skill.
 
 | Client | Install command |
@@ -143,6 +143,15 @@ or the shared skill.
 | omp | `omp plugin install npm:xcodebug` |
 
 Open a new project session and run `/xcodebug doctor`.
+
+In the pi terminal, you can keep typing during a build, launch or wait.
+The status bar shows Pod installation, build and app installation progress.
+Use `/xcodebug status` to inspect captures, line counts and log paths.
+`/xcodebug stop` cancels active and queued work and stops captures.
+Other operations run in order. A `wait` or `logs` queued during `launch`,
+`restart` or `syslog` reads that run's capture. If startup fails, the query
+fails too. Pass `captureId` to read a specific earlier run.
+Wait for the final result before relying on a build or launch having succeeded.
 
 ### Pushing logs into the conversation
 
@@ -153,7 +162,11 @@ The MCP adapter accepts only `off`; Claude Code and Codex use `logs`/`wait`.
 - `off` — pull with `logs`/`wait` only.
 - `wake` — new lines start a turn.
 
-Native slash-command results stay in the transcript and UI. Failed commands are queued for the next user turn and do not wake the model, including malformed arguments, preflight failures, and runtime failures. A command that completes successfully starts an analysis turn so its result can be interpreted. `push=wake` explicitly starts a turn for a valid parsed request, including when that request later fails during preflight or runtime. Malformed arguments cannot establish push intent and always remain queued.
+The pi terminal shows each completed slash command in the transcript. Ordinary
+results and failures do not start a model turn. Other native hosts queue them
+for the next user turn. A successful `command=` starts an analysis turn.
+`push=wake` also starts a turn for a valid parsed request, even on failure.
+Malformed arguments cannot establish push intent and never wake the model.
 
 Each push carries at most 80 lines and reports how many were omitted from that
 batch. Use `match` to narrow the pushed lines, for example with
@@ -162,7 +175,7 @@ omitted by a push, query `logs` with the same capture ID and an earlier cursor.
 A filtered query can also search retained files for lines evicted from memory.
 
 Native pi/omp needs only the extension, not this skill or an MCP connection.
-Both hosts register `extensions: ["./index.ts"]`; `pi.skills: []` disables pi's
+pi loads `pi.ts` and omp loads `index.ts`. `pi.skills: []` disables pi's
 package skill loading. The shared skill lives under `mcp/skills/`, outside the
 root `skills/` directory that omp scans independently of manifest fields.
 Native `/xcodebug` runs

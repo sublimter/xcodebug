@@ -180,10 +180,6 @@ function resolveProjectRoot(pi: ExtensionAPI, ctx?: ExtensionContext): string {
   return process.cwd();
 }
 
-function logDir(ctx: ExtensionContext): string {
-  return resolve(resolveAgentDir(ctx), "logs", "xcodebug");
-}
-
 /**
  * Drop the previous run's archives now that a new build has landed.
  *
@@ -312,7 +308,9 @@ function sameInstance(before: CaptureInstance, capture: Capture): boolean {
     before.relaunches === capture.relaunches && before.launchResult === capture.launchResult;
 }
 
+type PendingStart = { action: string; target: ActionTarget; captureId?: string };
 type ActionContext = { phase?: ResultPhase; target: ActionTarget; restart?: LaunchRecipe; device?: DeviceInfo;
+  queuedStart?: PendingStart;
   logRoot?: string;
   launchResult?: Capture["launchResult"];
   explicitTermination?: CaptureInstance;
@@ -387,7 +385,8 @@ export interface LiveDisplay {
   rows?: string[];
 }
 
-export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }: {
+export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, backgroundTuiCommands }: {
+  backgroundTuiCommands?: boolean;
   onLiveDisplay?: (display: LiveDisplay) => void;
   onProgress?: (text: string) => void;
 } = {}): void {
@@ -467,7 +466,12 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
   };
   const retiredCleanupWarnings: string[] = [];
   let shuttingDown = false;
+  const logDir = (ctx: ExtensionContext): string => {
+    if (shuttingDown) throw new Error("xcodebug session is shutting down");
+    return resolve(resolveAgentDir(ctx), "logs", "xcodebug");
+  };
   type OwnedOperation = {
+    start?: PendingStart;
     controller: AbortController;
     captures: Set<Capture>;
     terminateCaptures: boolean;
@@ -643,6 +647,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
    * and matches where the capture status appears a moment later.
    */
   const setRunPhase = (label: string): void => {
+    if (shuttingDown) return;
     onProgress?.(label);
     const startedAt = state.runPhase?.startedAt ?? Date.now();
     state.runPhase = { label, startedAt };
@@ -1399,7 +1404,12 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     return selector === undefined ? state.focusedCapture : active.values().next().value;
   };
 
-  const requireCapture = (captureId?: string, device?: string): Capture => {
+  const requireCapture = (captureId?: string, device?: string, start?: PendingStart): Capture => {
+    if (start) {
+      if (!start.captureId) throw new Error(`Previous ${start.action} failed to start a capture. Pass captureId to read an earlier run.`);
+      activeCapture(device); // Preserve the ambiguity check even when the queue supplies the ID.
+      captureId = start.captureId;
+    }
     if (captureId !== undefined) {
       const capture = state.captures.get(captureId);
       if (capture && (device === undefined || captureMatchesDevice(capture, device))) return capture;
@@ -1956,7 +1966,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     const resolved = execution.target;
     const onMac = process.platform === "darwin";
     const control = action === "stop" || (action === "status" && params.command === undefined);
-    if (!control || !activeOperation) state.uiCtx = ctx;
+    if (!shuttingDown && (!control || !activeOperation)) state.uiCtx = ctx;
     const configRead = ((action === "doctor" && onMac) || (action !== "restart" && !CONFIG_FREE_ACTIONS.has(action)))
       ? await readConfigDetails(projectRoot, params.profile).then(
         ({ config, path }) => ({ config, path, error: undefined }),
@@ -2520,7 +2530,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
             terminationReason: run.terminationReason, crashReport: run.crashReport },
         };
       }
-      const capture = requireCapture(params.captureId, params.device);
+      const capture = requireCapture(params.captureId, params.device, execution.queuedStart);
       Object.assign(resolved, { captureId: capture.id, device: capture.deviceLabel, deviceId: capture.deviceId, bundleId: capture.bundleId });
       const { jsonl } = options;
       const formatted = await readStorage(dirname(capture.logFile), signal, () => formatLogLines(capture, options));
@@ -2546,7 +2556,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     }
 
     if (action === "wait") {
-      const capture = requireCapture(params.captureId, params.device);
+      const capture = requireCapture(params.captureId, params.device, execution.queuedStart);
       Object.assign(resolved, { captureId: capture.id, device: capture.deviceLabel, deviceId: capture.deviceId, bundleId: capture.bundleId });
       const needle = toFilter(params.match, params.regex);
       if (!needle) throw new Error("wait requires match (a substring to wait for, or a pattern with regex=true).");
@@ -2805,14 +2815,17 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
         primary = await runAction(params, ctx, projectRoot, signal, onUpdate, undefined, execution);
         if (!primary.isError && ["build", "launch", "restart", "syslog", "export"].includes(params.action)) scheduleMaintenance(ctx, execution.logRoot);
       } catch (error) {
-        if (shuttingDown || signal?.aborted) throw error;
-        primary = actionFailure(error);
+        if (shuttingDown) throw error;
+        primary = signal?.aborted
+          ? { content: [{ type: "text", text: "cancelled xcodebug operation" }], details: { cancelled: true }, isError: true }
+          : actionFailure(error);
       }
     }
     const primaryDetails = asRecord(primary.details);
     const launchDetails = asRecord(primaryDetails.launch);
     const resultDetails = {
       ...primaryDetails,
+      ...(launchDetails.cancelled === true ? { cancelled: true } : {}),
       ...((launchDetails.timedOut === true || typeof launchDetails.exitCode === "number")
         ? { timedOut: launchDetails.timedOut, exitCode: launchDetails.exitCode } : {}),
       ...(typeof launchDetails.logFile === "string" ? { logFile: launchDetails.logFile } : {}),
@@ -2862,9 +2875,10 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     work: (signal: AbortSignal) => Promise<OperationResult>,
     callerSignal?: AbortSignal,
     stopCleanup?: Promise<ActionResult>,
+    start?: PendingStart,
   ): Promise<OperationResult> => {
     const operation: OwnedOperation = {
-      controller: new AbortController(), captures: new Set(), terminateCaptures: false, settled: executionTail,
+      start, controller: new AbortController(), captures: new Set(), terminateCaptures: false, settled: executionTail,
     };
     const { signal } = operation.controller;
     const forwardCancellation = (): void => operation.controller.abort(callerSignal?.reason);
@@ -2883,6 +2897,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
         started = true;
         const result = await withCommandSignal(signal, () => work(signal));
         if (shuttingDown) throw new Error("xcodebug session is shutting down");
+        if (start && !signal.aborted && (!result.isError || result.ranCommand)) start.captureId = start.target.captureId;
         return signal.aborted ? { ...result, isError: true } : result;
       } catch (error) {
         if (shuttingDown) throw new Error("xcodebug session is shutting down");
@@ -2922,13 +2937,20 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     ctx: ExtensionContext,
     callerSignal: AbortSignal | undefined,
     onUpdate: ActionUpdate | undefined,
+    piTui = false,
   ): Promise<OperationResult> => {
     const unavailable = availabilityError(params.action, params.command);
     if (unavailable) return Promise.resolve({ ...unavailable, ranCommand: false });
     const scoped = params.captureId !== undefined || params.device !== undefined;
     let targets: Capture[] = [];
+    // Resolve device aliases after queued starts have identified their actual devices.
+    let starts: PendingStart[] | undefined;
+    if (piTui && params.captureId === undefined && (params.action === "wait" || params.action === "logs")) {
+      for (const op of operations) if (op.start && !op.controller.signal.aborted) (starts ??= []).push(op.start);
+    }
     try {
-      if (params.action === "wait" || (params.action === "logs" && (params.captureId === undefined || state.captures.has(params.captureId)))) {
+      const liveLogs = params.action === "logs" && (params.captureId === undefined || state.captures.has(params.captureId));
+      if (!starts && (params.action === "wait" || liveLogs)) {
         requireCapture(params.captureId, params.device);
       }
       if (params.action === "stop") {
@@ -2948,15 +2970,19 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
       return runActionThenCommand(params, ctx, callerSignal, onUpdate);
     }
     if (params.action !== "stop") {
-      const execution = params.action === "terminate"
-        ? (callerSignal && pendingTerminations.get(callerSignal)) ?? terminationContext(params) : undefined;
+      const execution: ActionContext = params.action === "terminate"
+        ? (callerSignal && pendingTerminations.get(callerSignal)) ?? terminationContext(params) : { target: {} };
+      const start = backgroundTuiCommands && (params.action === "launch" || params.action === "restart" || params.action === "syslog")
+        ? { action: params.action, target: execution.target } : undefined;
       return admitOperation(signal => {
         if (params.action === "launch" || params.action === "build" || params.action === "restart") {
           state.uiCtx = ctx;
           setRunPhase(`${params.action} · preparing`);
         }
+        if (starts) execution.queuedStart = starts.findLast(({ target }) => params.device === undefined || !target.deviceId ||
+          matchesDevice(params.device, target.device, target.deviceId, target.udid));
         return runActionThenCommand(params, ctx, signal, onUpdate, undefined, execution);
-      }, callerSignal);
+      }, callerSignal, undefined, start);
     }
 
     callerSignal?.throwIfAborted();
@@ -2987,8 +3013,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     trackStoppingCleanup(resources);
     stopTail = resources;
     executionTail = Promise.all([executionTail, resources]).then(() => {});
+    const projectRoot = resolveProjectRoot(pi, ctx);
     const cleanup = settlesWithin(resources, 5_000).then(cleaned =>
-      runAction(params, ctx, resolveProjectRoot(pi, ctx), undefined, onUpdate,
+      runAction(params, ctx, projectRoot, undefined, onUpdate,
         { targets, cancelledOperations, cleanupPending: !cleaned }));
     if (!params.command) return cleanup.then(result => ({ ...result, ranCommand: false }));
     // Admit the preparing request now so another stop can cancel it, but a timed-out
@@ -3064,75 +3091,84 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
       "command=\"<shell line>\" runs a test command to completion and stops its capture" + (hostNotice ? ` ${hostNotice}` : ""),
     ...commandExtras,
     handler: async (args, ctx) => {
-
-      // Native commands have no caller to surface a throw to: malformed arguments
-      // or an invalid capture selector must be reported, not escape as a raw error.
-      let text: string;
-      let isError = false;
-      let cleanupPending = false;
-      let ranCommand = false;
+      const piTui = backgroundTuiCommands && ctx.mode === "tui";
       let parsed: ToolParams | undefined;
-      let goal: string | undefined;
-      let details: Record<string, unknown> = {};
+      let operation: Promise<OperationResult>;
       try {
-        parsed = parseCommandArgs(args);
-        ctx.ui.notify(`xcodebug: ${parsed.action}${parsed.match ? ` (${parsed.match})` : ""}…`, "info");
-        const result = enrichActionResult(parsed, await executeOperation(
-          parsed,
-          ctx,
-          undefined,
-          (update) => {
-            const frame = update.content[0]?.text;
-            if (frame) setRunPhase(frame);
-          },
-        ));
-        text = result.content[0]?.text ?? (result.isError ? "xcodebug failed" : "xcodebug done");
-        isError = result.isError === true;
-        ranCommand = result.ranCommand;
-        const resultDetails = asRecord(result.details);
-        const primary = asRecord(resultDetails.primary ?? resultDetails);
-        goal = parsed.goal ?? (parsed.action === "restart" ? asString(asRecord(primary.previous).goal) : undefined);
-        const { phase, target, requestedTarget, exitCode, timedOut, retryable, logFile, summary, diagnostics, code,
-          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
-          historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
-          buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, storage } = resultDetails;
-        details = { phase, target, requestedTarget, exitCode, timedOut, retryable, logFile, summary, diagnostics, code,
-          verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
-          historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
-          buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, storage };
-        cleanupPending = asRecord(result.details)?.cleanupPending === true || asRecord(asRecord(result.details)?.primary)?.cleanupPending === true;
+        const params = parseCommandArgs(args);
+        parsed = params;
+        ctx.ui.notify(`xcodebug: ${params.action}${params.match ? ` (${params.match})` : ""}…`, "info");
+        operation = executeOperation(params, ctx, undefined, update => {
+          const frame = update.content[0]?.text;
+          if (frame) setRunPhase(frame);
+        }, piTui).then(result => enrichActionResult(params, result));
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        text = reason.startsWith(`xcodebug ${runtimeVersion.identity.version}: invalid arguments (no action started):`)
-          ? reason : `xcodebug${parsed ? ` ${parsed.action}` : ""} failed: ${reason}`;
-        isError = true;
+        // Report malformed input and synchronous admission failures like execution failures.
+        operation = Promise.reject(error);
       }
-      const jsonl = parsed?.format === "jsonl" && !isError;
-      if (!jsonl) text = replyText(text, parsed?.action);
-      const withGoal = goal && !jsonl ? `goal: ${goal}\n${text}` : text;
-      ctx.ui.notify(text, isError ? "error" : "info");
-      // The command surface is how a verification run starts, so its outcome -
-      // including a failed build or install - has to reach the session itself.
-      // A toast is invisible to the model and would leave it blind to failures.
-      try {
-        pi.sendMessage(
-          {
-            customType: CAPTURE_PREFIX,
-            content: withGoal,
-            display: true,
-            details: { ...details, action: parsed?.action, goal, isError, command: parsed?.command, ...(cleanupPending ? { cleanupPending: true } : {}) },
-          },
-          // A successful command run is the explicit analysis boundary. A bare
-          // launch stays queued while the user drives the phone. Failures remain
-          // visible and queued unless `push=wake` explicitly requests a turn.
-          isError ? (parsed?.push === "wake" ? { deliverAs: "steer", triggerTurn: true } : { deliverAs: "nextTurn", triggerTurn: false })
-            : (ranCommand || parsed?.push === "wake" ? { deliverAs: "steer", triggerTurn: true } : { deliverAs: "nextTurn" }),
-        );
-      } catch {
-        // Session teardown; the toast already reported it.
-      }
+      // Pi reads the next input only after the handler returns. Admit work first so
+      // an immediate /xcodebug stop sees it, including a command appended to stop.
+      const done = reportNativeCommand(ctx, parsed, operation, piTui);
+      if (!piTui || !parsed || (parsed.action === "stop" && !parsed.command)) return done;
+      void done.catch(error => console.error("xcodebug: failed to deliver command result", error));
     },
   });
+
+  async function reportNativeCommand(ctx: ExtensionContext, parsed: ToolParams | undefined,
+    operation: Promise<OperationResult>, piTui = false): Promise<void> {
+    let text: string;
+    let isError = false;
+    let cleanupPending = false;
+    let ranCommand = false;
+    let goal: string | undefined;
+    let details: Record<string, unknown> = {};
+    try {
+      const result = await operation;
+      text = result.content[0]?.text ?? (result.isError ? "xcodebug failed" : "xcodebug done");
+      isError = result.isError === true;
+      ranCommand = result.ranCommand;
+      const resultDetails = asRecord(result.details);
+      const primary = asRecord(resultDetails.primary ?? resultDetails);
+      goal = parsed?.goal ?? (parsed?.action === "restart" ? asString(asRecord(primary.previous).goal) : undefined);
+      const { phase, target, requestedTarget, exitCode, timedOut, cancelled, retryable, logFile, summary, diagnostics, code,
+        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
+        historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
+        buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, storage } = resultDetails;
+      details = { phase, target, requestedTarget, exitCode, timedOut, cancelled, retryable, logFile, summary, diagnostics, code,
+        verdict, evidence, commandSummary, artifactPath, files, omitted, format, cursor, shown, total, missing, matchesShown, matchesOmitted, runs,
+        historical, coverageUnknown, coverageGaps, unavailableFiles, indexOrigin, logFiles, running, truncated, terminationReason, crashReport,
+        buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, storage };
+      cleanupPending = resultDetails.cleanupPending === true || primary.cleanupPending === true;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      text = reason.startsWith(`xcodebug ${runtimeVersion.identity.version}: invalid arguments (no action started):`)
+        ? reason : `xcodebug${parsed ? ` ${parsed.action}` : ""} failed: ${reason}`;
+      isError = true;
+    }
+    if (piTui && shuttingDown) return;
+    const jsonl = parsed?.format === "jsonl" && !isError;
+    if (!jsonl) text = replyText(text, parsed?.action);
+    const withGoal = goal && !jsonl ? `goal: ${goal}\n${text}` : text;
+    const wake = parsed?.push === "wake" || (!isError && ranCommand);
+    const level = isError && (details.cancelled !== true || cleanupPending) ? "error" : "info";
+    // Pi coalesces consecutive info notices. Append a single visible message without starting a turn.
+    if (!piTui || wake) ctx.ui.notify(text, level);
+    try {
+      pi.sendMessage(
+        {
+          customType: CAPTURE_PREFIX,
+          content: withGoal,
+          display: true,
+          details: { ...details, action: parsed?.action, goal, isError, command: parsed?.command, ...(cleanupPending ? { cleanupPending: true } : {}) },
+        },
+        wake ? { deliverAs: "steer", triggerTurn: true }
+          : piTui ? { triggerTurn: false }
+          : isError ? { deliverAs: "nextTurn", triggerTurn: false } : { deliverAs: "nextTurn" },
+      );
+    } catch {
+      if (piTui && !wake && !shuttingDown) ctx.ui.notify(text, level);
+    }
+  }
 
   // The todo widget survives turns because it repaints on agent_end; do the same
   // so a verification run stays visible while the user drives the phone.
@@ -3152,6 +3188,10 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
 
   pi.on("session_shutdown", async () => {
     shuttingDown = true;
+    // Pi invalidates the context as soon as this hook returns, even when cleanup is still pending.
+    const uiCtx = state.uiCtx;
+    const piTui = backgroundTuiCommands && uiCtx?.mode === "tui";
+    if (piTui) state.uiCtx = undefined;
     const cancelled = [...operations];
     const reason = cancelled.length > 0 ? new Error("xcodebug session is shutting down") : undefined;
     for (const operation of cancelled) operation.controller.abort(reason);
@@ -3191,8 +3231,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress }
     if (!cleaned) warnings.push("operation or resource cleanup remains pending after 3000ms");
     if (warnings.length > 0) {
       const message = `xcodebug shutdown cleanup incomplete: ${warnings.join("; ")}`;
-      state.uiCtx?.ui.notify(message, "warning");
-      console.error(message);
+      uiCtx?.ui.notify(message, "warning");
+      // A second write outside Pi's renderer shifts its terminal cursor during reload.
+      if (!piTui || !uiCtx.hasUI) console.error(message);
     }
   });
 }

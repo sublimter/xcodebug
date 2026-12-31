@@ -977,7 +977,11 @@ for (const operation of ["command", "build"]) {
     assert.ok(!stopped.isError, stopped.content[0].text);
     assert.match(stopped.content[0].text, /cancel/i);
     assert.doesNotMatch(stopped.content[0].text, /nothing to stop/i);
-    assert.equal((await running).isError, true);
+    const interrupted = await running;
+    assert.equal(interrupted.isError, true);
+    assert.equal(interrupted.structuredContent.cancelled, true);
+    assert.equal(interrupted.structuredContent.retryable, false);
+    if (operation === "build") assert.match(interrupted.structuredContent.text, /build cancelled/);
     const cancelled = await queued;
     assert.equal(cancelled.isError, true);
     assert.match(cancelled.content[0].text, /cancel/i);
@@ -1143,6 +1147,21 @@ test("stop preserves appended command output when it cancels queued work", { tim
   assert.match(result.content[0].text, /(?:^|\n)nothing to stop(?:\n|$)/, "cancellation status must not rewrite command stdout");
   assert.equal(result.structuredContent.verdict, "passed");
   await assert.rejects(access(join(root, "queued.pid")), { code: "ENOENT" });
+});
+
+test("a later bare stop exposes cancellation of a running stop command in MCP structured content", { timeout: 20_000 }, async t => {
+  const { root, bin, action, assertStopped } = await stopFixture(t);
+  const running = action({ action: "stop", command: `'${join(bin, "long-command")}'` });
+  const pids = await Promise.all([fixturePid(root, "command"), fixturePid(root, "command-child")]);
+  const stopped = await action({ action: "stop" });
+  assert.ok(!stopped.isError, stopped.content[0].text);
+  const result = await running;
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.phase, "command");
+  assert.equal(result.structuredContent.cancelled, true);
+  assert.equal(result.structuredContent.retryable, false);
+  assert.equal(result.structuredContent.verdict, "cancelled");
+  await assertStopped(pids);
 });
 
 test("signal shutdown drains an accepted stop and its appended command", { timeout: 30_000 }, async t => {

@@ -10,6 +10,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import xcodebug from "../index.ts";
+import piExtension from "../pi.ts";
 import { pruneLogs } from "../archive.ts";
 import { BUILD_RECEIPT_NAME } from "../build-cache.ts";
 import { pullCrashReport } from "../devices.ts";
@@ -47,7 +48,7 @@ const INFO_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 //               a crash from 2020 and a resource diagnostic are always there
 //   builds      one line per xcodebuild build
 //   edit-during-build  the build finds the sources changed under it
-async function session(t) {
+async function session(t, extension = xcodebug) {
   const setPlatform = mockPlatform(t, "darwin");
   const root = await realpath(await mkdtemp(join(tmpdir(), "xcodebug-run-test-")));
   const bin = join(root, "bin");
@@ -311,7 +312,7 @@ exec /bin/sleep 120`);
   let command;
   const hooks = new Map();
   const messages = [];
-  xcodebug({ cwd: repo, registerTool(value) { tool = value; }, on(name, fn) { hooks.set(name, fn); },
+  extension({ cwd: repo, registerTool(value) { tool = value; }, on(name, fn) { hooks.set(name, fn); },
     registerCommand(_name, value) { command = value; }, sendMessage(message, options) { messages.push({ ...message, options }); } });
   const notifications = [];
   const uiState = {};
@@ -985,6 +986,8 @@ test("launch reports the failed stage and never starts the appended command", { 
   assert.equal(failedInstall.isError, true);
   assert.equal(failedInstall.details.phase, "install");
   assert.equal(failedInstall.details.exitCode, 19);
+  assert.notEqual(failedInstall.details.cancelled, true);
+  assert.match(failedInstall.content[0].text, /fixture install refused/);
   assert.equal(failedInstall.details.target.appPath, s.app);
   await rm(join(s.root, "fail-install"));
   await s.flag("fail-launch");
@@ -1261,6 +1264,249 @@ test("updating Pods invalidates builds for every scheme, even if the Git tree an
   assert.equal(await s.count("pod-installs"), 1);
 });
 
+// Pi's editor waits for each slash handler before dispatching the next input.
+async function submit(s, args) {
+  const returned = await Promise.race([s.native(args).then(() => true), delay(0).then(() => false)]);
+  assert.ok(returned, `Pi input blocked by ${args}`);
+}
+
+test("Pi TUI admits work before returning and stop cancels running and queued commands", { timeout: 15_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  const pidFile = join(s.root, "command.pid");
+  await submit(s, `await command="echo $$ > '${pidFile}'; exec /bin/sleep 120"`);
+  const pid = await until(() => readFile(pidFile, "utf8").then(Number, () => undefined), "running command");
+  await submit(s, "devices");
+  await s.native("stop");
+  assert.match(s.messages.at(-1).content, /cancelled 2 operation/);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  assert.equal(await s.count("device-queries"), 0);
+  assert.equal(s.messages.filter(m => m.details.isError).length, 2);
+  assert.equal(s.uiState.status, undefined);
+  await submit(s, "devices");
+  await until(() => s.messages.at(-1).details.action === "devices", "post-stop result");
+  assert.equal(s.messages.at(-1).details.isError, false);
+  assert.equal(await s.count("device-queries"), 1);
+});
+
+test("Pi TUI queues implicit wait and logs until launch, delivering each result once", { timeout: 15_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  const startup = holdCaptureStartup(s.logs, "mkdtemp");
+  try {
+    await submit(s, `launch device=test-device appPath="${s.app}" push=off dualChannel=false`);
+    await until(startup.entered, "launch before capture registration");
+    await submit(s, 'wait match="instance 1 logging" timeoutSeconds=3');
+    await submit(s, "logs");
+    await submit(s, "wait captureId=missing match=never");
+    await until(() => s.messages.length, "immediate invalid capture response");
+    assert.equal(s.messages.length, 1);
+    assert.match(s.messages[0].content, /Unknown capture/);
+  } finally {
+    startup.restore();
+  }
+  await until(() => s.messages.some(m => m.details.action === "logs"), "queued log read");
+  const results = s.messages.slice(1);
+  assert.deepEqual(results.map(m => m.details.action), ["launch", "wait", "logs"]);
+  for (const message of results) {
+    assert.equal(message.details.isError, false, message.content);
+    assert.equal(message.display, true);
+    assert.deepEqual(message.options, { triggerTurn: false }, "Pi must append the result without waiting for a model turn");
+    assert.ok(!s.notifications.some(n => n.message === message.content), "a result must not appear twice");
+  }
+  assert.equal(results[1].details.target.captureId, results[0].details.target.captureId);
+  assert.equal(results[2].details.target.captureId, results[0].details.target.captureId);
+  assert.match(results[2].content, /instance 1 logging/);
+});
+
+for (const stage of ["build", "install", "restart", "syslog"]) {
+  test(`Pi TUI queued reads reject old evidence after failed ${stage}`, { timeout: 15_000 }, async t => {
+    const s = await session(t, piExtension);
+    s.context.mode = "tui";
+    const old = (await s.ok({ action: "launch", ...s.prebuilt, scheme: "Probe" })).details.capture;
+    const start = stage === "syslog" ? "syslog device=test-device"
+      : stage === "install" ? `launch device=test-device appPath="${s.app}"`
+      : `${stage === "restart" ? "restart" : "launch"} project="${s.built.project}" scheme=Probe device=test-device`;
+    if (stage !== "syslog") await s.flag(stage === "install" ? "fail-install" : "fail-build");
+    await s.flag("pause-devices");
+    try {
+      await submit(s, `${start} push=off`);
+      await submit(s, `wait match="instance 1 logging" command=": > '${join(s.root, "wrong-run")}'"`);
+      await submit(s, "logs");
+      await submit(s, `logs captureId=${old.id}`);
+      await submit(s, "devices");
+    } finally { await rm(join(s.root, "pause-devices")); }
+    await until(() => s.messages.some(m => m.details.action === "devices"), "independent command after failed startup");
+    const [failed, wait, logs, historical, devices] = s.messages;
+    assert.equal(failed.details.isError, true, failed.content);
+    for (const query of [wait, logs]) {
+      assert.equal(query.details.isError, true, query.content);
+      assert.match(query.content, /failed to start a capture/);
+      assert.doesNotMatch(query.content, /instance 1 logging/);
+      assert.deepEqual(query.options, { triggerTurn: false });
+    }
+    assert.equal(await s.count("wrong-run"), 0);
+    assert.match(historical.content, /instance 1 logging/);
+    assert.equal(historical.details.target.captureId, old.id);
+    assert.equal(devices.details.isError, false);
+  });
+}
+
+test("Pi TUI binds each queued read to its own start even across a failed predecessor", { timeout: 15_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  await s.flag("pause-devices");
+  try {
+    await submit(s, "syslog device=test-device push=off");
+    await submit(s, "logs");
+    await submit(s, `launch device=test-device appPath="${s.app}" dualChannel=false push=off`);
+    await submit(s, "logs");
+  } finally { await rm(join(s.root, "pause-devices")); }
+  await until(() => s.messages.length === 4, "independent capture after failed syslog");
+  const [failed, skipped, launched, logs] = s.messages;
+  assert.equal(failed.details.isError, true);
+  assert.match(skipped.content, /failed to start a capture/);
+  assert.equal(launched.details.isError, false, launched.content);
+  assert.equal(logs.details.target.captureId, launched.details.target.captureId);
+  assert.match(logs.content, /instance 1 logging/);
+});
+
+test("Pi TUI queued reads honor the most recent start and preserve other device selection", { timeout: 20_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  await s.flag("second-device");
+  await s.flag("pause-devices");
+  try {
+    await submit(s, `launch device=test-device appPath="${s.app}" dualChannel=false push=off`);
+    await submit(s, "syslog device=second-udid processName=Other push=off");
+    await submit(s, "logs device=test-udid");
+    await submit(s, "logs device=Second");
+    await submit(s, "logs");
+  } finally { await rm(join(s.root, "pause-devices")); }
+  await until(() => s.messages.length === 5, "queries on two devices");
+  const [first, second, primary, other, ambiguous] = s.messages;
+  assert.equal(first.details.isError, false, first.content);
+  assert.equal(second.details.isError, false, second.content);
+  assert.equal(primary.details.target.captureId, first.details.target.captureId);
+  assert.equal(other.details.target.captureId, second.details.target.captureId);
+  assert.match(ambiguous.content, /Several devices/);
+});
+
+test("Pi TUI reports errors without waking unless a valid request opted in", async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  await s.native("stop keepApp=invalid push=wake");
+  assert.equal(s.messages[0].details.isError, true);
+  assert.deepEqual(s.messages[0].options, { triggerTurn: false });
+  await submit(s, "wait captureId=missing match=never push=wake");
+  await until(() => s.messages.length === 2, "explicit error notification");
+  assert.deepEqual(s.messages[1].options, { deliverAs: "steer", triggerTurn: true });
+  await submit(s, 'status command="exit 0"');
+  await until(() => s.messages.length === 3, "successful appended command notification");
+  assert.deepEqual(s.messages[2].options, { deliverAs: "steer", triggerTurn: true });
+});
+
+test("Pi TUI cancels queued capture reads before launch finishes installing", { timeout: 15_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  await s.flag("hold-install");
+  await submit(s, `launch device=test-device appPath="${s.app}" push=off`);
+  await until(() => s.count("install.pid"), "pending installation");
+  await submit(s, "wait match=READY");
+  await submit(s, "logs");
+  await s.native("stop");
+  assert.match(s.messages.at(-1).content, /cancelled 3 operation/);
+  const cancelled = s.messages.slice(0, -1);
+  assert.deepEqual(cancelled.map(m => m.details.action), ["launch", "wait", "logs"]);
+  for (const { details, content } of cancelled) {
+    assert.equal(details.cancelled, true, content);
+    assert.equal(details.isError, true);
+    assert.equal(details.retryable, false);
+  }
+  for (const message of s.messages) assert.deepEqual(message.options, { triggerTurn: false });
+  assert.equal(cancelled[0].details.phase, "install");
+  assert.match(cancelled[0].content, /install cancelled/);
+  assert.doesNotMatch(cancelled[0].content, /install failed/);
+  assert.equal(await s.count("launches"), 0);
+});
+
+test("Pi TUI reload detaches the old context before late cleanup and stop complete", { timeout: 15_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  const startup = holdCaptureStartup(s.logs, "mkdtemp");
+  const stderr = [];
+  t.mock.method(console, "error", (...args) => stderr.push(args.join(" ")));
+  const descriptors = Object.getOwnPropertyDescriptors(s.context);
+  const staleReads = [];
+  try {
+    await submit(s, `launch device=test-device appPath="${s.app}" push=wake dualChannel=false`);
+    await until(startup.entered, "launch to hold a cleanup resource");
+    await submit(s, 'stop command="echo should-not-run"');
+    const drained = assert.rejects(s.call({ action: "devices" }), /session is shutting down/);
+    await Promise.race([s.shutdown(), delay(4_500).then(() => assert.fail("reload waited past the cleanup budget"))]);
+    assert.ok(s.notifications.some(n => n.level === "warning" && /cleanup incomplete/.test(n.message)));
+    const notices = s.notifications.length;
+    for (const key of Object.keys(descriptors)) {
+      Object.defineProperty(s.context, key, { configurable: true, get() {
+        staleReads.push(key);
+        throw new Error(`stale Pi context: ${key}`);
+      } });
+    }
+    startup.release();
+    await drained;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(staleReads, []);
+    assert.equal(s.messages.length, 0);
+    assert.equal(s.notifications.length, notices);
+    assert.deepEqual(stderr, [], "Pi already received the warning through its UI");
+    assert.equal(await s.count("launches"), 0);
+    assert.deepEqual((await readdir(s.logs)).filter(name => name.startsWith(".xcodebug-launch-")), []);
+  } finally {
+    Object.defineProperties(s.context, descriptors);
+    startup.restore();
+  }
+});
+
+test("Pi TUI can stop a command appended to stop and suppresses results after shutdown", { timeout: 15_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  const pidFile = join(s.root, "command.pid");
+  await submit(s, `stop command="echo $$ > '${pidFile}'; exec /bin/sleep 120"`);
+  const pid = await until(() => readFile(pidFile, "utf8").then(Number, () => undefined), "appended command");
+  await s.native("stop");
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  assert.match(s.messages.at(-1).content, /cancelled 1 operation/);
+  await s.flag("hold-devices");
+  await submit(s, "devices push=wake");
+  await until(() => s.count("device-query.pid"), "device discovery");
+  await submit(s, "devices");
+  const delivered = s.messages.length, notices = s.notifications.length;
+  await s.shutdown();
+  assert.equal(s.messages.length, delivered, "old results must not wake the next session");
+  assert.equal(s.notifications.length, notices);
+  assert.equal(await s.count("device-queries"), 1);
+});
+
+test("Pi TUI admits an immediate stop before the queued command starts", async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  const pending = s.native("devices");
+  await s.native("stop");
+  await pending;
+  assert.match(s.messages.at(-1).content, /cancelled 1 operation/);
+  assert.equal(await s.count("device-queries"), 0);
+});
+
+for (const mode of ["rpc", "print", "json", "omp"]) {
+  test(`${mode} still waits for native command results`, async t => {
+    const s = await session(t, mode === "omp" ? xcodebug : piExtension);
+    s.context.mode = mode === "omp" ? "tui" : mode;
+    await s.native("devices");
+    assert.equal(s.messages.at(-1)?.details.action, "devices");
+    assert.equal(s.messages.at(-1).details.isError, false);
+  });
+}
+
 test("stop cancels an executing command even when no capture exists", { timeout: 20_000 }, async t => {
   const s = await session(t);
   const caller = new AbortController();
@@ -1284,6 +1530,17 @@ test("stop cancels an executing command even when no capture exists", { timeout:
   }
 });
 
+test("an install timeout remains retryable and distinct from a stop", { timeout: 10_000 }, async t => {
+  const s = await session(t);
+  await s.flag("hold-install");
+  const result = await s.call({ action: "install", device: s.prebuilt.device, appPath: s.app, timeoutSeconds: 1 });
+  assert.equal(result.isError, true);
+  assert.equal(result.details.timedOut, true);
+  assert.notEqual(result.details.cancelled, true);
+  assert.equal(result.details.retryable, true);
+  assert.match(result.content[0].text, /install timed out/);
+});
+
 test("stop cancels installation before launch or syslog startup", { timeout: 20_000 }, async t => {
   const s = await session(t);
   await s.flag("hold-install");
@@ -1299,6 +1556,65 @@ test("stop cancels installation before launch or syslog startup", { timeout: 20_
   assert.equal(s.uiState.status, undefined);
   assert.equal(s.uiState.widget, undefined);
 });
+
+test("native stop cancels build settings discovery and retains its log", { timeout: 15_000 }, async t => {
+  const s = await session(t);
+  await s.flag("hold-build-settings");
+  const launching = s.call({ action: "launch", ...s.built });
+  await until(() => s.uiState.status?.includes("resolving App product"), "build settings query");
+  await s.native("stop");
+  const result = await launching;
+  assert.equal(result.details.cancelled, true);
+  assert.equal(result.details.phase, "build");
+  assert.match(result.content[0].text, /build cancelled/);
+  assert.match(await readFile(result.details.logFile, "utf8"), /-showBuildSettings/);
+  assert.equal(await s.count("builds"), 0);
+  assert.equal(await s.count("installs"), 0);
+});
+
+for (const stage of ["saving", "recording"]) {
+  test(`Pi TUI stop while ${stage} a built App preserves build evidence`, { timeout: 15_000 }, async t => {
+    const s = await session(t, piExtension);
+    s.context.mode = "tui";
+    let entered = false;
+    const resume = Promise.withResolvers();
+    const original = fs.promises.readdir;
+    const hook = t.mock.method(fs.promises, "readdir", async (path, ...args) => {
+      if (String(path).endsWith("/Probe.app") && args[0]?.withFileTypes &&
+          String(path).includes("/.xcodebug-products-") === (stage === "recording")) {
+        entered = true;
+        await resume.promise;
+      }
+      return original(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await submit(s, `launch project="${s.built.project}" scheme=Probe device=test-device push=off`);
+      await until(() => entered, `${stage} product`);
+      const stopping = s.native("stop");
+      resume.resolve();
+      await stopping;
+      const [build, stop] = s.messages;
+      assert.equal(build.details.phase, "build");
+      assert.equal(build.details.action, "launch");
+      assert.equal(build.details.cancelled, true);
+      assert.equal(build.details.exitCode, 0);
+      assert.equal(build.details.retryable, false);
+      assert.equal(build.details.target.scheme, "Probe");
+      assert.match(build.content, /build cancelled/);
+      assert.ok(build.content.includes(build.details.logFile));
+      assert.match(await readFile(build.details.logFile, "utf8"), /BUILD SUCCEEDED/);
+      assert.match(stop.content, /cancelled 1 operation/);
+      assert.equal(await s.count("installs"), 0);
+      assert.equal(await s.count("launches"), 0);
+      if (stage === "saving") assert.deepEqual((await readdir(s.logs)).filter(name => name.startsWith(".xcodebug-products-")), []);
+    } finally {
+      resume.resolve();
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
 
 test("native stop cancels a no-capture build and already-admitted tool and native work", { timeout: 20_000 }, async t => {
   const s = await session(t);
@@ -1316,6 +1632,16 @@ test("native stop cancels a no-capture build and already-admitted tool and nativ
   assert.equal(await s.count("queued-command"), 0, "an admitted command must not start after stop");
   assert.equal(await s.count("device-queries"), queries, "an admitted native discovery must not start after stop");
   assert.equal(await s.count("builds"), 1);
+  const build = s.messages.find(message => message.details.action === "build");
+  assert.equal(build.details.phase, "build");
+  assert.equal(build.details.cancelled, true);
+  assert.equal(build.details.retryable, false);
+  assert.equal(build.details.timedOut, false);
+  assert.equal(build.details.isError, true);
+  assert.match(build.content, /build cancelled/);
+  assert.doesNotMatch(build.content, /build failed/);
+  assert.match(await readFile(build.details.logFile, "utf8"), /CompileC probe/);
+  assert.ok(s.notifications.some(n => n.level === "info" && /build cancelled/.test(n.message)));
   const stop = s.messages.find(message => message.details?.action === "stop");
   assert.match(stop.content, /cancelled \d+ operation/);
   assert.doesNotMatch(stop.content, /nothing to stop/);

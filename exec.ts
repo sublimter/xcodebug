@@ -32,6 +32,7 @@ export interface CommandResult {
   stderr: string;
   code: number;
   timedOut: boolean;
+  cancelled?: boolean;
   /**
    * True when a stream exceeded `maxBytes` and its beginning was dropped.
    *
@@ -99,6 +100,7 @@ export function runCommand(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let cancelled = false;
     let settled = false;
     let truncated = false;
     let abortTimer: ReturnType<typeof setTimeout> | undefined;
@@ -131,6 +133,8 @@ export function runCommand(
       }
     };
     const onAbort = (): void => {
+      // Preserve an earlier timeout or process exit while the remaining output drains.
+      cancelled = !timedOut && child.exitCode === null && child.signalCode === null;
       // Let xcodebuild cancel its build-service work before forcing down its process group.
       killTree("SIGINT");
       abortTimer = setTimeout(() => killTree(), 2_000);
@@ -143,7 +147,7 @@ export function runCommand(
     const timer =
       timeoutMs > 0
         ? setTimeout(() => {
-            timedOut = true;
+            if (!cancelled) timedOut = true;
             killTree();
           }, timeoutMs)
         : undefined;
@@ -168,7 +172,7 @@ export function runCommand(
       if (timer) clearTimeout(timer);
       clearTimeout(abortTimer);
       signal?.removeEventListener("abort", onAbort);
-      resolve({ stdout, stderr, code, timedOut, truncated });
+      resolve({ stdout, stderr, code, timedOut, cancelled, truncated });
     };
 
     child.stdout?.setEncoding("utf8");
