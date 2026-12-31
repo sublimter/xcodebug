@@ -124,7 +124,7 @@ export async function registerNativeCommand($, e) {
     const existing = (await $.command.list()).some(command => command.name === 'xcodebug' || command.name === 'xcodebug:xcodebug');
     if (!existing) {
       await $.command.register({
-        name: 'xcodebug', description: 'Build, launch and capture with xcodebug',
+        name: 'xcodebug', description: 'Run an iOS app on a physical device and capture live console logs',
         argumentHint: '[action] [key=value ...]', immediate: true,
       });
     }

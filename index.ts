@@ -3063,7 +3063,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
     name: "xcodebug",
     label: "Xcode Device Debug",
     description:
-      "Build/install/launch an iOS app on a physical device and stream its Xcode-console output into this session. " +
+      "Build, install and launch native or cross-platform iOS apps on physical devices and capture live console logs. " +
       "Actions: devices, changes, build, buildStatus, install, launch, syslog, logs, wait, history, status, stop, terminate, doctor, restart, await, export, feedback, cleanup. " +
       "cleanup previews this client's storage; set apply=true only when explicitly asked to remove eligible files. " +
       "build and launch first check the working tree: any source change rebuilds, and a new file inside a pod runs " +
@@ -3075,7 +3075,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
       "restart rebuilds, reinstalls and relaunches the last app in this session, for a mid-run code edit; a command= that launch carried runs again afterwards, so restart alone closes the edit→restart→test loop. " +
       "await runs a shell command (command=\"...\") to completion, then stops the capture it was watching and reports the exit code, so an automated run and its app-side log arrive together. Passing command= to launch runs it after the app is already up, which is the one-command linkage run." +
       (hostNotice ? ` ${hostNotice}` : ""),
-    promptSnippet: hostNotice || "Build/launch iOS apps, read console logs, or submit explicitly requested xcodebug feedback to GitHub",
+    promptSnippet: hostNotice || "Run native or cross-platform iOS apps on physical devices, capture console logs live, or submit explicitly requested xcodebug feedback to GitHub",
     promptGuidelines: [
       "Use xcodebug instead of raw xcodebuild/devicectl when debugging on a physical iOS device; save each capture's returned cursor and pass it as since in the next logs read to exclude earlier output.",
       "xcodebug action=launch restarts the app; use action=syslog when the app must keep running.",
@@ -3122,8 +3122,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
   };
 
   pi.registerCommand("xcodebug", {
-    description: "Build, install and launch on a device, then stream its console; stop cancels executing work and captures; feedback submits a public GitHub issue. " +
-      "command=\"<shell line>\" runs a test command to completion and stops its capture" + (hostNotice ? ` ${hostNotice}` : ""),
+    description: "Run an iOS app on a physical device and stream console logs. " +
+      "Use stop without a selector to cancel all work and captures, or feedback to submit a public GitHub issue. " +
+      "Add command=\"<shell line>\" to run a test command and stop its capture when it finishes." + (hostNotice ? ` ${hostNotice}` : ""),
     ...commandExtras,
     handler: async (args, ctx) => {
       const piTui = backgroundTuiCommands && ctx.mode === "tui";

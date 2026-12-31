@@ -12,6 +12,55 @@ A bare in-session invocation launches the app. Use `status` to inspect an existi
 capture without launching. For terminal builds and installs, see the
 [standalone CLI](README.md#standalone-cli).
 
+### Choose the iOS app scheme
+
+Use the app scheme in your iOS project or workspace. Pass `scheme=` if
+xcodebug finds multiple candidates or you need a specific target. See the
+[project and device requirements](REFERENCE.md#project-and-device-requirements).
+
+| Project | What to select |
+|---|---|
+| Swift, Objective-C or mixed-language app | The app scheme in its `.xcworkspace` or `.xcodeproj`. For CocoaPods, open the workspace. |
+| Flutter | The `Runner` workspace and app scheme, or your flavor's scheme. |
+| React Native | The iOS app scheme in the project's iOS workspace or project. Start Metro separately if the build loads JavaScript from it. |
+| Unity, Cocos or Unreal Engine | Generate or export the iOS project first. Choose the app scheme in the generated Xcode project, such as `Unity-iPhone` instead of `UnityFramework`. |
+| Kotlin Multiplatform | The iOS host app scheme. Prepare the shared Kotlin framework as required by the project. |
+| Swift package, framework or pod | A host or demo app that uses the component you want to exercise. |
+| Widget or app extension | The containing app scheme. |
+
+For Flutter on a physical device, use `Release` or `Profile` with xcodebug's
+console launch. On iOS 14 and later, Flutter's `Debug` build needs Flutter or
+Xcode debugger support to start. From the project root, with the standard iOS
+workspace and settings, run:
+
+```text
+/xcodebug launch workspace=ios/Runner.xcworkspace scheme=Runner configuration=Release
+```
+
+If the project uses flavors, select the flavor's scheme and corresponding
+Release or Profile configuration. Use `flutter run` for Debug and hot reload.
+
+For a component with a demo app, select the demo's scheme. Replace the example
+paths and names with those in your checkout.
+
+```text
+/xcodebug launch workspace=Example/Demo.xcworkspace scheme=DemoApp
+```
+
+Use Xcode or your framework's debugger for breakpoints and runtime inspection.
+
+### Use a prebuilt app
+
+Pass a signed `.app` directory and its bundle ID to install and launch that
+build. Repeat the command to run the same binary again. See
+[prebuilt app requirements](REFERENCE.md#project-and-device-requirements).
+
+```text
+/xcodebug launch appPath=/path/to/MyApp.app bundleId=com.example.myapp
+```
+
+To keep an app running, [attach to its system logs](REFERENCE.md#syslog-attach-without-relaunching).
+
 ### Storage cleanup
 
 Use `/xcodebug cleanup` to inspect the private storage root without writing or
@@ -63,7 +112,7 @@ apps. See the [full policy](REFERENCE.md#storage-cleanup).
 
 Use the terminal CLI when you want to install a development build with your
 agent and the Xcode GUI closed. Put Bun on `PATH`, install xcodebug, connect the
-iPhone over USB, and run from the iOS project directory.
+device over USB, and run from the iOS project directory.
 
 ```bash
 npm install -g xcodebug@latest
@@ -164,9 +213,9 @@ See [feedback](REFERENCE.md#feedback) for prerequisites and failure handling.
 
 ### How logs reach the conversation
 
-In Claude Code and Codex, use `logs` to read new lines or `wait` to look for
-an expected line. MCP only accepts `push=off`. Neither client's live display
-sends logs to the model.
+Use `logs` to read new lines or `wait` to look for an expected line. See
+[MCP logs and display](REFERENCE.md#mcp-logs-and-display) for how Claude Code
+and Codex display live output and retrieve model evidence.
 
 For incremental reads, pass the previous `cursor` as `since` with the same
 `captureId`. The console and its syslog companion each have their own cursor.

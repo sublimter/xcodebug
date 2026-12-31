@@ -1,6 +1,6 @@
 {
   "name": "xcodebug",
-  "description": "Build, launch, and capture live logs from iOS devices",
+  "description": "Build and run native and cross-platform iOS apps on physical devices with Xcode. Capture live console logs in Claude Code.",
   "author": { "name": "sublimter" },
   "skills": "./mcp/skills/",
   "hooks": "./claude/hooks/marketplace.json",

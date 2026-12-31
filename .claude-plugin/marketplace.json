@@ -1,6 +1,6 @@
 {
   "name": "sublimter-xcodebug",
-  "description": "Xcode debugging tools for physical iOS devices",
+  "description": "Xcode builds and live device logs for native and cross-platform iOS apps",
   "owner": { "name": "sublimter" },
   "plugins": [{ "name": "xcodebug", "source": "./" }]
 }

@@ -24,7 +24,7 @@ async function main(signal: AbortSignal): Promise<number> {
     },
   });
   if (help) {
-    if (!cleanup) console.log("Usage: xcodebug [--device DEVICE] [--scheme SCHEME] [--workspace PATH | --project PATH] [--configuration NAME]\nBuild and install from the current directory on a physical iOS device.");
+    if (!cleanup) console.log("Usage: xcodebug [--device DEVICE] [--scheme SCHEME] [--workspace PATH | --project PATH] [--configuration NAME]\nBuild and install an iOS app on a USB-connected device. Use --scheme to override the configured or discovered Xcode app scheme.");
     console.log("xcodebug cleanup [--scope logs|products|cache] [--apply]\nPreview eligible files in this CLI's store; --apply removes them.");
     return 0;
   }

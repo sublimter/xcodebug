@@ -1,6 +1,6 @@
 ---
 name: xcodebug
-description: "Builds, launches, and captures console logs from physical iOS devices using the registered native xcodebug tool or a connected xcodebug MCP server. Also previews or cleans private xcodebug storage and submits explicitly requested feedback as public GitHub issues. Use when the user invokes xcodebug, requests its doctor/devices/status/logs/wait/stop/restart/cleanup/feedback actions, or wants to verify an iOS app on a real device using its console."
+description: "Use xcodebug for explicit xcodebug actions, or to run and verify native or cross-platform iOS apps on a physical device using an existing Xcode project or signed device build. Capture live console logs. Also handles xcodebug diagnostics, private storage cleanup, and explicitly requested public feedback. Use framework tooling for requests limited to project export, hot reload, or debugger attachment."
 ---
 
 # xcodebug
@@ -60,8 +60,9 @@ Both explicit invocation and a matching natural-language request can use this sk
   project `cwd` and does not accept `command`. It requires an authenticated `gh` CLI.
   Report the returned issue URL. An uncertain submission may already have created
   an issue; do not retry or substitute a shell/network operation.
-- For an explicit action, call the selected tool with that action and the supplied
-  parameters immediately. Do not replace execution with instructions for the user.
+- For an explicit action, execute the supplied action and parameters immediately
+  through the selected tool, then report its result. Make one call unless the
+  argument correction below applies.
 - Accept `action [key=value ...]`, `action=... [key=value ...]`, or a JSON parameter
   object. Actions: `doctor`, `devices`, `changes`, `build`, `buildStatus`, `install`,
   `launch`, `syslog`, `logs`, `wait`, `history`, `status`, `stop`, `terminate`,
@@ -71,7 +72,8 @@ Both explicit invocation and a matching natural-language request can use this sk
 - Use the live tool schema for parameter names and types. Preserve quoted strings,
   numeric `since`/`limit`/`timeoutSeconds`, booleans, JSON `args` arrays and
   `environment` objects. Keep a supplied `command` shell line intact.
-- Omit unspecified parameters so the selected tool can apply its project configuration.
+- Omit unspecified parameters so the selected tool can apply its project
+  configuration and discover the Xcode project and app scheme as needed.
   Do not fill unrelated optional fields with `0`, `false`, empty strings, arrays or objects.
   On MCP only, if the client requires a value for an unused optional field,
   use `null` as advertised by its schema; the adapter treats it as omitted.
@@ -86,9 +88,7 @@ Both explicit invocation and a matching natural-language request can use this sk
   `push="context"` and `push="wake"` are unsupported; this does not prohibit
   the numeric `context` option on filtered `logs` calls. Explain an unsupported
   explicit push value instead of changing it silently. Native tools retain their push modes.
-- For an explicit action, make one selected-tool call, report its result, and stop.
-  Do not add diagnostic `status` calls or retry a failed operation.
-  `logs` never authorizes launching an app, and `launch` does not imply an immediate `stop`.
+- `logs` never authorizes launching an app, and `launch` does not imply an immediate `stop`.
 - Exception: if your call is rejected with an error beginning
   `xcodebug <version>: invalid arguments (no action started):`, correct only
   invalid arguments you introduced and retry the same tool and action once.

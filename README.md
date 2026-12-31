@@ -2,22 +2,23 @@
 
 ## Overview
 
-Build and install an app on a **physical iOS device** from the terminal. In an
-agent session, also launch the app and read its console output
-(stdout/stderr + os_log).
+**Run iOS apps on a physical device and capture live console logs in your coding
+agent.** xcodebug builds, installs and launches the app from Pi, omp, Claude
+Code or Codex. The standalone CLI builds and installs it from your terminal.
 
-No jailbreak, no LLDB attach, no paid account. It uses the tooling Xcode itself
-ships with:
+The key requirement for a source build is an **Xcode app scheme** that produces
+an installable iOS `.app` for the connected device. This works for native apps
+and can also work for cross-platform projects such as Flutter, React Native,
+Unity and Kotlin Multiplatform once their iOS project is ready for Xcode.
+See [how to choose the app scheme](GUIDE.md#choose-the-ios-app-scheme).
 
-| What Xcode's console shows | How xcodebug gets it |
+xcodebug captures console output without attaching LLDB or requiring a jailbreak.
+
+| Action | Tool |
 |---|---|
-| `print` / `NSLog` / `os_log` | `xcrun devicectl device process launch --console` |
-| os_log in the console | `OS_ACTIVITY_DT_MODE=YES` on that launch |
-| an app you don't want to restart | `idevicesyslog -p <PID>` for an explicit or configured `bundleId`, otherwise `-p <ProcessName>` (optional) |
-| build + install | `xcodebuild` + `xcrun devicectl device install app` |
-
-`devicectl --console` needs the app to be launched *by* it, so `launch` restarts
-the app. `syslog` attaches to an already-running process instead.
+| Build and install | `xcodebuild` and `xcrun devicectl device install app` |
+| Start a fresh app instance with live stdout, stderr and available unified logs | `xcrun devicectl device process launch --console` with `OS_ACTIVITY_DT_MODE=YES` |
+| Read system logs from an already-running app | [`syslog` via `idevicesyslog`](REFERENCE.md#syslog-attach-without-relaunching) |
 
 | Client | Recommended installation | Entry point |
 |---|---|---|
@@ -82,7 +83,8 @@ for retained metadata, byte counters and busy operations.
 | Need | Why |
 |---|---|
 | macOS + Xcode (command-line tools) | only Xcode/device actions: `xcodebuild`, `xcrun devicectl` |
-| USB-connected physical iOS device | required for device-targeted build, install, launch and syslog; not for doctor, cleanup or feedback |
+| USB-connected physical iOS device | required for device-targeted build, install, launch and syslog. Enable Developer Mode when required. |
+| App signing for the selected device | Xcode must be able to sign the app for installation. A prebuilt `.app` must already be signed for the device. |
 | `idevicesyslog` from libimobiledevice | optional; only `syslog` and the dual-channel safety net |
 | Git | Git-backed Marketplace downloads and project change detection |
 | CocoaPods | optional; only projects with a `Podfile` |
@@ -158,8 +160,8 @@ Wait for the final result before relying on a build or launch having succeeded.
 
 ### Pushing logs into the conversation
 
-In native pi/omp, `push` controls whether new lines are mirrored into the session.
-The MCP adapter accepts only `off`; Claude Code and Codex use `logs`/`wait`.
+In native Pi/omp, `push` controls how xcodebug streams captured lines into the
+conversation. Claude Code and Codex use [MCP log reads and live displays](REFERENCE.md#mcp-logs-and-display).
 
 - `context` (default) — new lines are queued for the next turn (does not start one).
 - `off` — pull with `logs`/`wait` only.

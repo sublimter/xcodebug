@@ -3,6 +3,41 @@
 For client setup and migration, see the [installation guide](README.md). For
 examples of running a test and reading its logs, see the [practical guide](GUIDE.md).
 
+## Project and device requirements
+
+For source builds, xcodebug runs `xcodebuild` on macOS with a physical
+`platform=iOS` destination. Select a `.xcworkspace` or `.xcodeproj` and a
+scheme that resolves to one installable iOS application. The build must have
+access to the project's dependencies, build scripts and signing credentials.
+See [scheme examples](GUIDE.md#choose-the-ios-app-scheme) and
+[automatic discovery](#one-shot-xcodebug-what-to-verify).
+
+- **App product.** xcodebug looks for a standard `iphoneos` application
+  (`com.apple.product-type.application`, `.app`). A scheme may also build
+  frameworks, widgets or a watch companion. If several app products remain
+  ambiguous, choose a more specific app scheme.
+- **Other targets.** A library, test bundle, app extension or App Clip cannot
+  serve as the main app for this workflow. Use the containing app or a demo
+  app. A console capture follows the launched app's process. Widget and app
+  extension processes have separate logs. Simulator, macOS, Mac Catalyst,
+  watchOS, tvOS and visionOS products are excluded from iOS app selection.
+- **Device.** Connect a trusted physical device by USB. The `iphoneos` SDK
+  also covers iPad builds. For an iPad, the app must support the device and
+  its OS version, and the signing profile must allow installation there.
+- **Cross-platform projects.** Prepare the iOS project and framework tools
+  before invoking xcodebug. If your engine exports an Xcode project, repeat
+  the export after changing engine assets or code. `force=true` rebuilds the
+  Xcode project as it exists on disk. Console capture covers stdout, stderr
+  and available unified logs. Output visible only to a framework debugger
+  or development server may be absent.
+- **Prebuilt apps.** In an agent session, `launch appPath=/path/to/MyApp.app`
+  installs and launches a signed device build without selecting a scheme.
+  Pass the `.app` directory and omit `force=true` and `build=true`. The bundle
+  ID comes from the explicit `bundleId`, then the project configuration, then
+  the app's `Info.plist`. Pass the app's bundle ID explicitly when the configured
+  value differs. `restart` rebuilds from source. `install appPath=...` installs
+  the app without launching it.
+
 ## Standalone CLI
 
 The CLI also provides
@@ -391,10 +426,10 @@ Completed bundles follow the 30-day log retention policy.
 
 ## MCP logs and display
 
-MCP accepts `push=off` only. Read logs with `logs` or `wait`; neither the
-Claude live band nor the Codex footer sends logs into the model's context.
-See [Reading logs from a cursor](#reading-logs-from-a-cursor) for what a limited
-read may omit.
+The Claude live band and optional Codex footer refresh from capture snapshots.
+The model retrieves log evidence with `logs` or `wait`. MCP accepts `push=off`
+only. See [Reading logs from a cursor](#reading-logs-from-a-cursor) for what a
+limited read may omit.
 
 MCP logs default to `~/.xcodebug/logs/xcodebug/`. To change the base directory,
 set `XCODEBUG_AGENT_DIR`. The tool reports the exact log path.
@@ -601,7 +636,7 @@ GitHub created the issue: inspect the issue URL or repository before submitting 
 
 ## Change detection and pod install
 
-Every `build` and `launch` first inspects the working tree with
+For a source build, `build` and `launch` inspect the working tree with
 `git status --porcelain=v1 -z -uall`, preserving Unicode and literal path separators in Git's output:
 
 1. **Changed build inputs** trigger a rebuild. xcodebug compares the current
@@ -721,7 +756,7 @@ for the user. The phrase is a goal, not a log filter.
   Prefer a shown iOS app scheme with the same name as its owning `.xcodeproj`.
   If the remaining schemes all build the same project target and app, choose the
   scheme named for that target. When multiple choices remain, pass `scheme=`.
-  A pure Swift package needs a host iOS app.
+  A pure Swift package needs a [host iOS app](#project-and-device-requirements).
 - Scheme probes and builds receive the configured build arguments. Product
   lookup uses the build's flags and destination and rejects ambiguous or
   non-iOS app products. Build reuse keys include ordered flags and invocation cwd.
@@ -1189,7 +1224,7 @@ app is already running and the state you want to observe would not survive a
 restart, attach instead:
 
 ```text
-xcodebug action=syslog processName=MyApp
+xcodebug action=syslog processName=MyApp bundleId=com.example.myapp
 ```
 
 An explicit `bundleId` takes precedence over the project's configured `bundleId`.
