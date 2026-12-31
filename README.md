@@ -10,7 +10,8 @@ The key requirement for a source build is an **Xcode app scheme** that produces
 an installable iOS `.app` for the connected device. This works for native apps
 and can also work for cross-platform projects such as Flutter, React Native,
 Unity and Kotlin Multiplatform once their iOS project is ready for Xcode.
-See [how to choose the app scheme](GUIDE.md#choose-the-ios-app-scheme).
+See [how to choose the app scheme](GUIDE.md#choose-the-ios-app-scheme) and
+[capture React Native and Flutter logs](GUIDE.md#react-native-and-flutter-logs).
 
 xcodebug captures console output without attaching LLDB or requiring a jailbreak.
 

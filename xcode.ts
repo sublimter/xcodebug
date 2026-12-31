@@ -186,6 +186,7 @@ export async function buildForDevice(
     onReminder?: (text: string) => void;
     /** Receipt invalidation and publication share the target lock with compilation. */
     beforeBuild?: () => Promise<void>;
+    beforeCompile?: () => Promise<void>;
     afterBuild?: (built: BuildOutcome) => Promise<void>;
   },
 ): Promise<BuildOutcome> {
@@ -271,6 +272,7 @@ export async function buildForDevice(
         await writeFile(logFile, `$ xcodebuild ${query.join(" ")}\n${settings.stdout}\n${settings.stderr}\n${summary}`, { mode: 0o600 });
         return { ok: false, logFile, durationMs: Date.now() - started, exitCode: settings.code, timedOut: settings.timedOut, summary };
       }
+      await options.beforeCompile?.();
       const args = [...flags, "-destination", destination(device), "build"];
       const tracker = new BuildProgressTracker();
       // One per stream: each is split into lines on its own.

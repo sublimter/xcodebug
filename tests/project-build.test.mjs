@@ -40,6 +40,11 @@ else if (args.includes('processes')) console.log('{"result":{"runningProcesses":
   const setSettings = (rows) => writeFile(join(root, "settings.json"), JSON.stringify(rows));
   await setSettings(settings);
   await cli("xcodebuild", `const path = require('node:path');
+const changePodfile = root + '/change-rn-podfile-on';
+if (fs.existsSync(changePodfile) && args.includes(fs.readFileSync(changePodfile, 'utf8'))) {
+  fs.unlinkSync(changePodfile);
+  fs.appendFileSync(root + '/repo/Client/Podfile', "\\npod 'NativeKit'\\n");
+}
 if (args.includes('-version')) { console.log('Xcode fixture'); process.exit(0); }
 if (fs.existsSync(root + '/require-pods') && !fs.existsSync(root + '/repo/Client/Pods/Pods.xcodeproj/project.pbxproj')) process.exit(42);
 const configuration = args[args.indexOf('-configuration') + 1] ?? 'Debug';
@@ -198,6 +203,198 @@ async function configurePodsWorkspace(s) {
 fs.writeFileSync('Pods/Pods.xcodeproj/project.pbxproj', '{}');
 fs.copyFileSync('Podfile.lock', 'Pods/Manifest.lock');`);
 }
+
+async function configureMigratedRNProject(s, name = "Host", extraSettings = {}) {
+  const dir = `Client/${name}.xcodeproj`;
+  const configPath = "ReactNativeSPM/ReactNativeSPM.xcconfig";
+  await s.write(`${dir}/.spm-injected.json`, JSON.stringify({
+    rootUuid: "Root", targetUuid: "App", target: name, xcconfig: { fileRefUuid: "RNConfig" },
+  }));
+  await s.write(`${dir}/project.pbxproj`, JSON.stringify({ rootObject: "Root", objects: {
+    Root: { isa: "PBXProject", targets: ["App"], mainGroup: "Main" },
+    Main: { isa: "PBXGroup", sourceTree: "<group>", children: ["RNConfig"] },
+    App: { isa: "PBXNativeTarget", name, productType: "com.apple.product-type.application", packageProductDependencies: ["React"],
+      buildConfigurationList: "AppConfigs" },
+    AppConfigs: { isa: "XCConfigurationList", buildConfigurations: ["Debug"] },
+    Debug: { isa: "XCBuildConfiguration", baseConfigurationReference: "RNConfig", ...extraSettings },
+    RNConfig: { isa: "PBXFileReference", sourceTree: "SOURCE_ROOT", path: configPath },
+  } }));
+  await s.write(`Client/${configPath}`, "RN_SPM_REACT_SEARCH_PATH = $(SRCROOT)/react\n");
+}
+
+const retainedRNPodfile = `
+require Pod::Executable.execute_command('node', ['-p',
+  'require.resolve(
+    "react-native/scripts/react_native_pods.rb",
+    {paths: [process.argv[1]]},
+  )', __dir__]).strip
+platform :ios, min_ios_version_supported
+prepare_react_native_project!
+linkage = ENV['USE_FRAMEWORKS']
+if linkage != nil
+  Pod::UI.puts "Configuring Pod with #{linkage}ally linked Frameworks".green
+  use_frameworks! :linkage => linkage.to_sym
+end
+target 'Host' do
+  config = use_native_modules!
+  use_react_native!(
+    :path => config[:reactNativePath],
+    :app_path => "#{Pod::Config.instance.installation_root}/.."
+  )
+  post_install do |installer|
+    react_native_post_install(
+      installer,
+      config[:reactNativePath],
+      :mac_catalyst_enabled => false,
+    )
+  end
+end
+`;
+
+const migratedProjectTest = { skip: process.platform !== "darwin" };
+
+test("a migrated RN project skips its leftover Podfile in previews and builds without disabling reuse", migratedProjectTest, async t => {
+  const s = await session(t);
+  await configureMigratedRNProject(s);
+  await s.write("Client/Podfile", retainedRNPodfile);
+  const options = { project: "../Host.xcodeproj" };
+  const skipped = /pod install skipped: Host\.xcodeproj uses React Native SwiftPM/;
+  const changes = await s.ok("changes", options);
+  assert.match(changes.content[0].text, /pod install needed: no/);
+  assert.match(changes.content[0].text, skipped);
+  assert.match((await s.ok("build", options)).content[0].text, skipped);
+  const cached = await s.ok("buildStatus", options);
+  assert.equal(cached.details.buildState, "reusable");
+  assert.equal(cached.details.podInstallNeeded, false);
+  assert.match(cached.content[0].text, skipped);
+  assert.match((await s.ok("build", options)).content[0].text, /build skipped:/);
+  assert.ok((await s.calls()).every(call => call.name !== "pod"));
+
+  const explicit = await s.invoke("build", { ...options, installPods: true });
+  assert.equal(explicit.isError, true);
+  assert.match(explicit.content[0].text, /pod install failed/);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 1);
+});
+
+test("a single-project workspace accepts a flavor scheme that builds the migrated target", migratedProjectTest, async t => {
+  const s = await session(t);
+  await configureMigratedRNProject(s);
+  await s.write("Client/Podfile", retainedRNPodfile);
+  await s.write("Client/Host.xcworkspace/contents.xcworkspacedata",
+    '<Workspace><FileRef location="group:Host.xcodeproj"/></Workspace>');
+  const flavor = "Client/Host.xcworkspace/xcshareddata/xcschemes/QA.xcscheme";
+  const rnReference = '<BuildableReference BlueprintIdentifier="App" ReferencedContainer="container:Host.xcodeproj"/>';
+  const otherReference = '<BuildableReference BlueprintIdentifier="Other" ReferencedContainer="container:Other.xcodeproj"/>';
+  const buildAction = ref => '<BuildAction><PreActions><ExecutionAction><ActionContent><EnvironmentBuildable>' +
+    otherReference + '</EnvironmentBuildable></ActionContent></ExecutionAction></PreActions>' +
+    `<BuildActionEntries><BuildActionEntry>${ref}</BuildActionEntry></BuildActionEntries></BuildAction>`;
+  await s.write(flavor, `<Scheme>${buildAction(rnReference)}</Scheme>`);
+  const options = { workspace: "../Host.xcworkspace", scheme: "QA" };
+  assert.match((await s.ok("build", options)).content[0].text, /uses React Native SwiftPM/);
+  assert.ok((await s.calls()).every(call => call.name !== "pod"));
+
+  await s.write(flavor, `<Scheme><!--${buildAction(rnReference)}-->${buildAction(otherReference)}</Scheme>`);
+  const mixed = await s.invoke("build", options);
+  assert.equal(mixed.isError, true);
+  assert.match(mixed.content[0].text, /pod install failed/);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 1);
+});
+
+
+test("a relocated RN xcconfig cannot hide a Pods include from automatic installation", migratedProjectTest, async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  await configureMigratedRNProject(s);
+  await s.write("Client/Podfile", retainedRNPodfile);
+  const file = "Client/Host.xcodeproj/project.pbxproj";
+  const plist = JSON.parse(await readFile(join(s.repo, file), "utf8"));
+  plist.objects.Main.children = ["Overrides"];
+  plist.objects.RNConfig.sourceTree = "<group>";
+  plist.objects.Overrides = { isa: "PBXGroup", path: "Overrides", sourceTree: "<group>", children: ["RNConfig"] };
+  await s.write(file, JSON.stringify(plist));
+  await s.write("Client/Overrides/ReactNativeSPM/ReactNativeSPM.xcconfig", '#include "../../Pods/NativeKit.xcconfig"\n');
+  const options = { project: "../Host.xcodeproj", scheme: "Host" };
+  assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, true);
+  assert.doesNotMatch((await s.ok("build", options)).content[0].text, /pod install skipped/);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 1);
+});
+
+for (const [probe, stage] of [["-list", "during scheme discovery"], ["-version", "while verifying the cached app"],
+  ["-showBuildSettings", "before compilation"]]) {
+  test(`a stale RN migration cannot skip Pods ${stage}`, migratedProjectTest, async t => {
+    const s = await session(t);
+    await configureMigratedRNProject(s);
+    await s.write("Client/Podfile", retainedRNPodfile);
+    const options = { project: "../Host.xcodeproj", ...(probe === "-list" ? {} : { scheme: "Host" }) };
+    if (probe === "-version") await s.ok("build", options);
+    await writeFile(join(s.root, "change-rn-podfile-on"), probe);
+    const failed = await s.invoke("build", options);
+    assert.equal(failed.isError, true);
+    assert.match(failed.content[0].text, /React Native SwiftPM migration inputs changed/);
+    assert.ok(failed.content[0].text.includes(stage), failed.content[0].text);
+    const calls = await s.calls();
+    assert.ok(calls.every(call => call.name !== "pod"));
+    assert.equal(calls.filter(call => call.name === "xcodebuild" && call.args.includes("build")).length, probe === "-version" ? 1 : 0);
+    assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, true);
+  });
+}
+
+test("an unconfirmed RN Podfile keeps automatic installation and explains the explicit opt-out", migratedProjectTest, async t => {
+  const s = await session(t);
+  await configureMigratedRNProject(s);
+  await s.write("Client/Podfile", retainedRNPodfile.replace("prepare_react_native_project!", "prepare_react_native_project! # unchanged behavior"));
+  const options = { project: "../Host.xcodeproj", scheme: "Host" };
+  const preview = await s.ok("buildStatus", options);
+  assert.equal(preview.details.podInstallNeeded, true);
+  assert.match(preview.content[0].text, /Podfile differs from the template.*If this app does not need Pods, pass installPods=false/);
+  const failed = await s.invoke("build", options);
+  assert.equal(failed.isError, true);
+  assert.match(failed.content[0].text, /pod install failed/);
+  assert.match(failed.content[0].text, /Podfile differs from the template/);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 1);
+});
+test("a migrated RN app cannot suppress missing Pods in its mixed workspace", migratedProjectTest, async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  await configureMigratedRNProject(s);
+  await s.write("Client/Podfile", retainedRNPodfile);
+  await s.write("Client/Host.xcworkspace/contents.xcworkspacedata", '<Workspace>' +
+    '<FileRef location="group:Host.xcodeproj"/><FileRef location="group:Pods/Pods.xcodeproj"/>' +
+    '<FileRef location="group:LocalKit"/></Workspace>');
+  await s.write("Client/LocalKit/Package.swift", '// swift-tools-version: 5.9\nimport PackageDescription\n' +
+    'let package = Package(name: "LocalKit", targets: [.target(name: "LocalKit")])\n');
+  const packageSource = "Client/LocalKit/Sources/LocalKit/Value.swift";
+  await s.write(packageSource, "public let value = 1\n");
+  const options = { workspace: "../Host.xcworkspace", scheme: "Host" };
+  assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, true);
+  const built = await s.ok("build", options);
+  assert.doesNotMatch(built.content[0].text, /pod install skipped/);
+  const calls = await s.calls();
+  const podIndex = calls.findIndex(call => call.name === "pod" && call.args.includes("install"));
+  const buildIndex = calls.findIndex(call => call.name === "xcodebuild" && call.args.includes("build"));
+  assert.ok(podIndex >= 0 && podIndex < buildIndex);
+  assert.equal((await s.ok("buildStatus", options)).details.buildState, "reusable");
+  await s.write(packageSource, "public let value = 2\n");
+  const changed = await s.ok("buildStatus", options);
+  assert.equal(changed.details.buildState, "stale");
+  assert.equal(changed.details.podInstallNeeded, false);
+});
+
+test("a sibling RN migration marker and custom Pods configuration cannot skip an app's Pod install", migratedProjectTest, async t => {
+  const s = await session(t);
+  await configurePodsWorkspace(s);
+  await configureMigratedRNProject(s, "Other");
+  await s.write("Client/Podfile", retainedRNPodfile);
+  const options = { project: "../Host.xcodeproj", scheme: "Host" };
+  assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, true);
+  await configureMigratedRNProject(s, "Host", { baseConfigurationReference: "CustomConfig" });
+  assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, true);
+  await configureMigratedRNProject(s, "Host");
+  await s.write("Client/Podfile", retainedRNPodfile.replace("  config = ", "  pod 'NativeKit'\n  config = "));
+  assert.equal((await s.ok("buildStatus", options)).details.podInstallNeeded, true);
+  assert.doesNotMatch((await s.ok("build", options)).content[0].text, /pod install skipped/);
+  assert.equal((await s.calls()).filter(call => call.name === "pod").length, 1);
+});
 
 test("automatic Pods baselines install changed declarations once while repeated builds and previews leave them alone", async t => {
   const s = await session(t);

@@ -520,6 +520,128 @@ async function readScheme(container: string, username: string, scheme: string): 
     await readOptionalFile(join(container, "xcshareddata", "xcschemes", file));
 }
 
+function retainedReactNativePodfile(source: string, target: string): boolean {
+  const normalize = (text: string) => text.split(/\r?\n/).map(line => line.trim())
+    .filter(line => line && !line.startsWith("#")).join("\n");
+  // Only the generated Podfile is redundant. A custom Podfile can supply other dependencies.
+  return normalize(source) === normalize(`
+    require Pod::Executable.execute_command('node', ['-p',
+      'require.resolve(
+        "react-native/scripts/react_native_pods.rb",
+        {paths: [process.argv[1]]},
+      )', __dir__]).strip
+    platform :ios, min_ios_version_supported
+    prepare_react_native_project!
+    linkage = ENV['USE_FRAMEWORKS']
+    if linkage != nil
+      Pod::UI.puts "Configuring Pod with #{linkage}ally linked Frameworks".green
+      use_frameworks! :linkage => linkage.to_sym
+    end
+    target '${target}' do
+      config = use_native_modules!
+      use_react_native!(
+        :path => config[:reactNativePath],
+        :app_path => "#{Pod::Config.instance.installation_root}/.."
+      )
+      post_install do |installer|
+        react_native_post_install(
+          installer,
+          config[:reactNativePath],
+          :mac_catalyst_enabled => false,
+        )
+      end
+    end
+  `);
+}
+
+// shortcut: auto-skip only for the standard single-app RN SwiftPM layout.
+export async function reactNativeSwiftPMProject(container: string, podDirectory: string, scheme?: string,
+  extraArgs?: readonly string[], signal?: AbortSignal): Promise<{ project: string; skipPodInstall: boolean } | undefined> {
+  const usesPods = /\bPods(?:\b|_)|\bPODS_|libPods[-_]|\[CP(?:-User)?\]|CocoaPods/i;
+  if (process.env.XCODE_XCCONFIG_FILE || extraArgs?.some(arg =>
+    /^-(?:project|workspace|scheme|target|xcconfig)(?:=|$)/.test(arg) || usesPods.test(arg))) return;
+  try {
+    const isWorkspace = container.endsWith(".xcworkspace");
+    const [project, ...otherProjects] = isWorkspace ? await workspaceReferences(container, true) : [container];
+    if (!project?.endsWith(".xcodeproj") || otherProjects.length || dirname(await realpath(project)) !== podDirectory) return;
+    const metadata = await readOptionalFile(join(project, ".spm-injected.json"));
+    if (!metadata) return;
+    const marker = asRecord(JSON.parse(metadata));
+    const targetId = asString(marker.targetUuid);
+    const targetName = asString(marker.target);
+    if (!targetId || !targetName) return;
+    const projectFile = join(project, "project.pbxproj");
+    const source = await readOptionalFile(projectFile);
+    if (!source || usesPods.test(source)) return;
+    const embedded = join(project, "project.xcworkspace");
+    if ((await workspaceReferences(embedded, true)).some(reference => reference !== project)) return;
+    const result = await runCommand("/usr/bin/plutil", ["-convert", "json", "-o", "-", projectFile], {
+      timeoutMs: 30_000, maxBytes: 32_000_000, signal,
+    });
+    if (result.code !== 0 || result.timedOut || result.truncated) return;
+    const plist = asRecord(JSON.parse(result.stdout));
+    const rootId = asString(plist.rootObject);
+    if (!rootId || rootId !== marker.rootUuid) return;
+    const objects = asRecord(plist.objects);
+    const root = asRecord(objects[rootId]);
+    const target = asRecord(objects[targetId]);
+    if (root.isa !== "PBXProject" || !Array.isArray(root.targets) || root.targets.length !== 1 || root.targets[0] !== targetId ||
+        (root.projectReferences !== undefined && (!Array.isArray(root.projectReferences) || root.projectReferences.length)) ||
+        target.isa !== "PBXNativeTarget" || target.name !== targetName || target.productType !== "com.apple.product-type.application" ||
+        (target.dependencies !== undefined && (!Array.isArray(target.dependencies) || target.dependencies.length)) ||
+        !Array.isArray(target.packageProductDependencies) || !target.packageProductDependencies.length) return;
+    const configPath = "ReactNativeSPM/ReactNativeSPM.xcconfig";
+    const configId = asString(asRecord(marker.xcconfig).fileRefUuid);
+    const configFile = asRecord(objects[configId ?? ""]);
+    const mainGroupId = asString(root.mainGroup);
+    const mainGroup = asRecord(objects[mainGroupId ?? ""]);
+    // Accept only references that resolve to the verified project-root configuration.
+    if (!configId || configFile.isa !== "PBXFileReference" || configFile.path !== configPath ||
+        (configFile.sourceTree !== "<group>" && configFile.sourceTree !== "SOURCE_ROOT") ||
+        !mainGroupId || mainGroup.isa !== "PBXGroup" || mainGroup.sourceTree !== "<group>" || mainGroup.path || root.projectDirPath ||
+        !Array.isArray(mainGroup.children) || !mainGroup.children.includes(configId)) return;
+    const targetConfigs = asRecord(objects[asString(target.buildConfigurationList) ?? ""]).buildConfigurations;
+    if (!Array.isArray(targetConfigs) || !targetConfigs.length || targetConfigs.some(id =>
+      typeof id !== "string" || asRecord(objects[id]).baseConfigurationReference !== configId)) return;
+    for (const [id, object] of Object.entries(objects)) {
+      const config = asRecord(object);
+      if (id !== mainGroupId && Array.isArray(config.children) && config.children.includes(configId)) return;
+      if (config.isa === "XCBuildConfiguration" && (config.baseConfigurationReferenceAnchor !== undefined ||
+          config.baseConfigurationReferenceRelativePath !== undefined || (config.baseConfigurationReference !== undefined &&
+          config.baseConfigurationReference !== configId))) return;
+    }
+    const xcconfig = await readOptionalFile(join(dirname(project), configPath));
+    if (!xcconfig || usesPods.test(xcconfig) || /^\s*#\s*include/m.test(xcconfig)) return;
+    const username = userInfo().username;
+    const schemeName = scheme ?? targetName;
+    let verifiedScheme = false;
+    for (const candidate of isWorkspace ? [container, project, embedded] : [project, embedded]) {
+      if (!scheme) {
+        for (const dir of [join(candidate, "xcshareddata", "xcschemes"), join(candidate, "xcuserdata", `${username}.xcuserdatad`, "xcschemes")]) {
+          if ((await entries(dir)).some(entry => entry.name.endsWith(".xcscheme") && entry.name !== `${schemeName}.xcscheme`)) return;
+        }
+      }
+      const xml = await readScheme(candidate, username, schemeName);
+      if (xml === undefined) continue;
+      const schemeXml = xml.replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>/g, "");
+      const build = /<BuildAction\b[^>]*>([\s\S]*?)<\/BuildAction>/.exec(schemeXml)?.[1];
+      const references = /<BuildActionEntries\b[^>]*>([\s\S]*?)<\/BuildActionEntries>/.exec(build ?? "")?.[1]
+        ?.match(/<BuildableReference\b[^>]*>/g);
+      if (!references?.length || references.some(ref =>
+        /\bBlueprintIdentifier\s*=\s*"([^"]+)"/.exec(ref)?.[1] !== targetId ||
+        /\bReferencedContainer\s*=\s*"([^"]+)"/.exec(ref)?.[1] !== `container:${basename(project)}`)) return;
+      verifiedScheme = true;
+    }
+    if (!verifiedScheme && schemeName !== targetName) return;
+    const podfile = await readOptionalFile(join(podDirectory, "Podfile"));
+    if (podfile === undefined) return;
+    return { project, skipPodInstall: retainedReactNativePodfile(podfile, targetName) };
+  } catch {
+    // Unreadable or ambiguous migration metadata leaves the normal Podfile path in place.
+    signal?.throwIfAborted();
+  }
+}
+
 async function isHostedTestScheme(chosen: ResolvedSelection, scheme: string, app: Record<string, unknown>): Promise<boolean> {
   const username = userInfo().username;
   const project = chosen.project ?? asString(app.PROJECT_FILE_PATH);

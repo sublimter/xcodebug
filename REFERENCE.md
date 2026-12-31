@@ -27,9 +27,8 @@ See [scheme examples](GUIDE.md#choose-the-ios-app-scheme) and
 - **Cross-platform projects.** Prepare the iOS project and framework tools
   before invoking xcodebug. If your engine exports an Xcode project, repeat
   the export after changing engine assets or code. `force=true` rebuilds the
-  Xcode project as it exists on disk. Console capture covers stdout, stderr
-  and available unified logs. Output visible only to a framework debugger
-  or development server may be absent.
+  Xcode project as it exists on disk. See [cross-platform console logs](#cross-platform-console-logs)
+  for device output and framework debugger output.
 - **Prebuilt apps.** In an agent session, `launch appPath=/path/to/MyApp.app`
   installs and launches a signed device build without selecting a scheme.
   Pass the `.app` directory and omit `force=true` and `build=true`. The bundle
@@ -44,6 +43,10 @@ The CLI also provides
 `xcodebug cleanup [--scope logs|products|cache] [--apply]`.
 It previews private storage by default; see [storage cleanup](#storage-cleanup)
 for eligibility, protections and report fields.
+
+The standalone CLI uses the same automatic Pod installation checks as the
+agent tool. For an [explicit override](#change-detection-and-pod-install), use
+`build` or `launch` with `installPods=false` in your agent session.
 
 The terminal command `xcodebug` builds and installs from the current iOS project
 directory on macOS. It requires Bun on `PATH` and a physical device connected over
@@ -727,8 +730,28 @@ rebuild needed: yes
 pod install needed: no
 ```
 
-Set `installPods=false` to skip automatic installation. Builds using this
-option still coordinate with other xcodebug processes using the same Pods.
+Set `installPods=false` to skip automatic installation for that call. Pass the
+option again on `restart`. Builds using it still coordinate with other
+xcodebug processes using the same Pods.
+
+SwiftPM and CocoaPods can supply different dependencies within one Xcode
+build. For example, Flutter can use SwiftPM for supported plugins and fall
+back to CocoaPods for others. Keep automatic Pod installation enabled if the
+app needs CocoaPods and its Pods have not been prepared.
+See [Flutter's package integration guide](https://docs.flutter.dev/packages-and-plugins/swift-package-manager/for-app-developers).
+
+A React Native project converted to SwiftPM can retain a `Podfile` in its iOS
+project directory. React Native's CocoaPods helpers reject `pod install` if a
+sibling Xcode project contains `.spm-injected.json`. xcodebug automatically skips
+installation when the migration marker matches the selected single-app project
+and the Podfile and SwiftPM configuration match the generated React Native setup.
+A workspace must reference just that project. Custom Podfiles, Pods references,
+and other layouts that xcodebug cannot verify keep the normal CocoaPods checks.
+When the migration matches but the Podfile differs from the template, xcodebug
+explains how to opt out if the app needs no Pods. The tool rechecks an automatic
+skip before compilation or product reuse and asks you to run again if the
+migration inputs changed. Explicit `installPods` values take precedence. See the
+[React Native launch example](GUIDE.md#react-native-and-flutter-logs).
 
 ## One-shot: `/xcodebug <what to verify>`
 
@@ -1217,14 +1240,39 @@ Evidence indexes have a separate 16 MiB read budget for up to 512 saved segments
 ordinary run records and command verdicts retain their 128 KiB read limit.
 
 
+### Cross-platform console logs
+
+`launch` captures the app process's stdout, stderr and available iOS system
+logs. Output that stays in a development server or debugger, such as Metro
+server diagnostics or Dart VM service events, uses a separate channel.
+
+Observed on a USB-connected iPhone running iOS 18.7.10, using Xcode 27.1 and
+xcodebug 1.2.17. The React Native 0.89.1 and Flutter 3.50.4 apps were built in
+Release.
+
+| Framework | Captured by `launch` | Captured by `syslog` after attaching to the same process |
+|---|---|---|
+| React Native | JS `console.log()`, `console.info()` and `console.warn()` | New messages from the same three methods |
+| Flutter | Dart `print()` and the default `debugPrint()` | New messages from both methods |
+
+Both `launch` runs also captured native stdout and Swift `Logger.notice`
+markers. In the Flutter Release run, `dart:developer.log()` produced no device
+log marker. It sends events to the Dart VM service when it is available.
+
+React Native's default JS console forwards messages to its iOS logger. Whether
+Metro prints them is a separate concern. Release transforms can remove calls,
+and a custom logger or iOS log filtering can change what is captured. Flutter's
+Dart print handler can write to the device log, so `syslog` can capture it when
+the relay delivers those messages.
+
 ### `syslog`: attach without relaunching
 
 `launch` restarts the app because `devicectl --console` has to start it. When the
 app is already running and the state you want to observe would not survive a
-restart, attach instead:
+restart, attach with its executable name and bundle ID:
 
 ```text
-xcodebug action=syslog processName=MyApp bundleId=com.example.myapp
+xcodebug action=syslog processName="<executable-name>" bundleId="<bundle-id>"
 ```
 
 An explicit `bundleId` takes precedence over the project's configured `bundleId`.
@@ -1232,8 +1280,10 @@ With either source, `idevicesyslog -p <PID>` filters the verified instance.
 Without either, `idevicesyslog -p <ProcessName>` can include multiple apps
 with the same executable name. Both modes leave the app running. This needs
 `idevicesyslog` from libimobiledevice (`action=doctor` reports whether it is
-present). It reads the device log for that process. `print` output requires the
-console bridge; see the [capture sources](README.md#overview).
+present). It reads the device log for that process. Output written only to
+stdout or stderr requires the console bridge. Support for the system log relay
+varies with the device and toolchain. If `syslog` is quiet, try `launch` when you
+can restart the app. See the [relay compatibility issue reported by Flutter](https://github.com/flutter/flutter/issues/173365).
 
 ### Files
 
@@ -1291,8 +1341,8 @@ from a previous binary cannot be mistaken for the run that is starting.
 
 Pulling the device unified log on a timer is disabled. Measured on an 18-minute
 run it cost ~208 MB per snapshot (each covers the whole previous hour) with no
-reader, and it cannot serve its stated purpose: `log show --archive ... | grep
-MySDK` returns nothing, because `NSLog`/`print` never enters the unified log.
-Only framework records (RunningBoard, CFNetwork, WebKit) come back, so a dropped
-console bridge is recovered by reconnecting, not by replaying an archive.
+reader. The sampled archive contained system framework records such as
+RunningBoard, CFNetwork and WebKit, but did not recover the app lines under
+investigation. Lines written only to stdout or stderr are outside that archive.
+When the console bridge drops, xcodebug reconnects to resume capture.
 

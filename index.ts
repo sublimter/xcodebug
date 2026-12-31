@@ -32,7 +32,7 @@ import { checkPodLockSync, describeChanges, detectChanges, directorySignature, h
 import { PRODUCT_DIRECTORY, productLogName, readBuildReceipt, retainBuildReceipt, writeBuildReceipt, withStorageLock, withPodWorkspace, type CachedBuild, type PodWorkspace } from "./build-cache.ts";
 import { clearArchives, describeStorage, manageStorage, STORAGE_RETENTION } from "./archive.ts";
 import { exportDiagnostics } from "./diagnostic-export.ts";
-import { detectContainer, projectBuildArgs, readConfigDetails, selectContainer, withContainer, type ProjectConfig } from "./project.ts";
+import { detectContainer, projectBuildArgs, reactNativeSwiftPMProject, readConfigDetails, selectContainer, withContainer, type ProjectConfig } from "./project.ts";
 import { submitFeedback } from "./feedback.ts";
 import { availabilityError, platformNotice, shellUnavailable } from "./platform.ts";
 
@@ -1479,6 +1479,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
     signal?: AbortSignal;
     onUpdate?: (text: string) => void;
     containerPath?: string;
+    scheme?: string;
     extraArgs?: readonly string[];
     workspace?: PodWorkspace;
     /** Read-only previews omit the installation log directory. */
@@ -1488,11 +1489,26 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
     notes: string[];
     rescan: () => Promise<{ report: ChangeReport; podIssue?: PodIssue }>;
     recheckPods?: () => Promise<PodIssue | undefined>;
+    recheckMigration?: () => Promise<PodIssue | undefined>;
     podInstallNeeded?: boolean;
     podInstall?: string;
     podInstallFailure?: { exitCode: number; timedOut: boolean; logFile: string };
   }> => {
-    const { workspace, containerPath, signal, logRoot } = options;
+    const { workspace: podWorkspace, containerPath, signal, logRoot } = options;
+    const inspectMigration = podWorkspace && containerPath && options.installPods === undefined
+      ? () => reactNativeSwiftPMProject(containerPath, podWorkspace.directory, options.scheme, options.extraArgs, signal)
+      : undefined;
+    const migration = await inspectMigration?.();
+    signal?.throwIfAborted();
+    const skip = migration?.skipPodInstall === true;
+    const recheckMigration = skip && inspectMigration ? async (): Promise<PodIssue | undefined> => {
+      const current = await inspectMigration();
+      signal?.throwIfAborted();
+      if (!current?.skipPodInstall || current.project !== migration.project) {
+        return { reason: "React Native SwiftPM migration inputs changed", installNeeded: false };
+      }
+    } : undefined;
+    const workspace = skip ? undefined : podWorkspace;
     const preview = logRoot === undefined;
     const baseline = workspace ? await readFile(workspace.stateFile, "utf8").catch(error => {
       if (error.code === "ENOENT") return "";
@@ -1529,11 +1545,19 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
     };
     const rescan = async () => {
       const { report, locks: checked } = await scan();
-      const podIssue = podSources ? podChange(checked) : undefined;
+      const migrationIssue = await recheckMigration?.();
+      const podIssue = migrationIssue ?? (podSources ? podChange(checked) : undefined);
       locks = checked;
+      if (migrationIssue) return { report: { ...report, unavailable: true, needsBuild: true, reason: migrationIssue.reason }, podIssue };
       return { report, podIssue };
     };
     const notes: string[] = [];
+    if (migration) {
+      const project = basename(migration.project);
+      notes.push(skip ? `pod install skipped: ${project} uses React Native SwiftPM (.spm-injected.json)`
+        : `note: ${project} has a React Native SwiftPM migration marker, but its Podfile differs from the template. ` +
+          "If this app does not need Pods, pass installPods=false in the agent session.");
+    }
     let podInstall: string | undefined;
     if (podSources && !locks) {
       if (preview) return { report, notes, rescan };
@@ -1589,7 +1613,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
       if (invalid) return { report, podInstall: `${podInstall}\n${invalid}`,
         podInstallFailure: { exitCode, timedOut, logFile }, notes, rescan };
       if (report.podSourceList !== undefined) await saveState(report.podSourceList, outcome.manifestIdentity);
-    } else if (!workspace && options.installPods !== false && report.podsNeedingInstall.length) {
+    } else if (!options.workspace && options.installPods !== false && report.podsNeedingInstall.length) {
       notes.push(`pod install skipped: no Podfile beside ${containerPath ?? "the container"} (source list changed in ${report.podsNeedingInstall.join(", ")})`);
     }
 
@@ -1601,7 +1625,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
       }
       return change ?? (checked?.inspectionError ? { reason: checked.inspectionError, installNeeded: false } : undefined);
     };
-    return { report, podInstall, notes, rescan, recheckPods: workspace ? recheckPods : undefined };
+    return { report, podInstall, notes, rescan, recheckPods: workspace ? recheckPods : undefined, recheckMigration };
   };
 
   const buildToolchain = async (cwd: string) => {
@@ -1692,6 +1716,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
         const current = await readBuildReceipt(candidate.store.logDir, candidate.store.key);
         const reusable = current === undefined ? candidate.fromHistory === true
           : current.build?.appPath === built.appPath && current.toolchain === candidate.toolchain;
+        const migrationIssue = reusable ? await gate.recheckMigration?.() : undefined;
+        if (migrationIssue) {
+          const report = { ...gate.report, unavailable: true, needsBuild: true, reason: migrationIssue.reason };
+          return { gate: { ...gate, report, notes: [] }, needsBuild: true };
+        }
         if (reusable && cache) {
           // Refresh the reuse grace period before releasing the verification lock.
           await retainBuildReceipt(candidate.store.logDir, candidate.store.key, built,
@@ -1724,7 +1753,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
     if (!outcome.appPath) return {};
     const product = before.unavailable ? undefined : await directorySignature(outcome.appPath);
     const { report: after, podIssue } = product === undefined ? { report: before, podIssue: undefined } : await rescan();
-    if (podIssue) return { note: `build was not cached because Pods changed (${podIssue.reason})` };
+    if (podIssue) return { note: `build was not cached because dependency inputs changed (${podIssue.reason})` };
     if (after.unavailable) return { note: `build was not cached because change detection was unavailable (${after.reason ?? "unknown"})` };
     if (after.fingerprint !== before.fingerprint) {
       return { note: "the working tree changed while this was building, so the next run builds again instead of reusing it" };
@@ -1759,7 +1788,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
       const extraArgs = projectBuildArgs(config, params);
       execution.phase = "changes";
       let gate = await prepareRun({
-        root, containerPath, workspace, extraArgs,
+        root, containerPath, workspace, extraArgs, scheme: params.scheme ?? config.scheme,
         installPods: params.installPods, timeoutSeconds: params.timeoutSeconds,
         signal, logRoot: preview ? undefined : logRoot,
         onUpdate: text => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
@@ -1775,7 +1804,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
       if (gate.podInstallFailure) {
         execution.phase = "podInstall";
         const failure: ActionResult = {
-          content: [{ type: "text", text: `${gate.podInstall}\n\n${describeChanges(gate.report)}` }],
+          content: [{ type: "text", text: [...gate.notes, gate.podInstall, "", describeChanges(gate.report)].join("\n") }],
           details: { report: gate.report, ...gate.podInstallFailure },
           isError: true,
         };
@@ -1793,7 +1822,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
           const reason = podIssue?.reason ?? (sourcesChanged ? "The Pods installation inputs changed" : undefined);
           if (reason) throw new Error(`${reason} during scheme discovery. Run again to update Pods before building.`);
         }
-        gate = { ...gate, report, podInstallNeeded: podIssue?.installNeeded ?? sourcesChanged };
+        gate = { ...gate, report, podInstallNeeded: podIssue?.installNeeded ?? sourcesChanged,
+          notes: podIssue && gate.recheckMigration ? [] : gate.notes };
       }
       recordBuildTarget(execution.target, target);
       const key = buildKeyOf(target, device, root);
@@ -1823,6 +1853,10 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
             await writeBuildReceipt(store.logDir, store.key);
             if (!gate.report.unavailable) toolchain = (await buildToolchain(root))?.signature;
           },
+          beforeCompile: gate.recheckMigration && (async () => {
+            const issue = await gate.recheckMigration?.();
+            if (issue) throw new Error(`${issue.reason} before compilation. Run again to prepare the workspace.`);
+          }),
           afterBuild: async built => { remembered = await rememberBuild(root, gate.report, gate.rescan, built, store, toolchain); },
         });
         if (outcome.ok) cleared = await clearArchiveBeforeNewRun(logRoot);
@@ -2082,7 +2116,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
           }
         }
         const gate = await prepareRun({ root: projectRoot, containerPath, workspace, extraArgs,
-          installPods: params.installPods, signal });
+          scheme: params.scheme ?? config.scheme, installPods: params.installPods, signal });
         let candidate: BuildCandidate | undefined;
         if (buildSelection) {
           const { target, device } = buildSelection;
@@ -2133,6 +2167,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
             `Build for ${target.scheme} on ${device.name}: ${buildState}`,
             ...(built ? [`app: ${built.appPath}`, `log: ${built.logFile}`] : []),
             ...(gate.report.unavailable ? [describeChanges(gate.report)] : []),
+            ...gate.notes,
           ].join("\n") }],
           details: { buildState, fingerprint: gate.report.fingerprint, builtFingerprint: built?.fingerprint,
             gitHead: built?.gitHead, podInstallNeeded: gate.report.podSourceError ? undefined : gate.podInstallNeeded === true,
@@ -2146,14 +2181,19 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
             ? "nothing changed"
             : `${gate.report.changed.length} changed file(s), but they are unchanged`;
         return {
-          content: [{ type: "text", text: `build skipped: ${summary} since the last verified successful build (fingerprint ${gate.report.fingerprint}; pass force=true to rebuild)` }],
+          content: [{ type: "text", text: [
+            `build skipped: ${summary} since the last verified successful build (fingerprint ${gate.report.fingerprint}; pass force=true to rebuild)`,
+            ...gate.notes,
+          ].join("\n") }],
           details: { report: gate.report, skipped: true, logFile: built?.logFile },
         };
       }
       Object.assign(resolved, { appPath: outcome.appPath, bundleId: outcome.bundleId });
-      const prefix = gate.podInstall ? `${gate.podInstall}\n` : "";
       return {
-        content: [{ type: "text", text: `${prefix}${outcome.summary}${notRemembered ? `\nnote: ${notRemembered}` : ""}\nlog: ${outcome.logFile}` }],
+        content: [{ type: "text", text: [
+          ...gate.notes, ...(gate.podInstall ? [gate.podInstall] : []), outcome.summary,
+          ...(notRemembered ? [`note: ${notRemembered}`] : []), `log: ${outcome.logFile}`,
+        ].join("\n") }],
         details: { ...outcome, report: gate.report },
         isError: !outcome.ok,
       };

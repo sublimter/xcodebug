@@ -28,18 +28,6 @@ xcodebug finds multiple candidates or you need a specific target. See the
 | Swift package, framework or pod | A host or demo app that uses the component you want to exercise. |
 | Widget or app extension | The containing app scheme. |
 
-For Flutter on a physical device, use `Release` or `Profile` with xcodebug's
-console launch. On iOS 14 and later, Flutter's `Debug` build needs Flutter or
-Xcode debugger support to start. From the project root, with the standard iOS
-workspace and settings, run:
-
-```text
-/xcodebug launch workspace=ios/Runner.xcworkspace scheme=Runner configuration=Release
-```
-
-If the project uses flavors, select the flavor's scheme and corresponding
-Release or Profile configuration. Use `flutter run` for Debug and hot reload.
-
 For a component with a demo app, select the demo's scheme. Replace the example
 paths and names with those in your checkout.
 
@@ -48,6 +36,58 @@ paths and names with those in your checkout.
 ```
 
 Use Xcode or your framework's debugger for breakpoints and runtime inspection.
+
+### React Native and Flutter logs
+
+Run the command from your project root after preparing the iOS dependencies
+and signing. Use a relative path to your `.xcodeproj` or `.xcworkspace` and
+copy the scheme name from Xcode. Pass a build configuration available for that
+target if it uses a different name from the example.
+
+**React Native with SwiftPM.** xcodebug skips a leftover `Podfile` when it can
+verify the selected app's standard SwiftPM migration. If an app you know uses
+only SwiftPM needs an override, pass `installPods=false` in your agent session.
+If the app uses CocoaPods, use its `.xcworkspace` and let xcodebug prepare Pods.
+See [Pod installation rules](REFERENCE.md#change-detection-and-pod-install).
+
+```text
+/xcodebug launch project="<ios-project-path>" scheme="<app-scheme>" configuration=Release
+```
+
+If you used the explicit override, pass it again when rebuilding with `restart`.
+
+```text
+/xcodebug restart installPods=false
+```
+
+**Flutter.** Choose a Release or Profile build configuration for a console
+launch on a physical device. Use `flutter run` when you need Debug startup
+support or hot reload. From a clean checkout of a standard Flutter app, prepare
+`ios/Flutter/Generated.xcconfig` and the iOS build inputs first:
+
+```bash
+flutter build ios --config-only --release --no-codesign
+```
+
+This step generates configuration. Configure Xcode signing for the device
+build that follows. The example below uses the standard `Runner` workspace and
+scheme. For a flavor, add its `--flavor` to the Flutter command and select its
+matching Xcode scheme and build configuration.
+
+```text
+/xcodebug launch workspace=ios/Runner.xcworkspace scheme=Runner configuration=Release
+```
+
+For a quick check, emit a distinct marker such as `XBUG_PROBE` from React
+Native's `console.log()` or Flutter's Dart `print()`. Trigger that code and
+replace `<capture-id>` with the ID returned by `launch`.
+
+```text
+/xcodebug logs captureId=<capture-id> grep=XBUG_PROBE
+```
+
+See [which framework logs reach the device](REFERENCE.md#cross-platform-console-logs)
+for the observed Release behavior and the difference between `launch` and `syslog`.
 
 ### Use a prebuilt app
 
