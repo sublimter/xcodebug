@@ -153,7 +153,7 @@ export interface DeviceResolution {
   devices: DeviceInfo[];
 }
 
-export async function resolveDevice(selector?: string): Promise<DeviceResolution> {
+export async function resolveDevice(selector?: string, onMatch?: (device: DeviceInfo) => void): Promise<DeviceResolution> {
   let devices = await listDevices();
   /**
    * USB only, by policy.
@@ -183,6 +183,7 @@ export async function resolveDevice(selector?: string): Promise<DeviceResolution
     if (!match) {
       throw new Error(`No device matches "${selector}".\n${describeDevices(devices)}`);
     }
+    onMatch?.(match);
     if (!match.physical) {
       throw new Error(
         `${match.name} is a simulator. xcodebug only targets physical hardware: the build destination is ` +

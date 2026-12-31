@@ -147,7 +147,9 @@ export function runCommand(
     const timer =
       timeoutMs > 0
         ? setTimeout(() => {
-            if (!cancelled) timedOut = true;
+            // Descendants can hold the pipes past the deadline after the direct child failed.
+            const failed = (child.exitCode !== null && child.exitCode !== 0) || child.signalCode !== null;
+            if (!cancelled && !failed) timedOut = true;
             killTree();
           }, timeoutMs)
         : undefined;

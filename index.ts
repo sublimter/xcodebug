@@ -1389,12 +1389,21 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
   const captureMatchesDevice = (capture: Capture, selector: string): boolean =>
     matchesDevice(selector, capture.deviceLabel, capture.deviceId, capture.udid);
 
-  const startMatchesDevice = ({ target, requestedDevice }: PendingStart, selector?: string): boolean => {
+  const startMatchesDevice = ({ target, requestedDevice, captureId }: PendingStart, selector?: string): boolean => {
     if (selector === undefined) return true;
-    if (target.deviceId) return matchesDevice(selector, target.device, target.deviceId, target.udid);
-    // A failed start may never reach discovery. Check aliases before falling back to earlier evidence.
+    if (matchesDevice(selector, target.device, target.deviceId, target.udid)) return true;
+    if (captureId) return false;
+    // A failed start must also block the original partial selector and earlier aliases of the same phone.
     const requested = requestedDevice?.trim().toLowerCase();
-    if (!requested || matchesDevice(selector, requested)) return true;
+    if (matchesDevice(selector, requested)) return true;
+    if (target.deviceId) {
+      for (const capture of state.captures.values()) {
+        const samePhone = target.udid && capture.udid ? target.udid === capture.udid : target.deviceId === capture.deviceId;
+        if (samePhone && captureMatchesDevice(capture, selector)) return true;
+      }
+      return false;
+    }
+    if (!requested) return true;
     // As in resolveDevice, only consider partial names when no exact identity is known.
     let exact = false, partial = false;
     for (const capture of state.captures.values()) {
@@ -1455,7 +1464,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
   };
 
   const resolveDeviceParam = async (selector: string | undefined): Promise<DeviceInfo> => {
-    const { device } = await resolveDevice(selector);
+    // A unique live match takes precedence over old capture names even if USB validation fails.
+    const start = activeOperation?.start;
+    const { device } = await resolveDevice(selector, start && (match => recordDevice(start.target, match)));
     return device;
   };
 

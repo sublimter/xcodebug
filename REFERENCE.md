@@ -734,8 +734,10 @@ Malformed arguments never wake the model.
 A pi terminal `wait` or `logs` queued during launch, restart or syslog startup
 uses that run's capture, even if the app exits before an appended command can
 start. If startup fails, dependent queries fail without running their commands.
-A query scoped to another device keeps its own capture. Use `captureId` to
-query an earlier capture explicitly.
+A query scoped to another device keeps its own capture. If discovery finds a
+unique match that fails USB validation, reads using the same selector or a
+known alias of that phone also fail. Use `captureId` to query an earlier
+capture explicitly.
 
 A leading action word is still honoured: `/xcodebug logs`, `/xcodebug stop`.
 
@@ -930,7 +932,9 @@ Boundaries that keep it out of every other workflow:
 - No timer or silence heuristic is involved: the process exiting is the only
   automatic finish. `timeoutSeconds` (default 1800) bounds the child process
   only; on timeout the child is killed and the capture is still stopped, and
-  the result is reported as an error.
+  the result is reported as an error. If the command has already failed, the
+  deadline still stops descendants holding output pipes open and preserves
+  the command's original failure.
 - With no capture running, `await` still runs the command and reports the exit
   code instead of failing.
 

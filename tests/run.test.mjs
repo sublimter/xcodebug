@@ -1404,6 +1404,46 @@ test("Pi TUI prioritizes an exact device over an overlapping name when discovery
   }
 });
 
+test("Pi TUI uses the live device match over an old exact name when USB validation fails", { timeout: 15_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  const second = structuredClone(SECOND_DEVICE);
+  second.properties.state.name = "Test Pro";
+  await s.flag("device-list", JSON.stringify({ result: { devices: [DEVICE, second] } }));
+  const first = (await s.ok({ action: "launch", ...s.prebuilt })).details.capture;
+  await s.ok({ action: "launch", ...s.prebuilt, device: "second-udid" });
+  for (const action of ["launch", "restart", "syslog"]) {
+    const wifi = action === "launch";
+    if (!wifi) {
+      second.identifier = "refreshed-device";
+      second.properties.state.name = "Test Pro Renamed";
+    }
+    second.properties.connection = wifi ? { state: "connected", transportType: "network" }
+      : { state: "disconnected", transportType: "wired" };
+    await s.flag("device-list", JSON.stringify({ result: { devices: [second] } }));
+    await s.flag("device-details", JSON.stringify({ result: second }));
+    const offset = s.messages.length;
+    await Promise.all([
+      s.native(`${action} device=Test push=off`),
+      s.native(`wait device=second-udid match="instance 2 logging" since=0 command=": > '${join(s.root, "wrong-run")}'"`),
+      s.native(`wait device=Test match="instance 1 logging" since=0 command=": > '${join(s.root, "wrong-run")}'"`),
+      s.native("logs device=second-device"),
+      s.native('logs device="Test Pro"'),
+      s.native("logs device=test-udid since=0"),
+    ]);
+    await until(() => s.messages.length === offset + 6, "reads after the matched device failed USB validation");
+    const [failed, byUdid, byRequest, byId, byName, independent] = s.messages.slice(offset);
+    assert.match(failed.content, wifi ? /Test Pro is attached over Wi-Fi/ : /Test Pro Renamed is not available over USB/);
+    for (const query of [byUdid, byRequest, byId, byName]) {
+      assert.equal(query.details.isError, true);
+      assert.match(query.content, /failed to start a capture/);
+    }
+    assert.equal(await s.count("wrong-run"), 0);
+    assert.equal(independent.details.target.captureId, first.id);
+    assert.match(independent.content, /instance 1 logging/);
+  }
+});
+
 test("Pi TUI keeps crash evidence when the app exits before an appended command can run", { timeout: 15_000 }, async t => {
   const s = await session(t, piExtension);
   s.context.mode = "tui";
@@ -1604,10 +1644,14 @@ test("stop cancels an executing command even when no capture exists", { timeout:
   }
 });
 
-for (const timedOut of [false, true]) {
-  test(`late stop preserves command ${timedOut ? "timeout" : "failure"} while output drains`, { timeout: 10_000 }, async t => {
+for (const [scenario, command] of [
+  ["failure", "exit 7"],
+  ["failure with a SIGINT-resistant descendant", "trap '' INT; /bin/sleep 8 & echo $! > drain.pid; exit 7"],
+  ["timeout", "exec /bin/sleep 60"],
+]) {
+  test(`late stop preserves command ${scenario} while output drains`, { timeout: 10_000 }, async t => {
     const s = await session(t);
-    const command = timedOut ? "exec /bin/sleep 60" : "exit 7";
+    const timedOut = scenario === "timeout";
     const original = childProcess.spawn;
     let stopping;
     const hook = t.mock.method(childProcess, "spawn", (file, args, options) => {
@@ -1629,6 +1673,12 @@ for (const timedOut of [false, true]) {
       assert.equal(result.details.verdict, timedOut ? "command_timed_out" : "command_failed");
       if (!timedOut) assert.equal(result.details.exitCode, 7);
       assert.match(result.content[0].text, timedOut ? /timed out/ : /run verdict: command_failed/);
+      if (command.includes("drain.pid")) {
+        const pid = Number(await readFile(join(s.repo, "drain.pid"), "utf8"));
+        await until(() => {
+          try { process.kill(pid, 0); return false; } catch (error) { return error.code === "ESRCH"; }
+        }, "the pipe-holding descendant to exit", 1000);
+      }
     } finally {
       hook.mock.restore();
       syncBuiltinESMExports();
