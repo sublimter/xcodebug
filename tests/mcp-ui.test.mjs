@@ -542,7 +542,11 @@ done
     const installing = action({ action: "install", device: "test-device", appPath: "/test/Probe.app" });
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } })}\n`);
     await waiting;
-    assert.equal((await installing).isError, true);
+    const cancelled = await installing;
+    assert.equal(cancelled.isError, true);
+    assert.equal(cancelled.structuredContent.action, "install");
+    assert.equal(cancelled.structuredContent.cancelled, true);
+    assert.equal(cancelled.structuredContent.retryable, false);
     await assert.rejects(access(join(root, "install-started")), { code: "ENOENT" });
     assert.match((await snapshot()).rows[0], /capturing/);
   });
@@ -951,12 +955,19 @@ test("native textual stop cancels both native and structured admitted work and s
   const scoped = await native('stop captureId=""');
   assert.equal(scoped.isError, true);
   const queued = action({ action: "await", command: `'${join(bin, "queued-command")}'` });
+  const textual = native("devices");
   await request("tools/call", { name: "xcodebug_ui", arguments: {} });
   const stopped = await native('{"action":"stop","captureId":null,"command":null}');
   assert.ok(!stopped.isError, stopped.content[0].text);
   assert.match(stopped.content[0].text, /cancel/i);
   assert.equal((await running).isError, true);
-  assert.equal((await queued).isError, true);
+  for (const [result, actionName] of [[await queued, "await"], [await textual, "devices"]]) {
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.action, actionName);
+    assert.equal(result.structuredContent.cancelled, true);
+    assert.equal(result.structuredContent.retryable, false);
+    assert.equal(result.structuredContent.text, result.content[0].text);
+  }
   await assertStopped(pids);
   await assert.rejects(access(join(root, "queued.pid")), { code: "ENOENT" });
   const next = await native('await command="printf usable-after-native-stop"');
@@ -1126,6 +1137,9 @@ test("a bare stop cancels an earlier command-bearing stop still validating cwd i
   child.stdin.uncork();
   const [cancelled, stopped, reused] = await Promise.all([earlier, later, reusable]);
   assert.equal(cancelled.isError, true, cancelled.content[0].text);
+  assert.equal(cancelled.structuredContent.action, "stop");
+  assert.equal(cancelled.structuredContent.cancelled, true);
+  assert.equal(cancelled.structuredContent.retryable, false);
   assert.match(cancelled.content[0].text, /cancel/i);
   assert.ok(!stopped.isError, stopped.content[0].text);
   assert.doesNotMatch(stopped.content[0].text, /nothing to stop/i);

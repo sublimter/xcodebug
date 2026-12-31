@@ -866,6 +866,43 @@ test("low disk space retries automatic maintenance after an hour, never on every
   await missing(expired);
 });
 
+for (const [signal, expected] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+  test(`CLI cleanup preserves the ${signal} exit code during a storage scan`, async t => {
+    const { temp } = await fixture(t);
+    const root = join(temp, "logs", "xcodebug");
+    await mkdir(root, { mode: 0o700, recursive: true });
+    const evidence = await log(root, "console-interrupted.log");
+    const cli = new URL("../cli.ts", import.meta.url);
+    const source = `
+      import fs from "node:fs";
+      import { once } from "node:events";
+      import { syncBuiltinESMExports } from "node:module";
+      const read = fs.promises.readdir;
+      fs.promises.readdir = async (path, ...args) => {
+        if (path === ${JSON.stringify(root)}) {
+          fs.promises.readdir = read;
+          syncBuiltinESMExports();
+          // Signal listeners alone do not keep Node's event loop alive.
+          const timer = setTimeout(() => { throw new Error("Signal was not delivered"); }, 3000);
+          const delivered = once(process, "${signal}");
+          process.kill(process.pid, "${signal}");
+          await delivered;
+          clearTimeout(timer);
+        }
+        return read(path, ...args);
+      };
+      syncBuiltinESMExports();
+      process.argv = [process.execPath, ${JSON.stringify(cli.pathname)}, "cleanup"${signal === "SIGTERM" ? ', "--apply"' : ""}];
+      await import(${JSON.stringify(cli.href)});`;
+    const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", source], {
+      env: { ...process.env, XCODEBUG_AGENT_DIR: temp }, cwd: temp, encoding: "utf8", timeout: 5_000,
+    });
+    assert.equal(result.status, expected, result.stderr);
+    assert.match(result.stderr, /cancelled/i);
+    assert.match(await readFile(evidence, "utf8"), /evidence/);
+  });
+}
+
 test("CLI cleanup previews all scopes at its fake default/env roots and applies without any Xcode command", async t => {
   const { temp } = await fixture(t);
   const home = join(temp, "home");

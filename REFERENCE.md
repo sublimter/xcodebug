@@ -162,7 +162,9 @@ name (empty means launch); the Mod supplies the invoking session's directory as 
 An explicit `cwd` in the text or JSON object overrides that default.
 `xcodebug_ui` remains the read-only live display tool. No separate service is needed.
 
-Cancelling an MCP request aborts that request. On SIGINT, SIGTERM, or detected
+Requests cancelled in the queue or during preparation return `isError=true`
+with `action`, `cancelled=true`, `retryable=false` and `text` in `structuredContent`.
+On SIGINT, SIGTERM, or detected
 stdout loss, the server stops accepting work, cancels admitted requests, and
 starts cleanup. Stdin EOF alone drains admitted requests and sends their replies
 before cleanup. A lost reader is not detected until stdout closes or a write fails.
@@ -729,9 +731,11 @@ turn. Successful `command=` runs and explicit `push=wake` requests start an
 analysis turn. `push=wake` applies even on preflight or runtime failure.
 Malformed arguments never wake the model.
 
-When `wait` or `logs` is queued during a pi terminal launch, restart or syslog
-startup, it uses that capture. If startup fails, the query fails without running
-any appended command. Use `captureId` to query an earlier capture explicitly.
+A pi terminal `wait` or `logs` queued during launch, restart or syslog startup
+uses that run's capture, even if the app exits before an appended command can
+start. If startup fails, dependent queries fail without running their commands.
+A query scoped to another device keeps its own capture. Use `captureId` to
+query an earlier capture explicitly.
 
 A leading action word is still honoured: `/xcodebug logs`, `/xcodebug stop`.
 

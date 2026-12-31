@@ -54,7 +54,7 @@ async function main(signal: AbortSignal): Promise<number> {
     const result = await runTool("cli-cleanup", { action: "cleanup", ...selection }, signal, undefined, ctx);
     const text = result.content.flatMap(item => item.type === "text" ? [item.text] : []).join("\n");
     (result.isError ? console.error : console.log)(text);
-    return result.isError ? 1 : 0;
+    return cancelledExitCode || (result.isError ? 1 : 0);
   }
   const build = await runTool("cli-build", { action: "build", ...selection }, signal, update => {
     const first = update.content[0];

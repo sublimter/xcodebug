@@ -400,7 +400,7 @@ async function callTool(
   if (args.push === "context" || args.push === "wake") {
     invalid("MCP has no push channel; use push=off and read with action=logs.");
   }
-  if (signal.aborted) throw new Error("Request cancelled");
+  signal.throwIfAborted();
   let cancelled = 0;
   const bareStop = stopBoundary && args.captureId === undefined && args.device === undefined;
   const appendedCommand = bareStop && args.command ? args.command : undefined;
@@ -504,10 +504,7 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
       return;
     }
     try {
-      if (controller!.signal.aborted) {
-        reply(id, { content: [{ type: "text", text: "Request cancelled" }], isError: true });
-        return;
-      }
+      controller!.signal.throwIfAborted();
       const result = await callTool(params.arguments === undefined ? {} : params.arguments, controller!.signal, params._meta?.progressToken, stopBoundary);
       const details = asRecord(result.details), command = asRecord(details?.command);
       const primary = asRecord(details.primary);
@@ -527,7 +524,13 @@ async function handle(message: Record<string, unknown>, controller?: AbortContro
         buildState, fingerprint, builtFingerprint, gitHead, podInstallNeeded, storage, cleanupPending, goal,
       });
     } catch (error) {
-      reply(id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
+      if (controller!.signal.aborted && error === controller!.signal.reason) {
+        const { action, goal } = asRecord(params.arguments);
+        replyTool(id, { content: [{ type: "text", text: "Request cancelled" }], isError: true },
+          { action, cancelled: true, retryable: false, goal: params.name === commandTool.name ? goal : undefined });
+      } else {
+        reply(id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
+      }
     }
     return;
   }

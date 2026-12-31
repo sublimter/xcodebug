@@ -1352,6 +1352,80 @@ for (const stage of ["build", "install", "restart", "syslog"]) {
   });
 }
 
+test("Pi TUI scopes failed starts before discovery to the requested device and its aliases", { timeout: 15_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  await s.flag("second-device");
+  await s.ok({ action: "launch", ...s.prebuilt });
+  const other = (await s.ok({ action: "launch", ...s.prebuilt, device: "second-udid" })).details.capture;
+  await writeFile(join(s.repo, ".xcodebug.json"), "invalid JSON");
+  // Submit in one turn so all reads are admitted before the config failure settles.
+  await Promise.all([
+    s.native(`launch device=test-device appPath="${s.app}" push=off`),
+    s.native("logs device=test-udid"),
+    s.native("wait device=Test match=instance timeoutSeconds=1"),
+    s.native("logs device=second-udid"),
+    s.native('wait device=Second match="instance 2 logging" since=0 timeoutSeconds=2'),
+  ]);
+  await until(() => s.messages.length === 5, "reads after config failure");
+  const [failed, sameLogs, sameWait, otherLogs, otherWait] = s.messages;
+  assert.equal(failed.details.phase, "project");
+  for (const rejected of [sameLogs, sameWait]) assert.match(rejected.content, /failed to start a capture/);
+  for (const read of [otherLogs, otherWait]) {
+    assert.equal(read.details.isError, false, read.content);
+    assert.equal(read.details.target.captureId, other.id);
+    assert.match(read.content, /instance 2 logging/);
+  }
+});
+
+test("Pi TUI prioritizes an exact device over an overlapping name when discovery fails", { timeout: 15_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  const second = structuredClone(SECOND_DEVICE);
+  second.properties.state.name = "Test Pro";
+  await s.flag("device-list", JSON.stringify({ result: { devices: [DEVICE, second] } }));
+  const other = (await s.ok({ action: "launch", ...s.prebuilt, device: "second-udid" })).details.capture;
+  await s.ok({ action: "launch", ...s.prebuilt });
+  await writeFile(join(s.repo, ".xcodebug.json"), JSON.stringify({ device: "Test" }));
+  await s.flag("device-list", JSON.stringify({ result: { devices: [] } }));
+  for (const selector of ["device=Test", ""]) {
+    const offset = s.messages.length;
+    await Promise.all([
+      s.native(`launch ${selector} appPath="${s.app}" push=off`),
+      s.native("logs device=test-udid"),
+      s.native("logs device=second-udid since=0"),
+    ]);
+    await until(() => s.messages.length === offset + 3, "device-specific reads after discovery failure");
+    const [failed, rejected, independent] = s.messages.slice(offset);
+    assert.match(failed.content, /No device matches "Test"/);
+    assert.match(rejected.content, /failed to start a capture/);
+    assert.equal(independent.details.target.captureId, other.id);
+    assert.match(independent.content, /instance 1 logging/);
+  }
+});
+
+test("Pi TUI keeps crash evidence when the app exits before an appended command can run", { timeout: 15_000 }, async t => {
+  const s = await session(t, piExtension);
+  s.context.mode = "tui";
+  await s.flag("slow-table");
+  await s.flag("die");
+  await s.flag("crash-pid", "4001");
+  await s.flag("crash-name", "Probe-2026-11-19-101010.ips");
+  await submit(s, `launch device=test-device appPath="${s.app}" dualChannel=false push=off command=": > '${join(s.root, "command-ran")}'"`);
+  await submit(s, "logs");
+  await submit(s, 'wait match="instance 1 logging" since=0 timeoutSeconds=1');
+  await until(() => s.messages.length === 3, "crash and queued evidence");
+  const [launch, logs, wait] = s.messages;
+  assert.equal(launch.details.verdict, "app_crashed", launch.content);
+  assert.equal(await s.count("command-ran"), 0);
+  assert.match(logs.details.terminationReason, /scene-create watchdog/);
+  for (const read of [logs, wait]) {
+    assert.equal(read.details.isError, false, read.content);
+    assert.equal(read.details.target.captureId, launch.details.target.captureId);
+    assert.match(read.content, /instance 1 logging/);
+  }
+});
+
 test("Pi TUI binds each queued read to its own start even across a failed predecessor", { timeout: 15_000 }, async t => {
   const s = await session(t, piExtension);
   s.context.mode = "tui";
@@ -1529,6 +1603,38 @@ test("stop cancels an executing command even when no capture exists", { timeout:
     await running.catch(() => {});
   }
 });
+
+for (const timedOut of [false, true]) {
+  test(`late stop preserves command ${timedOut ? "timeout" : "failure"} while output drains`, { timeout: 10_000 }, async t => {
+    const s = await session(t);
+    const command = timedOut ? "exec /bin/sleep 60" : "exit 7";
+    const original = childProcess.spawn;
+    let stopping;
+    const hook = t.mock.method(childProcess, "spawn", (file, args, options) => {
+      const child = original(file, args, options);
+      if (file === "/bin/sh" && args.includes(command)) {
+        child.once("exit", () => { stopping = s.ok({ action: "stop" }); });
+      }
+      return child;
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await s.call({ action: timedOut ? "status" : "await", command, timeoutSeconds: 1 });
+      assert.ok(stopping, "stop arrived after process exit and before close");
+      await stopping;
+      assert.equal(result.isError, true);
+      assert.equal(result.details.cancelled, false);
+      assert.equal(result.details.timedOut, timedOut);
+      assert.equal(result.details.retryable, timedOut);
+      assert.equal(result.details.verdict, timedOut ? "command_timed_out" : "command_failed");
+      if (!timedOut) assert.equal(result.details.exitCode, 7);
+      assert.match(result.content[0].text, timedOut ? /timed out/ : /run verdict: command_failed/);
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
 
 test("an install timeout remains retryable and distinct from a stop", { timeout: 10_000 }, async t => {
   const s = await session(t);

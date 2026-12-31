@@ -308,7 +308,7 @@ function sameInstance(before: CaptureInstance, capture: Capture): boolean {
     before.relaunches === capture.relaunches && before.launchResult === capture.launchResult;
 }
 
-type PendingStart = { action: string; target: ActionTarget; captureId?: string };
+type PendingStart = { action: string; requestedDevice?: string; target: ActionTarget; captureId?: string };
 type ActionContext = { phase?: ResultPhase; target: ActionTarget; restart?: LaunchRecipe; device?: DeviceInfo;
   queuedStart?: PendingStart;
   logRoot?: string;
@@ -1389,6 +1389,25 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
   const captureMatchesDevice = (capture: Capture, selector: string): boolean =>
     matchesDevice(selector, capture.deviceLabel, capture.deviceId, capture.udid);
 
+  const startMatchesDevice = ({ target, requestedDevice }: PendingStart, selector?: string): boolean => {
+    if (selector === undefined) return true;
+    if (target.deviceId) return matchesDevice(selector, target.device, target.deviceId, target.udid);
+    // A failed start may never reach discovery. Check aliases before falling back to earlier evidence.
+    const requested = requestedDevice?.trim().toLowerCase();
+    if (!requested || matchesDevice(selector, requested)) return true;
+    // As in resolveDevice, only consider partial names when no exact identity is known.
+    let exact = false, partial = false;
+    for (const capture of state.captures.values()) {
+      if (captureMatchesDevice(capture, requested)) {
+        if (captureMatchesDevice(capture, selector)) return true;
+        exact = true;
+      } else if (!exact && !partial && captureMatchesDevice(capture, selector)) {
+        partial = [capture.deviceLabel, capture.deviceId, capture.udid].some(value => value?.toLowerCase().includes(requested));
+      }
+    }
+    return !exact && partial;
+  };
+
   const activeCaptures = (selector?: string): Map<string, Capture> => {
     const active = new Map<string, Capture>();
     for (const capture of state.captures.values()) {
@@ -1860,9 +1879,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
     });
     const after = target?.status();
     const endedAt = Date.now();
-    const commandResult = { ...command, endedAt, durationMs: endedAt - startedAt,
-      exitCode: result.code, timedOut: result.timedOut, cancelled: signal?.aborted === true };
-    const elapsedS = Math.round(commandResult.durationMs / 1000);
+    const durationMs = endedAt - startedAt;
+    const elapsedS = Math.round(durationMs / 1000);
     let continuous = verified && target !== undefined && after?.running === true && !after.error && !target.processExited &&
       !target.stoppedByUser && coverage !== Infinity && target.coverageSince === coverage &&
       after.relaunches === relaunchesAtStart && after.pid === before?.pid;
@@ -1902,13 +1920,16 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
 
     const checked = checking && target && after && !signal?.aborted
       ? await checkRunEvidence(target, { since, until, continuous, success, failure, signal }) : undefined;
-    const runVerdict = signal?.aborted ? "cancelled" : result.timedOut ? "command_timed_out"
+    // A stop during output or capture drain cannot undo an earlier failure or timeout.
+    const cancelled = result.cancelled === true || (signal?.aborted === true && !result.timedOut && result.code === 0);
+    const runVerdict = cancelled ? "cancelled" : result.timedOut ? "command_timed_out"
       : target?.crashReport && target.naturalExitAt !== undefined && target.naturalExitAt >= startedAt ? "app_crashed"
         : result.code !== 0 ? "command_failed"
         : checked?.verdict ?? "passed";
-    if (target) history.update(target, { command: { ...commandResult, cancelled: signal?.aborted === true, verdict: runVerdict } });
+    if (target) history.update(target, { command: { ...command, endedAt, durationMs,
+      exitCode: result.code, timedOut: result.timedOut, cancelled, verdict: runVerdict } });
 
-    const verdict = signal?.aborted
+    const verdict = cancelled
       ? "cancelled"
       : result.timedOut
         ? `timed out after ${timeoutMs / 1000}s (process killed)`
@@ -1931,11 +1952,11 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
         command: params.command,
         exitCode: result.code,
         timedOut: result.timedOut,
-        cancelled: signal?.aborted === true,
+        cancelled,
         elapsedSeconds: elapsedS,
         verdict: runVerdict,
         evidence: checked?.evidence,
-        commandSummary: { label: command.label, durationMs: commandResult.durationMs, outputTruncated: result.truncated },
+        commandSummary: { label: command.label, durationMs, outputTruncated: result.truncated },
         captureId: target?.id,
         target: target && { captureId: target.id, device: target.deviceLabel, deviceId: target.deviceId, bundleId: target.bundleId },
         logFile: target?.logFile,
@@ -1943,7 +1964,7 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
         terminationReason: target?.terminationReason,
         crashReport: target?.crashReport,
       },
-      isError: signal?.aborted === true || result.timedOut || result.code !== 0 || (checking && runVerdict !== "passed"),
+      isError: cancelled || result.timedOut || result.code !== 0 || (checking && runVerdict !== "passed"),
     };
   };
 
@@ -1973,6 +1994,8 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
         (error: Error) => ({ config: {} as ProjectConfig, path: undefined, error }),
       ) : { config: {} as ProjectConfig, path: undefined, error: undefined };
     const { config } = configRead;
+    const start = activeOperation?.start;
+    if (start?.target === resolved) start.requestedDevice ??= params.device ?? config.device;
     if (configRead.error && action !== "doctor") {
       execution.phase = "project";
       throw configRead.error;
@@ -2813,6 +2836,9 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
           projectRoot = execution.restart?.cwd ?? projectRoot;
         }
         primary = await runAction(params, ctx, projectRoot, signal, onUpdate, undefined, execution);
+        // The capture belongs to the primary action even if its appended command cannot start.
+        const start = activeOperation?.start;
+        if (!primary.isError && !signal?.aborted && start?.target === execution.target) start.captureId = execution.target.captureId;
         if (!primary.isError && ["build", "launch", "restart", "syslog", "export"].includes(params.action)) scheduleMaintenance(ctx, execution.logRoot);
       } catch (error) {
         if (shuttingDown) throw error;
@@ -2897,7 +2923,6 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
         started = true;
         const result = await withCommandSignal(signal, () => work(signal));
         if (shuttingDown) throw new Error("xcodebug session is shutting down");
-        if (start && !signal.aborted && (!result.isError || result.ranCommand)) start.captureId = start.target.captureId;
         return signal.aborted ? { ...result, isError: true } : result;
       } catch (error) {
         if (shuttingDown) throw new Error("xcodebug session is shutting down");
@@ -2973,14 +2998,13 @@ export default function xcodebug(pi: ExtensionAPI, { onLiveDisplay, onProgress, 
       const execution: ActionContext = params.action === "terminate"
         ? (callerSignal && pendingTerminations.get(callerSignal)) ?? terminationContext(params) : { target: {} };
       const start = backgroundTuiCommands && (params.action === "launch" || params.action === "restart" || params.action === "syslog")
-        ? { action: params.action, target: execution.target } : undefined;
+        ? { action: params.action, requestedDevice: params.device, target: execution.target } : undefined;
       return admitOperation(signal => {
         if (params.action === "launch" || params.action === "build" || params.action === "restart") {
           state.uiCtx = ctx;
           setRunPhase(`${params.action} · preparing`);
         }
-        if (starts) execution.queuedStart = starts.findLast(({ target }) => params.device === undefined || !target.deviceId ||
-          matchesDevice(params.device, target.device, target.deviceId, target.udid));
+        if (starts) execution.queuedStart = starts.findLast(candidate => startMatchesDevice(candidate, params.device));
         return runActionThenCommand(params, ctx, signal, onUpdate, undefined, execution);
       }, callerSignal, undefined, start);
     }
