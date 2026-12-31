@@ -27,6 +27,9 @@ xcodebug cleanup
 xcodebug cleanup --scope cache --apply
 ```
 
+Press Ctrl-C to interrupt a scan. If you interrupt `--apply`, files already
+removed stay deleted. Run `xcodebug cleanup` again to preview what remains.
+
 Saved build receipts and retained run history protect referenced App products
 and build logs even when a build was not reusable. Eligible history files are
 included in the logs preview and removal counters. Active captures keep every
@@ -130,18 +133,20 @@ xcodebug action=logs limit=200
 Actions and examples are in [REFERENCE.md](REFERENCE.md#usage). Two actions
 with nonobvious behavior:
 
-- `stop` without `captureId` cancels running/queued xcodebug actions and closes
-  **every running capture**, even when only a build or command is running.
-  With an ID, it only stops that capture and its syslog companion, leaving
-  unrelated execution alone. `keepApp=true` is the default and leaves the app running.
+- Bare `stop` cancels running and queued actions and closes every capture.
+  It can interrupt a build before any capture starts. Use `stop device=<udid>`
+  for one phone or `stop captureId=<id>` for one capture and its syslog
+  companion. Both leave unrelated work alone. `keepApp=true` is the default
+  and leaves the app running.
   Cancelling pod install does not roll back generated files; rerun it before building.
   Stop waits up to five seconds for native cleanup; shutdown keeps its three-second
   deadline. `cleanupPending=true` is an error: cleanup is not finished. The native
   stopping display remains until resources close, and later work waits for them.
   An appended command is skipped when cleanup is incomplete.
   Do not restart cancelled work unless the user requests it.
-- `restart` replays the last launch of this session, rebuilding and rerunning
-  any saved `command=` from that launch's working directory.
+- `restart` rebuilds and replays the last launch, including any saved `command=`
+  from that launch's working directory. With multiple devices capturing, specify
+  `restart device=<udid>`. Use `command=""` to clear the saved command.
 
 ### Send feedback
 
@@ -178,9 +183,10 @@ See [reading logs from a cursor](REFERENCE.md#reading-logs-from-a-cursor).
 
 #### What it is for
 
-`command=` runs a shell line after the app is up. xcodebug reports its exit
-status. If a capture is active, it also returns the log path and a query starting
-at the command's cursor. Logs may be omitted as the capture fills or rotates.
+Add `command=` to `launch` to run a shell command once the app is up and
+capturing. Use `await command=...` to run it against an existing capture.
+xcodebug reports the exit status. For a targeted capture, it also returns the
+log path and a query starting at the command's cursor. Rotation can remove old lines.
 
 The command can provoke something on the device and let you inspect the app's
 response. For example, it can run an automated case that taps through a flow,
@@ -201,9 +207,8 @@ the command as a test framework or check whether its assertions passed.
 ```
 
 ```text
-# or in two steps, when the app is already up
-/xcodebug launch scheme=MyApp
-/xcodebug await command="cd /repo && npm run test:weather"
+# If xcodebug is already capturing the app, use the ID from /xcodebug status.
+/xcodebug await captureId=<id> command="cd /repo && npm run test:weather"
 ```
 
 What happens after `command`:
@@ -219,15 +224,10 @@ What happens after `command`:
 5. It reports the exit status, elapsed time, number of new log lines, the log
    path, and a `logs` query starting at the command's cursor.
 
-**Quote the whole line.** `command="cd /repo && npm run test"`. Unquoted, the
-slash command splits on whitespace before it reads the value, so only `cd`
-reaches the shell and the run "succeeds" having executed nothing — xcodebug now
-rejects that shape instead of guessing.
-
-**Always join `cd` with `&&`.** `command="cd /repo npm run test"` makes `cd`
-swallow the remaining words as arguments and exit 0 without running anything,
-which looks like a pass. This one is inside a correctly quoted line, so xcodebug
-cannot detect it for you.
+**Quote the entire shell line** in a slash command. xcodebug rejects an
+unquoted `command` value. Use `command="cd /repo && npm run test"` so the
+tests run only if the directory change succeeds. Without `&&`, the shell
+passes `npm run test` to `cd` as arguments and never runs npm.
 
 Let the repo pick its own config through an npm script
 (`"test:weather": "myrunner test --config myrunner-weather.config.ts"`).
@@ -239,17 +239,18 @@ Running `myrunner test <file>` against the wrong config exits 1 with
 `await` is not a mode, just an explicit call. Nothing changes for runs that do
 not pass `command=` or `action=await`.
 
-- It stops only the capture it targeted (`captureId` > active capture); a second
-  app's capture keeps streaming.
+- `await` stops the targeted capture and its companion. If several devices
+  are capturing, pass `captureId` or a unique `device` to select one.
 - It never kills the app (`stop keepApp=true` semantics), so the screen stays
   where the run left it.
-- It records the command label, hash and outcome in `history`, without saving the shell line.
-- No timer and no "quiet for N seconds means done" heuristic: process exit is the
-  only automatic finish.
-- `timeoutSeconds` (default 1800) bounds the child process only; on timeout the
-  child is killed, the capture is still stopped, and the result is reported as an
-  error.
-- With no capture running it still runs the case and reports the exit code.
+- When the command targets a capture, its `history` record includes a short
+  command label, hash and outcome.
+- The runner waits for process exit even when the logs are quiet. If the command
+  is still running at `timeoutSeconds` (default 1800), xcodebug terminates it,
+  stops the capture and reports a timeout. If the command already failed and a
+  descendant keeps the output pipe open, cleanup preserves the original failure.
+- With no active capture, an unscoped `await` can still run a command and
+  report its exit code. Log assertions require a running, verified capture.
 
 #### Prerequisite: the test must not relaunch the app
 
@@ -272,6 +273,9 @@ the app and nothing more.
 
 ### Everyday commands
 
+Choose the action you need. These examples are independent. Substitute the
+capture ID and cursor from your own run for `<id>` and `<cursor>`.
+
 ```text
 # environment
 xcodebug action=devices
@@ -280,10 +284,14 @@ xcodebug action=changes
 
 # launch and relaunch
 xcodebug action=launch scheme=MyApp
-xcodebug action=launch force=true          # rebuild even with no changes
-xcodebug action=launch installPods=false   # skip the automatic pod install
-xcodebug action=restart                    # after editing: rebuild + relaunch + reuse params
-xcodebug action=launch timeoutSeconds=1800  # set discovery, pod install and build budgets explicitly
+# rebuild even with no changes
+xcodebug action=launch force=true
+# skip the automatic pod install
+xcodebug action=launch installPods=false
+# rebuild and replay the last launch after editing
+xcodebug action=restart
+# set separate discovery, pod install and build budgets
+xcodebug action=launch timeoutSeconds=1800
 
 # read logs using the same capture ID and its last cursor
 xcodebug action=logs captureId=<id> since=<cursor> limit=200
@@ -299,14 +307,15 @@ xcodebug action=syslog bundleId=com.example.myapp processName=MyApp
 # PID changes close the old bridge and report a coverage gap before reattachment.
 # An initially unverified console adds its companion after valid PID evidence arrives.
 
-# wrap up
+# inspect captures, then choose one of the following ways to finish
 xcodebug action=status
-xcodebug action=stop keepApp=true
-# Optional: terminate the currently running instance after capture has stopped.
-xcodebug action=terminate bundleId=com.example.myapp
+# stop just this capture and leave the app running
+xcodebug action=stop captureId=<id> keepApp=true
+# or run a command first and let await stop that capture
+xcodebug action=await captureId=<id> command="cd /repo && npm run test:weather"
 
-# run a command alongside the capture
-xcodebug action=await command="cd /repo && npm run test:weather"
+# optional separate action to terminate the app on a specific phone
+xcodebug action=terminate device=<udid> bundleId=com.example.myapp
 ```
 
 Builds continue by default and display a reminder after one hour.
@@ -318,9 +327,9 @@ See [Xcode stage timeouts](REFERENCE.md#xcode-stage-timeouts).
 Every capture is mirrored to
 `<agentDir>/logs/xcodebug/<mode>-<bundleId>-<timestamp>-<random suffix>.log`.
 
-In pi/omp, `agentDir` comes from the host (`ctx.agentDir`, else the parent of the
-session directory), so each brand writes under its own prefix (`.pi` / `.omp` /
-`.omo` / `.senpi`). MCP defaults to `~/.xcodebug`. For the Codex Marketplace
+In pi/omp, run `/xcodebug doctor` to find the log directory for that session.
+The host supplies `agentDir` directly or xcodebug derives it from the session
+path or environment. MCP defaults to `~/.xcodebug`. For the Codex Marketplace
 plugin, leave `XCODEBUG_AGENT_DIR` unset or specify an absolute directory
 outside the plugin cache. The bundle id separates apps, and the timestamp
 includes milliseconds to separate runs.
@@ -345,6 +354,12 @@ details and the list of log paths.
 ## pi/omp extension
 
 Run `/xcodebug doctor` or `/xcodebug launch scheme=MyApp` in the project session.
+In the pi terminal you can enter `/xcodebug wait match="sync complete"` or
+`/xcodebug logs` during launch. If startup fails, requests for that run skip their
+attached commands. If the app exits after capture starts, its recorded logs
+and any available crash report remain accessible. Use `/xcodebug status` to
+find the capture ID when several phones are active.
+
 The native command calls the extension directly. To send new logs to the model
 in the next turn, use `push=context` (the default). Use `push=wake` to start a
 turn or `push=off` to read logs. See [native push modes](README.md#pushing-logs-into-the-conversation).

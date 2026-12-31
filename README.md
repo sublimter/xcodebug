@@ -123,8 +123,8 @@ To install your own checkout, run `npm install -g .` from the xcodebug repositor
 Use `xcodebug --scheme MyApp --device "My iPhone"` to select a target explicitly.
 `xcodebug --help` lists the available options. The command prints the build and
 install results and saves build logs under `~/.xcodebug/cli/logs/xcodebug/`.
-Press Ctrl-C to cancel an active build or install. Exit codes are `0` for a
-successful install, `1` for failure, `130` for SIGINT and `143` for SIGTERM.
+Press Ctrl-C to cancel a build, install or cleanup. The CLI exits with `0` on
+success, `1` on failure, `130` on SIGINT and `143` on SIGTERM.
 Set `XCODEBUG_AGENT_DIR` to use `<directory>/logs/xcodebug/` instead.
 Build and pod-install logs use owner-only file permissions. Preparing a run
 also restricts an existing log directory to its owner. The final `logs/xcodebug`
@@ -147,10 +147,13 @@ Open a new project session and run `/xcodebug doctor`.
 In the pi terminal, you can keep typing during a build, launch or wait.
 The status bar shows Pod installation, build and app installation progress.
 Use `/xcodebug status` to inspect captures, line counts and log paths.
-`/xcodebug stop` cancels active and queued work and stops captures.
-Other operations run in order. A `wait` or `logs` queued during `launch`,
-`restart` or `syslog` reads that run's capture. If startup fails, the query
-fails too. Pass `captureId` to read a specific earlier run.
+`/xcodebug stop` cancels active and queued work and stops all captures.
+Use `/xcodebug stop device=<udid>` to stop captures on one phone only.
+Ordinary actions run in order. In the pi terminal, a `wait` or `logs` queued
+while `launch`, `restart` or `syslog` starts a capture uses that capture for
+the selected device. If startup fails, dependent reads fail and skip any
+attached command. Reads for other devices stay independent. Pass `captureId`
+to read a specific earlier run.
 Wait for the final result before relying on a build or launch having succeeded.
 
 ### Pushing logs into the conversation
@@ -164,7 +167,8 @@ The MCP adapter accepts only `off`; Claude Code and Codex use `logs`/`wait`.
 
 The pi terminal shows each completed slash command in the transcript. Ordinary
 results and failures do not start a model turn. Other native hosts queue them
-for the next user turn. A successful `command=` starts an analysis turn.
+for the next user turn. A successful command appended to an action starts an
+analysis turn. A standalone `/xcodebug await command="..."` does not start one by default.
 `push=wake` also starts a turn for a valid parsed request, even on failure.
 Malformed arguments cannot establish push intent and never wake the model.
 
